@@ -28,7 +28,7 @@ bool orb_time_host_present(orb_app_host_t **host, lv_obj_t *layer)
     orb_app_host_destroy(*host);
     *host = orb_time_host_create(false);
     if (orb_app_host_set_model(*host, &(orb_app_time_model_t){0}, sizeof(orb_app_time_model_t)) &&
-        orb_app_host_attach(*host, layer)) return true;
+        orb_app_host_attach_async(*host, layer)) return true;
     orb_app_host_destroy(*host);
     *host = NULL;
     return false;

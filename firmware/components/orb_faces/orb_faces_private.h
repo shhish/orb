@@ -2,6 +2,7 @@
 
 #include "orb_faces.h"
 #include "orb_ui.h"
+#include "orb_build.h"
 
 /* Presenter-owned state stays private while the adapter stores only values. */
 #define FACE_REFS 160
@@ -17,6 +18,8 @@ typedef struct {
 } face_form_t;
 struct orb_faces {
     lv_timer_t *seconds;
+    orb_build_plan_t initial_plan;
+    orb_build_plan_t *plan;
     lv_obj_t *root, *content, *clock, *date, *day_label, *weather, *weather_icon, *weather_temp, *weather_label, *summary, *caption;
     lv_obj_t *disc[4], *value[4], *glyph[4], *ring[4], *activity[3], *legend[3], *hands[3], *offline;
     lv_point_precise_t ticks[60][2], hand_points[3][2];
@@ -51,3 +54,15 @@ struct orb_faces {
 void orb_faces_seconds_policy(orb_faces_t *v);
 void orb_faces_rolling_text(orb_faces_t *v, lv_obj_t *label, const char *value);
 void orb_faces_rolling_static(orb_faces_t *v, lv_obj_t *label, char *storage, size_t capacity, const char *value);
+
+void orb_faces_build_complication(orb_faces_t *, unsigned, orb_face_provider_t, int, int, bool);
+void orb_faces_hands_update(orb_faces_t *);
+lv_color_t orb_faces_accent(const orb_faces_t *);
+lv_obj_t *orb_faces_build_text(orb_faces_t *, lv_obj_t *, const char *, int, int, int,
+    orb_text_style_t, lv_color_t, const char *);
+void orb_faces_build_meridian(orb_faces_t *);
+
+void orb_faces_build_activity(orb_faces_t *);
+void orb_faces_build_remember(orb_faces_t *, lv_obj_t *, const char *);
+void orb_faces_build_clock(orb_faces_t *, lv_obj_t *, const char *, int, bool, int, bool);
+void orb_faces_activity_text_update(orb_faces_t *);

@@ -1,5 +1,6 @@
 /* Behavior regressions use the production shell, Time service and kit tree.
  * Private fixtures never mount storage or contact a board or live service. */
+#include "sim_admission.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -177,6 +178,7 @@ static void alerts(void)
 static void gallery(void)
 {
     orb_shell_navigate(s_shell, ORB_SHELL_FACE); advance(800);
+    CHECK(sim_admission_wait(s_shell, advance));
     s_input.point = (lv_point_t){233, 233}; s_input.state = LV_INDEV_STATE_PRESSED;
     lv_indev_read(s_pointer); advance(800);
     s_input.state = LV_INDEV_STATE_RELEASED; lv_indev_read(s_pointer); advance(800);

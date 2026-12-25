@@ -234,8 +234,15 @@ int main(int argc,char **argv) {
     CHECK(!s_end && orb_model_snapshot(model) && model->weather_valid &&
           model->weather.temperature==72 && model->weather.revision==1);
     frame("{\"t\":\"evt\",\"m\":\"weather.state\",\"p\":{\"configured\":true,\"temperature\":999}}");
-    CHECK(s_end && orb_model_snapshot(model) && model->weather.temperature==72 && model->weather.revision==1);
+    CHECK(!s_end && orb_model_snapshot(model) && model->weather.temperature==72 && model->weather.revision==1);
     s_end=false;
+    s_cards=true; s_usage=true;
+    frame("{\"t\":\"evt\",\"m\":\"usage.snapshot\",\"p\":{}}");
+    frame("{\"t\":\"evt\",\"m\":\"prefs.update\",\"p\":{}}");
+    s_nowplaying=true;
+    frame("{\"t\":\"evt\",\"m\":\"nowplaying.snapshot\",\"p\":{}}");
+    CHECK(!s_end);
+    s_cards=s_usage=s_nowplaying=false;
     oversized("{\"t\":\"evt\",\"m\":\"weather.state\",\"p\":{\"padding\":\"",4097);
     CHECK(s_end && s_rx_too_large && orb_model_snapshot(model) && model->weather.temperature==72);
     s_end=s_rx_too_large=false;

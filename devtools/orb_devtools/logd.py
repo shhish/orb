@@ -94,6 +94,7 @@ def validate_command(command):
         "bench_transition": 1,
         "bench_quiet": 1,
         "bench_open": 1,
+        "bench_launch": 1,
         "bench_game": 2,
         "bench_nav": 2,
         "bench_scroll": 2,
@@ -112,6 +113,10 @@ def validate_command(command):
     if args[0] == "bench_open":
         if args[1] not in ("play", "dot", "agents", "apps", "back"):
             raise ValueError("open surface must be play|dot|agents|apps|back")
+        return command
+    if args[0] == "bench_launch":
+        if args[1] not in ("marble", "beads", "orbit", "ring-snake", "pop"):
+            raise ValueError("game must be marble|beads|orbit|ring-snake|pop")
         return command
     if args[0] in ("soundplay", "soundvolume", "soundsilent", "soundalwayson"):
         maximum = 18 if args[0] == "soundplay" else 100 if args[0] == "soundvolume" else 1

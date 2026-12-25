@@ -26,9 +26,8 @@ size_t heap_caps_get_free_size(unsigned caps)
     return s_available;
 }
 
-static void cache_floor(size_t backing, size_t expected)
+static void cache_floor(size_t expected)
 {
-    orb_memory_cache_set_flash_backing(backing);
     size_t margin = orb_memory_cache_margin();
     CHECK(margin == expected);
     s_available = margin - 1;
@@ -61,12 +60,21 @@ int main(void)
     orb_memory_free(data);
     orb_memory_get(ORB_MEMORY_LVGL, &stats);
     CHECK(stats.used == 0);
-    cache_floor(0, 640u * 1024u);
-    cache_floor(16u * 1024u, 640u * 1024u);
-    cache_floor(32u * 1024u, 656u * 1024u);
-    cache_floor(888077, 768u * 1024u);
-    cache_floor(SIZE_MAX, 768u * 1024u);
-    cache_floor(0, 640u * 1024u);
+    const size_t boot_margin = 32u * 1024u + 2u * 466u * 466u * 2u;
+    cache_floor(boot_margin);
+    /* Resident required payload is subtracted, not reserved twice. A game
+     * plus its LVGL scenes must fit even if a cache is admitted in between. */
+    orb_memory_observe(ORB_MEMORY_NAV, 2u * 466u * 466u * 2u);
+    orb_memory_observe(ORB_MEMORY_LVGL, 256u * 1024u);
+    cache_floor((32u + 160u + 256u) * 1024u);
+    orb_memory_observe(ORB_MEMORY_GAMES, 128u * 1024u);
+    cache_floor((32u + 384u) * 1024u); /* network now the largest class */
+    orb_memory_observe(ORB_MEMORY_NETWORK, 256u * 1024u);
+    cache_floor((32u + 32u + 256u) * 1024u);
+    orb_memory_observe(ORB_MEMORY_GAMES, 0);
+    orb_memory_observe(ORB_MEMORY_NETWORK, 0);
+    orb_memory_observe(ORB_MEMORY_LVGL, 0);
+    orb_memory_observe(ORB_MEMORY_NAV, 0);
     size_t margin = orb_memory_cache_margin();
     /* The margin gates optional caches; it is not a physical pool withheld
      * from required LVGL allocations. OOM still fails in the backend. */

@@ -49,17 +49,27 @@ static void initialize(uint8_t *pixels, bool swapped)
     }
 }
 
+static orb_glass_plane_t plane(const uint8_t *pixels, int w, int h)
+{
+    orb_glass_plane_t p = {.w = w, .h = h, .rows = calloc(h, sizeof(orb_glass_row_t))};
+    CHECK(p.rows);
+    for (int y = 0; y < h; y++)
+        p.size += orb_glass_plane_measure(&p.rows[y], pixels + y * w, w, p.size);
+    p.alpha = malloc(LV_MAX(1, p.size));
+    CHECK(p.alpha);
+    for (int y = 0; y < h; y++) orb_glass_plane_pack(&p, y, pixels + y * w);
+    return p;
+}
+
 static void draw(orb_glass_fused_t *map, uint8_t *pixels, bool swapped, lv_area_t clip)
 {
-    lv_draw_buf_t buffer, dark, rim;
+    lv_draw_buf_t buffer;
+    orb_glass_plane_t dark = plane(s_dark, W + PAD * 2, H + PAD * 2), rim = plane(s_rim, W, H);
     lv_color_format_t format = swapped ? LV_COLOR_FORMAT_RGB565_SWAPPED : LV_COLOR_FORMAT_RGB565;
     lv_area_t band = {s_shape.x1, clip.y1, s_shape.x2, clip.y2};
     int32_t rows = lv_area_get_height(&band);
     CHECK(lv_draw_buf_init(&buffer, W, rows, format, STRIDE,
         pixels + GUARD + (clip.y1 - s_shape.y1) * STRIDE, rows * STRIDE) == LV_RESULT_OK);
-    CHECK(lv_draw_buf_init(&dark, W + PAD * 2, H + PAD * 2, LV_COLOR_FORMAT_A8, W + PAD * 2,
-                            s_dark, sizeof(s_dark)) == LV_RESULT_OK);
-    CHECK(lv_draw_buf_init(&rim, W, H, LV_COLOR_FORMAT_A8, W, s_rim, sizeof(s_rim)) == LV_RESULT_OK);
     lv_layer_t layer = {.draw_buf = &buffer, .color_format = format, .buf_area = band};
     lv_draw_task_t task = {.target_layer = &layer, .clip_area = clip};
     lv_draw_blur_dsc_t dsc;
@@ -69,6 +79,7 @@ static void draw(orb_glass_fused_t *map, uint8_t *pixels, bool swapped, lv_area_
     dsc.tint = lv_color_hex(0x0091FF);
     dsc.tint_opa = 178;
     CHECK(orb_glass_fused_draw(map, &task, &dsc, &s_shape, &dark, &rim, PAD, 255));
+    free(dark.rows); free(dark.alpha); free(rim.rows); free(rim.alpha);
 }
 
 static void guards(const uint8_t *pixels)

@@ -47,6 +47,7 @@ void lv_obj_raster_refresh(lv_display_t * disp);
 
 /** Free the cache of a widget being deleted. */
 void lv_obj_raster_delete(lv_obj_t * obj);
+size_t lv_obj_raster_reclaim_bytes(lv_obj_t * obj);
 
 #ifdef __cplusplus
 } /*extern "C"*/

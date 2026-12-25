@@ -1,3 +1,4 @@
+#include "sim_admission.h"
 /* Real shell sound screens, bounded overlay allocation and safe input regressions. */
 #include <math.h>
 #include <stdio.h>
@@ -36,6 +37,7 @@ static void advance(unsigned ms)
         s_now += 20; orb_shell_poll(s_shell); lv_timer_handler(); lv_refr_now(s_display);
     }
 }
+static void ready(void) { CHECK(sim_admission_wait(s_shell, advance)); }
 static lv_obj_t *find(lv_obj_t *root, const char *value)
 {
     const char *rim_text = orb_kit_rim_text_get(root);
@@ -157,6 +159,7 @@ static void fit(lv_obj_t *object)
 static void tap(const char *value, bool synthetic)
 {
     s_pointer = synthetic ? s_synthetic : s_physical;
+    ready();
     lv_obj_t *caption = find(lv_display_get_layer_top(s_display), value);
     if (!caption) caption = find(orb_shell_root(s_shell), value);
     CHECK(caption);
@@ -168,6 +171,7 @@ static void tap(const char *value, bool synthetic)
     s_input.point = (lv_point_t){(area.x1+area.x2)/2,(area.y1+area.y2)/2};
     s_input.state=LV_INDEV_STATE_PRESSED; lv_indev_read(s_pointer); advance(40);
     s_input.state=LV_INDEV_STATE_RELEASED; lv_indev_read(s_pointer); advance(80);
+    ready();
 }
 static void shot(const char *dir, const char *name, lv_obj_t *root)
 {
@@ -202,15 +206,15 @@ int main(int argc, char **argv)
     CHECK(find(orb_shell_root(s_shell),"Spoken replies"));
     CHECK(!find(orb_shell_root(s_shell), "Voice"));
     shot(argv[1], "SoundSettings-unknown", orb_shell_root(s_shell));
-    CHECK(orb_model_set_speech_voice("Ava")); advance(200);
+    CHECK(orb_model_set_speech_voice("Ava")); advance(200); ready();
     CHECK(find(orb_shell_root(s_shell), "Voice")); CHECK(find(orb_shell_root(s_shell), "Ava"));
     shot(argv[1],"SoundSettings",orb_shell_root(s_shell));
-    CHECK(orb_model_set_speech_voice("Ava, English United States, Enhanced, from the Mac mini")); advance(200);
+    CHECK(orb_model_set_speech_voice("Ava, English United States, Enhanced, from the Mac mini")); advance(200); ready();
     shot(argv[1], "SoundSettings-long", orb_shell_root(s_shell));
     CHECK(orb_model_set_speech_voice("Ava"));
-    orb_model_set_connection(false, false); advance(200);
+    orb_model_set_connection(false, false); advance(200); ready();
     shot(argv[1], "SoundSettings-offline", orb_shell_root(s_shell));
-    orb_model_set_connection(true, true); CHECK(orb_model_set_speech_voice("Ava")); advance(200);
+    orb_model_set_connection(true, true); CHECK(orb_model_set_speech_voice("Ava")); advance(200); ready();
     lv_obj_scroll_to_view(lv_obj_get_parent(find(orb_shell_root(s_shell), "Voice")), LV_ANIM_OFF); advance(80);
     shot(argv[1], "SoundSettings-voice", orb_shell_root(s_shell));
     tap("Volume", false); advance(450); CHECK(find(orb_shell_root(s_shell), "60%"));
@@ -235,7 +239,7 @@ int main(int argc, char **argv)
     CHECK(preview_after.queued_count > preview_before.queued_count);
     CHECK(orb_sound_volume() == 60);
     shot(argv[1], "SystemSounds-scrolled", orb_shell_root(s_shell));
-    orb_shell_back(s_shell); advance(100);
+    orb_shell_back(s_shell); advance(100); ready();
     CHECK(find(orb_shell_root(s_shell), "Spoken replies"));
     tap("Always On", false); advance(1200);
     CHECK(orb_shell_surface(s_shell) == ORB_SHELL_DISPLAY);
@@ -342,7 +346,7 @@ int main(int argc, char **argv)
     struct tm before_alarm = {.tm_year=126,.tm_mon=9,.tm_mday=28,.tm_hour=6,.tm_min=59,.tm_isdst=-1};
     time_t wall = mktime(&before_alarm); orb_time_init(); orb_time_poll((int64_t)s_now * 1000, wall);
     CHECK(orb_time_alarm_set(7,0)); CHECK(orb_time_alarm_enable(true,wall));
-    orb_time_poll((int64_t)s_now * 1000,wall+60); advance(80);
+    orb_time_poll((int64_t)s_now * 1000,wall+60); advance(80); ready();
     CHECK(find(lv_display_get_layer_top(s_display), "Snooze"));
     CHECK(!find(lv_display_get_layer_top(s_display), "Interrupted actual caption"));
     CHECK(!s_speaking); CHECK(orb_shell_surface(s_shell)==ORB_SHELL_TIME);

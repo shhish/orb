@@ -1,6 +1,9 @@
 #pragma once
+#include "orb_build.h"
+#include "orb_screen_build.h"
 
 #include "orb_app_agents.h"
+#include "orb_admission_profile.h"
 #include "orb_agents_copy.h"
 #include "orb_usage_copy.h"
 #include "orb_fonts.h"
@@ -34,12 +37,29 @@ enum {
 typedef struct { uint32_t kind, started; } agents_wait_t;
 
 typedef struct {
+    uint32_t identity, page;
+    int32_t scroll;
+    agents_wait_t waits[4];
+    uint32_t result_kind;
+} agents_context_t;
+
+typedef struct {
+    orb_app_agents_model_t projection;
+    uint64_t model_revision;
+    orb_idle_page_t idle;
+    orb_session_t selection;
+    orb_notification_record_t receipt;
+} agents_build_projection_t;
+
+typedef struct {
     orb_screen_instance_t *instance;
     orb_screen_id_t surface;
     lv_obj_t *page, *heading, *heading_glyph, *navigation, *list, *meter;
     /* Set only while a callback holds its call-scoped projection. */
     const orb_model_snapshot_t *model;
     const orb_idle_page_t *idle;
+    agents_build_projection_t *build_projection;
+    bool build_stream_loaded;
     const orb_session_t *selection;
     const orb_notification_record_t *receipt;
     bool has_selection, selection_external, fixture, materialise, net_connected, link_online, interactive;
@@ -54,6 +74,20 @@ typedef struct {
     int32_t reading_scroll;
     char session[ORB_MODEL_ID_MAX + 1], card[ORB_MODEL_CARD_ID_MAX + 1];
     unsigned focus_index, page_index, projected_page;
+    lv_obj_t *card_area, *card_content, *card_chip, *card_choices, *card_bottom, *card_other, *card_context;
+    int card_y, card_z, card_action_top;
+    bool card_long;
+    unsigned state_phase;
+    bool state_pending;
+    orb_kit_state_config_t state_config;
+    char state_title[128], state_detail[256];
+    unsigned build_phase, build_index;
+    uint32_t build_started;
+    lv_obj_t *build_title;
+    unsigned build_title_part;
+    bool sliced, building, build_restore_pending;
+    bool dot_build_changed, dot_build_bottom;
+    agents_context_t build_restore;
     uint64_t agent_membership, agent_idle_hash;
     lv_obj_t *agent_status, *agent_name, *agent_quote, *agent_talk, *agent_caption, *agent_empty;
     char agent_status_text[120], agent_name_text[65], agent_quote_text[200], agent_quote_source[161];
@@ -64,6 +98,8 @@ typedef struct {
     lv_obj_t *stream_rows[ORB_MODEL_STREAM_ROWS], *stream_text[ORB_MODEL_STREAM_ROWS], *stream_icons[ORB_MODEL_STREAM_ROWS];
     char stream_buffers[ORB_MODEL_STREAM_ROWS][ORB_MODEL_TEXT_MAX + 32];
     orb_stream_log_t *stream_log;
+    int stream_y, stream_width, stream_top;
+    bool stream_bottom;
     lv_obj_t *usage_rings[2], *usage_pages[2], *usage_providers[2], *usage_values[2], *usage_resets[2];
     lv_obj_t *usage_weeks[2][3], *usage_footer, *usage_marks[2][2];
     lv_obj_t *dot_bubble, *dot_question, *dot_answer;
@@ -122,8 +158,28 @@ bool agents_refresh(agents_state_t *w);
 bool agents_projection_begin(agents_state_t *state, const orb_screen_update_t *update);
 bool agents_projection_current(agents_state_t *state);
 void agents_projection_end(agents_state_t *state);
+void agents_build_projection_end(agents_state_t *state);
 bool agents_input_allowed(agents_state_t *state);
 void agents_token(lv_obj_t *row, bool session, orb_launch_token_t *token);
 
 void agents_wait(agents_state_t *w, lv_obj_t *label, const char *text, unsigned slot);
 void agents_state_wait(agents_state_t *w, lv_obj_t *state, const char *text, unsigned slot);
+
+void agents_rim_colour(lv_obj_t *, lv_color_t);
+void agents_state_update(agents_state_t *, const char *, const char *);
+
+void agents_sessions_list(agents_state_t *);
+
+void agents_retire_actions(lv_obj_t *);
+
+/* One constructor unit per admission opportunity; previews drain the same
+ * sequence synchronously. Each step borrows its projection only for the call. */
+bool agents_glance_step(agents_state_t *);
+bool agents_usage_step(agents_state_t *);
+bool agents_sessions_step(agents_state_t *);
+bool agents_session_step(agents_state_t *);
+bool agents_dot_step(agents_state_t *);
+
+lv_obj_t *agents_title(agents_state_t *, const char *, lv_color_t);
+
+lv_obj_t *agents_caption(agents_state_t *, const char *);

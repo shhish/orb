@@ -1,8 +1,22 @@
+#include "orb_screen_build.h"
 #include "agents_internal.h"
+#include "orb_build.h"
 
 lv_obj_t *agents_status(agents_state_t *w, const char *glyph, const char *title,
                                const char *detail, bool action)
 {
+    if (w->building && orb_build_active()) {
+        snprintf(w->state_title, sizeof(w->state_title), "%s", title);
+        snprintf(w->state_detail, sizeof(w->state_detail), "%s", detail ? detail : "");
+        w->state_config = (orb_kit_state_config_t){.glyph = glyph,
+            .title = w->state_title, .detail = w->state_detail,
+            .secondary = ORB_KIT_SECONDARY, .secondary_opa = ORB_KIT_SECONDARY_OPA,
+            .top = 88, .bottom = action ? 292 : 378};
+        w->state_phase = 0;
+        w->state_pending = !orb_kit_state_create_step(w->page, &w->state_config,
+            &w->agent_empty, &w->state_phase);
+        return w->agent_empty;
+    }
     lv_obj_t *state = orb_kit_state_create(w->page, &(orb_kit_state_config_t){
         .glyph = glyph, .title = title, .detail = detail,
         .secondary = ORB_KIT_SECONDARY, .secondary_opa = ORB_KIT_SECONDARY_OPA,
@@ -139,34 +153,48 @@ void agents_result(agents_state_t *w, const orb_result_copy_t *copy, const char 
                           const char *body, unsigned surface, const char *identity, bool retry)
 {
     bool failed = copy->outcome == ORB_RESULT_FAILED || copy->outcome == ORB_RESULT_UNKNOWN;
-    lv_obj_t *done = agents_capsule(w, "Done", ACT_RESULT_DONE, 233, 380, false, ORB_KIT_GREY);
-    int top = 380 - ORB_KIT_SECONDARY_H / 2;
-    if (retry && failed)
-        top = agents_pair(done, agents_capsule(w, "Try again", ACT_RESULT_RETRY, 233, 380, false, ORB_KIT_GREY));
-    lv_obj_t *area = agents_reading(w, 68, 112, 330, top - 12 - 112);
-    lv_obj_t *symbol = lv_label_create(area);
-    w->result_symbol = symbol; w->result_kind = (unsigned)copy->outcome + 1;
-    orb_icon_apply(symbol, ORB_TEXT_TITLE2, ORB_TEXT_EMPHASIZED, 0);
-    lv_label_set_text(symbol, copy->glyph);
-    lv_obj_set_style_text_color(symbol, copy->outcome == ORB_RESULT_DONE ? ORB_GREEN :
-                                copy->outcome == ORB_RESULT_FAILED ? ORB_RED : ORB_KIT_SECONDARY, 0);
-    lv_obj_set_style_text_align(symbol, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_width(symbol, 330);
-    lv_obj_set_event_bubble(symbol, true);
-    lv_obj_update_layout(symbol);
-    orb_kit_pop_in_arrival(symbol);
-    if (copy->outcome == ORB_RESULT_DONE) orb_kit_check_label_arrival(symbol);
-    int y = lv_obj_get_height(symbol) + 4;
-    y = agents_orb_kit_paragraph(area, copy->title, ORB_TEXT_TITLE3, true, y, ORB_LABEL, true) + 4;
-    w->wait_result = lv_obj_get_child(area, lv_obj_get_child_count(area) - 1);
-    agents_wait(w, w->wait_result, copy->title, 3);
-    if (decision && decision[0])
-        y = agents_orb_kit_paragraph(area, decision, ORB_TEXT_CAPTION1, true, y, ORB_LABEL, true) + 4;
-    if (copy->detail[0])
-        y = agents_orb_kit_paragraph(area, copy->detail, ORB_TEXT_CAPTION1, false, y, ORB_LABEL, true) + 6;
-    if (body && body[0]) agents_orb_kit_paragraph(area, body, ORB_TEXT_CAPTION1, false, y, ORB_KIT_SECONDARY, true);
-    orb_kit_scroll_arc_attach(area);
-    agents_reading_restore(w, area, surface, identity);
+    orb_build_plan_t *plan = orb_screen_build_plan(w->instance);
+    ORB_BUILD_PART(plan) {
+        w->card_bottom = agents_capsule(w, "Done", ACT_RESULT_DONE, 233, 380, false, ORB_KIT_GREY);
+        w->card_action_top = 380 - ORB_KIT_SECONDARY_H / 2;
+    }
+    ORB_BUILD_PART(plan) {
+        if (retry && failed) w->card_action_top = agents_pair(w->card_bottom,
+            agents_capsule(w, "Try again", ACT_RESULT_RETRY, 233, 380, false, ORB_KIT_GREY));
+    }
+    ORB_BUILD_PART(plan) {
+        lv_obj_t *area = w->card_area = agents_reading(w, 68, 112, 330, w->card_action_top - 12 - 112);
+        lv_obj_t *symbol = lv_label_create(area);
+        w->result_symbol = symbol; w->result_kind = (unsigned)copy->outcome + 1;
+        orb_icon_apply(symbol, ORB_TEXT_TITLE2, ORB_TEXT_EMPHASIZED, 0);
+        lv_label_set_text(symbol, copy->glyph);
+        lv_obj_set_style_text_color(symbol, copy->outcome == ORB_RESULT_DONE ? ORB_GREEN :
+                                    copy->outcome == ORB_RESULT_FAILED ? ORB_RED : ORB_KIT_SECONDARY, 0);
+        lv_obj_set_style_text_align(symbol, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(symbol, 330);
+        lv_obj_set_event_bubble(symbol, true);
+        lv_obj_update_layout(symbol);
+        orb_kit_motion_finish(symbol);
+        orb_kit_pop_in_arrival(symbol);
+        if (copy->outcome == ORB_RESULT_DONE) orb_kit_check_label_arrival(symbol);
+        w->card_y = lv_obj_get_height(symbol) + 4;
+        w->card_y = agents_orb_kit_paragraph(area, copy->title, ORB_TEXT_TITLE3, true, w->card_y, ORB_LABEL, true) + 4;
+        w->wait_result = lv_obj_get_child(area, lv_obj_get_child_count(area) - 1);
+        agents_wait(w, w->wait_result, copy->title, 3);
+    }
+    ORB_BUILD_PART(plan) {
+        if (decision && decision[0]) w->card_y = agents_orb_kit_paragraph(w->card_area, decision,
+            ORB_TEXT_CAPTION1, true, w->card_y, ORB_LABEL, true) + 4;
+    }
+    ORB_BUILD_PART(plan) {
+        if (copy->detail[0]) w->card_y = agents_orb_kit_paragraph(w->card_area, copy->detail,
+            ORB_TEXT_CAPTION1, false, w->card_y, ORB_LABEL, true) + 6;
+    }
+    ORB_BUILD_PART(plan) {
+        if (body && body[0]) agents_orb_kit_paragraph(w->card_area, body, ORB_TEXT_CAPTION1, false, w->card_y, ORB_KIT_SECONDARY, true);
+        orb_kit_scroll_arc_attach(w->card_area);
+        agents_reading_restore(w, w->card_area, surface, identity);
+    }
 }
 
 
@@ -182,7 +210,7 @@ static bool waiting(agents_state_t *w, const char *text, unsigned slot)
         !strcmp(text, "Sending…") || !strcmp(text, "Queued") ? 4 : 0;
     if (kind != w->waits[slot].kind) {
         w->waits[slot].kind = kind;
-        w->waits[slot].started = lv_tick_get();
+        w->waits[slot].started = w->building ? w->build_started : lv_tick_get();
     }
     return kind && lv_tick_elaps(w->waits[slot].started) < 30000;
 }
@@ -197,4 +225,82 @@ void agents_state_wait(agents_state_t *w, lv_obj_t *state, const char *text, uns
 {
     bool active = waiting(w, text, slot);
     if (state) orb_kit_state_set_waiting_since(state, active, w->waits[slot].started);
+}
+
+/* Recolour the retained arclabel slices when focus changes provider. */
+void agents_rim_colour(lv_obj_t *object, lv_color_t colour)
+{
+    if (lv_obj_check_type(object, &lv_arclabel_class)) lv_obj_set_style_text_color(object, colour, 0);
+    for (uint32_t i = 0; i < lv_obj_get_child_count(object); i++) agents_rim_colour(lv_obj_get_child(object, i), colour);
+}
+
+static int state_line(lv_obj_t *label, int y, int width)
+{
+    for (unsigned pass = 0; pass < 2; pass++) {
+        lv_obj_set_width(label, width); orb_kit_label_balance(label); lv_obj_update_layout(label);
+        int chord = orb_chord_width(y, y + lv_obj_get_height(label) - 1, ORB_RIM_MARGIN_TEXT);
+        if (chord >= width) break;
+        width = LV_MAX(120, chord);
+    }
+    lv_obj_set_pos(label, 233 - lv_obj_get_width(label) / 2, y);
+    return lv_obj_get_height(label);
+}
+
+/* Same HIG §§3/4 flow as the shared state composer, retaining its children. */
+void agents_state_update(agents_state_t *w, const char *title, const char *detail)
+{
+    lv_obj_t *group = w->agent_empty;
+    if (!group) return;
+    lv_obj_t *symbol = lv_obj_get_child(group, 0), *name = lv_obj_get_child(group, 1), *sub = lv_obj_get_child(group, 2);
+    if (!strcmp(lv_label_get_text(name), title) && (!sub || !strcmp(lv_label_get_text(sub), detail))) return;
+    lv_label_set_text(name, title);
+    if (sub) lv_label_set_text(sub, detail);
+    int hint_width = 300, top = 88, bottom = 292;
+    if (sub && orb_fonts_content_size() == ORB_CONTENT_SIZE_AX3 &&
+        state_line(sub, 233, 300) <= 2 * lv_obj_get_style_text_font(sub, 0)->line_height) hint_width = 280;
+    int y = top;
+    for (unsigned pass = 0; pass < 4; pass++) {
+        int name_y = y + ORB_KIT_DISC + 16;
+        int name_h = state_line(name, name_y, 330);
+        int sub_h = sub ? state_line(sub, name_y + name_h + 8, hint_width) : 0;
+        int height = ORB_KIT_DISC + 16 + name_h + (sub ? 8 + sub_h : 0);
+        int next = LV_MAX(top, top + (bottom - top - height) / 2);
+        if (next == y) break;
+        y = next;
+    }
+    lv_obj_set_pos(symbol, 233 - ORB_KIT_DISC / 2, y);
+    y += ORB_KIT_DISC + 16;
+    y += state_line(name, y, 330) + 8;
+    if (sub) state_line(sub, y, hint_width);
+    /* Match a newly composed status symbol's arrival without replacing it. */
+    orb_kit_motion_finish(symbol);
+    orb_kit_pop_in_arrival(symbol);
+}
+
+void agents_retire_actions(lv_obj_t *root)
+{
+    uintptr_t action = (uintptr_t)lv_obj_get_user_data(root);
+    if (lv_obj_is_clickable(root) && action >= ACT_OPTION && action < ACT_OPTION + ORB_MODEL_MAX_OPTIONS) {
+        orb_kit_control_set_enabled(root, false);
+        lv_obj_set_hidden(root, true);
+        return;
+    }
+    for (uint32_t i = 0; i < lv_obj_get_child_count(root); i++) agents_retire_actions(lv_obj_get_child(root, i));
+}
+
+/* HIG §4: prepare the same bounded rim ink while its screen is covered. */
+lv_obj_t *agents_title(agents_state_t *w, const char *text, lv_color_t colour)
+{
+    if (!w->building) return orb_kit_rim_title_create(w->page, text, colour);
+    w->build_title_part = 0;
+    w->build_title = orb_kit_rim_title_create_lazy(w->page, text, colour);
+    return w->build_title;
+}
+
+lv_obj_t *agents_caption(agents_state_t *w, const char *text)
+{
+    if (!w->building) return orb_kit_rim_caption_create(w->page, text);
+    w->build_title_part = 0;
+    w->build_title = orb_kit_rim_caption_create_lazy(w->page, text);
+    return w->build_title;
 }

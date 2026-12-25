@@ -1,29 +1,14 @@
+#include "orb_app_host_private.h"
 #include "orb_app_host.h"
 #include "orb_app.h"
 #include "orb_input.h"
 #include "orb_memory.h"
 #include "orb_sound.h"
+#include "orb_screen_build.h"
 
 #include <string.h>
 
-struct orb_app_host {
-    orb_app_host_config_t config;
-    orb_screen_id_t screen;
-    const orb_screen_descriptor_t *screens[1];
-    orb_app_manifest_t manifest;
-    orb_screen_registry_t registry;
-    orb_screen_host_t host;
-    /* The router's own navigation value. The shell keeps the real graph. */
-    orb_nav_t nav;
-    orb_router_t router;
-    orb_context_store_t saved;
-    size_t projection_size;
-    orb_screen_model_t model_view;
-    orb_ui_environment_t environment;
-    uint64_t poll_revision;
-    size_t projection_capacity;
-    _Alignas(max_align_t) unsigned char projection[];
-};
+
 
 static bool intent(void *context, const orb_intent_t *value)
 {
@@ -101,7 +86,7 @@ orb_app_host_t *orb_app_host_create(bool preview, const orb_app_host_config_t *c
      * binds the shell's own navigation for the screen's rim property. */
     orb_screen_host_init(&host->host, &(orb_screen_host_config_t){
         .nav = &host->nav, .intent = intent, .cue = cue, .project = project, .allow_synthetic = allow_synthetic,
-        .context = host, .defer_rim = true, .preview = preview,
+        .context = host, .defer_rim = true, .preview = preview, .hold_staged_source = true,
         .rim_nav = config->nav, .rim_contact = rim_contact,
     });
     return host;
@@ -123,6 +108,7 @@ static void detach(orb_app_host_t *host)
 void orb_app_host_destroy(orb_app_host_t *host)
 {
     if (!host) return;
+    orb_app_host_admission_cancel(host);
     detach(host);
     orb_context_store_clear(&host->saved);
     orb_memory_free(host);
@@ -145,22 +131,49 @@ const void *orb_app_host_model(const orb_app_host_t *host, size_t *size)
 bool orb_app_host_attach(orb_app_host_t *host, lv_obj_t *page)
 {
     if (!host || !page) return false;
-    detach(host);
-    host->environment.revision++;
-    /* Move, never clone, the saved opaque contexts into this router. */
-    host->router.registry = &host->registry;
-    host->router.host = &host->host;
-    host->router.contexts = host->saved;
-    orb_context_store_init(&host->saved);
-    bool attached = orb_router_stage(&host->router, &host->registry, &host->host, page,
-        host->screen, &(orb_screen_args_t){0}, true) && orb_router_commit_staged(&host->router, page);
-    if (!attached) detach(host);
+    if (host->router.staged && host->router.staged_parent != page)
+        orb_router_cancel_staged(&host->router);
+    if (!host->router.staged) {
+        host->environment.revision++;
+        if (!host->router.registry) {
+            host->router.registry = &host->registry;
+            host->router.host = &host->host;
+            host->router.contexts = host->saved;
+            orb_context_store_init(&host->saved);
+        }
+        if (!orb_router_stage(&host->router, &host->registry, &host->host, page,
+            host->screen, &(orb_screen_args_t){0}, !host->config.forget_on_detach)) return false;
+    }
+    int result = orb_router_resume_staged(&host->router);
+    if (!result) { orb_build_defer(); return false; }
+    bool attached = result > 0 && orb_router_commit_staged(&host->router, page);
+    if (!attached) orb_router_cancel_staged(&host->router);
     return attached;
+}
+
+size_t orb_app_host_close_reclaim_bytes(const orb_app_host_t *host)
+{
+    if (!host) return 0;
+    size_t bytes = 0;
+    /* detach replaces a restored route's older context, while transferring
+     * the current instance's reserved context into the saved store. Count
+     * only the backing actually freed by that transfer. */
+    for (unsigned i = 0; i < ORB_SCREEN_CONTEXT_LIMIT; i++) {
+        bytes += orb_memory_size(host->saved.entries[i].context);
+        const orb_context_entry_t *entry = &host->router.contexts.entries[i];
+        if (!host->config.forget_on_detach && entry->id == host->screen && entry->entity_id == host->router.route.args.entity_id &&
+            entry->page == host->router.route.args.page) bytes += orb_memory_size(entry->context);
+    }
+    return bytes;
 }
 
 void orb_app_host_detach_page(orb_app_host_t *host, lv_obj_t *page)
 {
-    if (!host || !orb_screen_alive(host->router.current)) return;
+    if (!host) return;
+    if (orb_screen_alive(host->router.staged))
+        for (lv_obj_t *ancestor = orb_screen_root(host->router.staged); ancestor; ancestor = lv_obj_get_parent(ancestor))
+            if (ancestor == page) { orb_router_cancel_staged(&host->router); break; }
+    if (!orb_screen_alive(host->router.current)) return;
     for (lv_obj_t *ancestor = orb_screen_root(host->router.current); ancestor; ancestor = lv_obj_get_parent(ancestor))
         if (ancestor == page) { detach(host); return; }
 }

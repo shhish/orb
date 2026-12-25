@@ -26,6 +26,7 @@ test: $(BUILD)/orb_link_tests $(BUILD)/orb_link_v11_tests $(BUILD)/orb_link_memo
 	$(BUILD)/orb_link_tests
 	$(BUILD)/orb_link_v11_tests
 	$(BUILD)/orb_link_memory_tests
+	python3 $(COMPONENT)/../orb_watchdog/tests/host/test_watchdog.py "$(abspath $(BUILD))/watchdog"
 	python3 test_callbacks.py "$(BUILD)"
 	CJSON_DIR="$(abspath $(CJSON_DIR))" python3 test_radio.py "$(BUILD)"
 	CJSON_DIR="$(abspath $(CJSON_DIR))" python3 test_delivery.py "$(BUILD)"

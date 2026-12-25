@@ -14,7 +14,9 @@ work.mkdir(parents=True, exist_ok=True)
 (work / "freertos").mkdir(exist_ok=True)
 (work / "freertos/FreeRTOS.h").write_text(
     "typedef int portMUX_TYPE;\n#define portMUX_INITIALIZER_UNLOCKED 0\n"
-    "#define taskENTER_CRITICAL(p) ((void)(p))\n#define taskEXIT_CRITICAL(p) ((void)(p))\n"
+    "extern unsigned host_critical_entries;\n"
+    "#define taskENTER_CRITICAL(p) ((void)(p), ++host_critical_entries)\n"
+    "#define taskEXIT_CRITICAL(p) ((void)(p))\n"
 )
 (work / "esp_timer.h").write_text("#include <stdint.h>\nint64_t esp_timer_get_time(void);\n")
 (work / "orb_net.h").write_text(
@@ -29,10 +31,27 @@ work.mkdir(parents=True, exist_ok=True)
     "#define ESP_OK 0\n#define ESP_ERR_INVALID_ARG 1\n"
     "typedef struct {uint64_t messages_rx,messages_tx,bytes_rx,bytes_tx;"
     "uint32_t connects,reconnects;} orb_link_counters_t;\n"
+    "typedef enum {ORB_LINK_DISPLAY_ACTIVE, ORB_LINK_DISPLAY_DIMMED, ORB_LINK_DISPLAY_ALWAYS_ON, ORB_LINK_DISPLAY_SLEEP} orb_link_display_state_t;\n"
     "esp_err_t orb_link_counters(orb_link_counters_t *out);\n"
     "void orb_link_set_sleep_eligible(bool eligible);\n"
 )
+(work / "orb_link_interest.h").write_text((component / "include/orb_link_interest.h").read_text())
+(work / "orb_link_traffic.h").write_text((component / "include/orb_link_traffic.h").read_text())
 text = (component / "orb_link.c").read_text()
+main = (component.parents[1] / "main/main.c").read_text()
+shell = (component.parent / "orb_shell/include/orb_shell.h").read_text()
+surface_enum = shell[
+    shell.index("typedef enum {\n    ORB_SHELL_FACE") : shell.index("} orb_shell_surface_t;")
+    + len("} orb_shell_surface_t;")
+]
+surface_table = main[main.index("    static const orb_link_surface_t surfaces[") :]
+surface_table = surface_table[: surface_table.index("    };") + len("    };")]
+surface_fixture = (
+    surface_enum
+    + "\nstatic orb_link_surface_t surface_for(orb_shell_surface_t surface) {\n"
+    + surface_table
+    + "\nreturn surfaces[surface];\n}\n"
+)
 report = text[text.index("static void send_report(void)") : text.index("/* ---- What the device")]
 wait = text[
     text.index("        uint32_t delay = link_radio_wait_begin(") : text.index(
@@ -48,9 +67,17 @@ prelude = r"""
 #include "link_proto.h"
 #include "orb_link.h"
 #include "orb_net.h"
+#include "orb_link_interest.h"
+#include "orb_link_traffic.h"
+#include "link_interest.h"
+#include "link_traffic.h"
+#include "orb_settings.h"
+static orb_faces_prefs_t prefs;
+void orb_settings_faces_current(orb_faces_prefs_t *out) {*out=prefs;}
+unsigned host_critical_entries;
 static unsigned checks,wakes,ping=15;
 static int64_t now;
-static bool bg,fail_write,fail_alloc,s_end,scheduled_wake;
+static bool bg,fail_write,fail_alloc,s_end,scheduled_wake,observe_on_step;
 static unsigned steps;
 static uint32_t generation;
 static void (*observer)(void *);
@@ -73,6 +100,11 @@ static void hint(bool background) {if(bg&&!background)generation++;bg=background
 static uint32_t esp_random(void) {return 0;}
 static void step(int64_t until) {
     steps++;
+    if (observe_on_step) {
+        observe_on_step=false;
+        orb_link_observe_surface(ORB_LINK_SURFACE_AGENTS,ORB_LINK_DISPLAY_ACTIVE,ORB_LINK_VISIBLE_DEFAULT);
+        return;
+    }
     if (scheduled_wake) {scheduled_wake=false;now+=1000;hint(false);}
     else now=until;
 }
@@ -96,6 +128,17 @@ static void accept(const char *caps) {
 }
 int main(void) {
     cJSON_Hooks hooks={test_malloc,free};cJSON_InitHooks(&hooks);
+    cJSON *unobserved=cJSON_Parse("{\"caps\":[]}");
+    CHECK(link_interest_hello(unobserved));
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(unobserved,"interest"),"streams"))==0);
+    cJSON_Delete(unobserved);
+    CHECK(!link_interest_observed());
+    CHECK(link_radio_wait_surface(step,&s_end));CHECK(now==10000000);CHECK(!link_interest_observed());
+    observe_on_step=true;CHECK(link_radio_wait_surface(step,&s_end));CHECK(link_interest_observed());
+    s_end=true;CHECK(!link_radio_wait_surface(step,&s_end));s_end=false;
+    orb_link_observe_surface(ORB_LINK_SURFACE_OTHER,ORB_LINK_DISPLAY_ACTIVE,ORB_LINK_VISIBLE_DEFAULT);
+    now=0;steps=0;
     link_radio_init(wake);CHECK(observer);
     CHECK(link_radio_model_poll_ms()==50&&!link_radio_model_prompt());
     orb_link_set_sleep_eligible(true);CHECK(wakes==2);
@@ -130,7 +173,7 @@ int main(void) {
     link_radio_wait_end();
     hint(true);link_radio_reset();CHECK(link_radio_ping_s()==15);
     cJSON *hello=cJSON_Parse("{\"caps\":[]}");CHECK(link_radio_hello(hello));
-    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(hello,"caps"))==1);
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(hello,"caps"))==2);
     CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(hello,"power_hint")),"background"));
     CHECK(cJSON_GetObjectItemCaseSensitive(hello,"ping_interval_s")->valueint==15);
     cJSON_Delete(hello);
@@ -140,9 +183,9 @@ int main(void) {
     CHECK(link_radio_ping_s()==15);
     /* Failed allocation cannot advertise or apply the slower cadence. */
     fail_alloc=true;send_report();fail_alloc=false;
-    CHECK(s_end&&link_radio_ping_s()==15&&link_radio_changed());s_end=false;
+    CHECK(!s_end&&link_radio_ping_s()==15&&link_radio_changed());s_end=false;
     fail_write=true;send_report();fail_write=false;
-    CHECK(s_end&&ping==15&&link_radio_changed());s_end=false;
+    CHECK(!s_end&&ping==15&&link_radio_changed());s_end=false;
     send_report();CHECK(ping==45&&!s_end&&!link_radio_changed());
     hint(false);CHECK(link_radio_changed());send_report();CHECK(ping==15&&!link_radio_changed());
     /* Reset is per transport: a subsequent older hub never inherits 45 s. */
@@ -152,12 +195,91 @@ int main(void) {
     CHECK(counts.messages_rx==2&&counts.messages_tx==1&&counts.bytes_rx==1048&&counts.bytes_tx==23);
     CHECK(counts.connects==2&&counts.reconnects==1);
     CHECK(orb_link_counters(NULL)==ESP_ERR_INVALID_ARG);
+
+    /* Interest is independent of power negotiation and debounces rapid swipes. */
+    accept("{\"caps\":[\"interest_v1\"]}");
+    now+=200000;
+    CHECK(link_interest_changed());
+    cJSON *p=cJSON_CreateObject();CHECK(link_interest_report(p));link_interest_sent();cJSON_Delete(p);
+    CHECK(!link_interest_changed());
+    unsigned locks=host_critical_entries;
+    link_interest_sent();CHECK(host_critical_entries==locks+1);
+    orb_link_observe_surface(ORB_LINK_SURFACE_AGENTS,ORB_LINK_DISPLAY_ACTIVE,ORB_LINK_VISIBLE_DEFAULT);
+    CHECK(!link_interest_changed());
+    p=cJSON_CreateObject();CHECK(link_interest_report(p));
+    CHECK(!cJSON_GetObjectItemCaseSensitive(p,"interest"));link_interest_sent();cJSON_Delete(p);
+    now+=149999;CHECK(!link_interest_changed());
+    now++;CHECK(link_interest_changed());
+    p=cJSON_CreateObject();CHECK(link_interest_report(p));
+    cJSON *interest=cJSON_GetObjectItemCaseSensitive(p,"interest");
+    cJSON *streams=cJSON_GetObjectItemCaseSensitive(interest,"streams");
+    CHECK(cJSON_GetArraySize(streams)==1);
+    CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(streams,0)),"agents"));
+    /* A UI change while a report waits for transport remains dirty. */
+    orb_link_observe_surface(ORB_LINK_SURFACE_USAGE,ORB_LINK_DISPLAY_ACTIVE,ORB_LINK_VISIBLE_DEFAULT);
+    link_interest_sent();cJSON_Delete(p);now+=150000;CHECK(link_interest_changed());
+    p=cJSON_CreateObject();CHECK(link_interest_report(p));link_interest_sent();cJSON_Delete(p);
+    CHECK(!link_interest_changed());
+    orb_link_observe_surface(ORB_LINK_SURFACE_OTHER,ORB_LINK_DISPLAY_SLEEP,ORB_LINK_VISIBLE_DEFAULT);
+    now+=150000;p=cJSON_CreateObject();CHECK(link_interest_report(p));
+    interest=cJSON_GetObjectItemCaseSensitive(p,"interest");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(interest,"background")));
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(interest,"streams"))==0);
+    cJSON_Delete(p);
+    prefs.face=ORB_FACE_MERIDIAN;prefs.meridian_slot[0]=ORB_FACE_CLAUDE;
+    prefs.meridian_slot[1]=ORB_FACE_HOME;
+    orb_link_observe_surface(ORB_LINK_SURFACE_FACE,ORB_LINK_DISPLAY_DIMMED,ORB_LINK_VISIBLE_DEFAULT);
+    now+=150000;p=cJSON_CreateObject();CHECK(link_interest_report(p));
+    interest=cJSON_GetObjectItemCaseSensitive(p,"interest");
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(interest,"streams"))==3);
+    CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(interest,"background")));cJSON_Delete(p);
+    orb_link_observe_surface(ORB_LINK_SURFACE_STACK,ORB_LINK_DISPLAY_ACTIVE,ORB_LINK_FEED_MEDIA);
+    orb_link_observe_surface(ORB_LINK_SURFACE_STACK,ORB_LINK_DISPLAY_ACTIVE,ORB_LINK_VISIBLE_DEFAULT);
+    now+=150000;p=cJSON_CreateObject();CHECK(link_interest_report(p));
+    streams=cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(p,"interest"),"streams");
+    CHECK(cJSON_GetArraySize(streams)==1);
+    CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(streams,0)),"nowplaying"));cJSON_Delete(p);
+    orb_link_observe_surface(ORB_LINK_SURFACE_OTHER,ORB_LINK_DISPLAY_ACTIVE,ORB_LINK_VISIBLE_DEFAULT);
+    orb_link_observe_surface(ORB_LINK_SURFACE_STACK,ORB_LINK_DISPLAY_ACTIVE,ORB_LINK_VISIBLE_DEFAULT);
+    now+=150000;p=cJSON_CreateObject();CHECK(link_interest_report(p));
+    streams=cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(p,"interest"),"streams");
+    CHECK(cJSON_GetArraySize(streams)==3);
+    CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(streams,0)),"agents"));cJSON_Delete(p);
+    CHECK(surface_for(ORB_SHELL_STACK)==ORB_LINK_SURFACE_STACK);
+    CHECK(surface_for(ORB_SHELL_CARD)==ORB_LINK_SURFACE_AGENTS);
+    CHECK(surface_for(ORB_SHELL_NOTIFICATIONS)==ORB_LINK_SURFACE_AGENTS);
+    CHECK(surface_for(ORB_SHELL_NOTIFICATION_DETAIL)==ORB_LINK_SURFACE_AGENTS);
+    CHECK(surface_for(ORB_SHELL_APPS)==ORB_LINK_SURFACE_OTHER);
+    CHECK(surface_for(ORB_SHELL_VOICE)==ORB_LINK_SURFACE_OTHER);
+    CHECK(orb_link_display_state(ORB_POWER_ALWAYS_ON)==ORB_LINK_DISPLAY_ALWAYS_ON);
+    link_interest_reset();CHECK(!link_interest_changed());
+    accept("{\"caps\":[]}");p=cJSON_CreateObject();CHECK(link_interest_report(p));
+    CHECK(!cJSON_GetObjectItemCaseSensitive(p,"interest"));cJSON_Delete(p);
+    /* Type counters parse only the top-level method; no allocation per frame. */
+    orb_link_traffic_t traffic[ORB_LINK_TRAFFIC_TYPES];uint64_t interval;
+    CHECK(orb_link_traffic_sample(traffic,ORB_LINK_TRAFFIC_TYPES,&interval)==ORB_LINK_TRAFFIC_TYPES);
+    const char *json="{\"p\":{\"m\":\"fake\",\"text\":\"\\\"m\\\":\\\"home.update\\\"\"},\"m\": \"agent.stream\"}";
+    link_radio_rx_message(json,strlen(json),false);
+    link_radio_tx_text("{\"m\":\"state.report\"}",20);
+    link_radio_tx(1031);now+=60000000;
+    CHECK(orb_link_traffic_sample(traffic,ORB_LINK_TRAFFIC_TYPES,&interval)==ORB_LINK_TRAFFIC_TYPES);
+    CHECK(interval==60000&&traffic[0].messages_rx==1&&traffic[0].bytes_rx==strlen(json));
+    CHECK(traffic[13].messages_tx==1&&traffic[16].bytes_tx==1031);
+    for(unsigned i=0;i<ORB_LINK_TRAFFIC_TYPES;++i)
+        if(i!=0&&i!=13&&i!=16) CHECK(!traffic[i].messages_rx&&!traffic[i].messages_tx);
+    CHECK(!orb_link_traffic_sample(NULL,0,&interval));
     printf("link radio: %u checks passed\n",checks);
 }
 """
 source = work / "radio_test.c"
 source.write_text(
-    prelude + report + "static void do_wait(unsigned waits) {\n" + wait + "\n}\n" + tests
+    prelude
+    + surface_fixture
+    + report
+    + "static void do_wait(unsigned waits) {\n"
+    + wait
+    + "\n}\n"
+    + tests
 )
 binary = work / "radio_test"
 subprocess.run(
@@ -176,6 +298,10 @@ subprocess.run(
         f"-I{component}",
         f"-I{cjson}",
         str(source),
+        f"-I{component.parent / 'orb_power/include'}",
+        f"-I{component.parent / 'orb_settings/include'}",
+        str(component / "link_interest.c"),
+        str(component / "link_traffic.c"),
         str(component / "link_radio.c"),
         str(component / "link_backoff.c"),
         str(component / "link_proto.c"),

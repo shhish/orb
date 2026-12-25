@@ -22,12 +22,21 @@
     #pragma GCC diagnostic push
     #pragma GCC diagnostic ignored "-Wunused-function"
     #include <freertos/atomic.h>
+    #include <stdlib.h>
     #pragma GCC diagnostic pop
 #else
     #include <atomic.h>
 #endif
 
 #include "../core/lv_global.h"
+
+#ifdef ESP_PLATFORM
+/* ORB PATCH: optional hooks keep upstream/test-app builds independent. Only
+ * the global LVGL mutex counts; draw-worker synchronization is not UI ownership. */
+extern void orb_watchdog_lv_lock(const char *owner) __attribute__((weak));
+extern void orb_watchdog_lv_unlock(void) __attribute__((weak));
+extern void orb_watchdog_display_fault(void) __attribute__((weak, noreturn));
+#endif
 
 /*********************
  *      DEFINES
@@ -141,6 +150,10 @@ lv_result_t lv_mutex_lock(lv_mutex_t * pxMutex)
         return LV_RESULT_INVALID;
     }
 
+#ifdef ESP_PLATFORM
+    if(pxMutex == &globals->lv_general_mutex && orb_watchdog_lv_lock)
+        orb_watchdog_lv_lock(pcTaskGetName(NULL));
+#endif
     return LV_RESULT_OK;
 }
 
@@ -177,6 +190,12 @@ lv_result_t lv_mutex_unlock(lv_mutex_t * pxMutex)
         return LV_RESULT_INVALID;
     }
 
+#ifdef ESP_PLATFORM
+    /* Publish after a successful release. Hooks track task identity so an
+     * already-acquired new owner cannot be cleared by this old owner's exit. */
+    if(pxMutex == &globals->lv_general_mutex && orb_watchdog_lv_unlock)
+        orb_watchdog_lv_unlock();
+#endif
     return LV_RESULT_OK;
 }
 
@@ -205,6 +224,13 @@ lv_result_t lv_thread_sync_wait(lv_thread_sync_t * pxCond)
     /* If the cond is uninitialized, perform initialization. */
     prvCheckCondInit(pxCond);
 
+#ifdef ESP_PLATFORM
+    /* Only the global mutex owner waits for render completion. Draw workers
+     * also use this primitive to wait for NEW work and may idle indefinitely. */
+    TickType_t xSyncWait = globals->lv_general_mutex.xMutex &&
+        xSemaphoreGetMutexHolder(globals->lv_general_mutex.xMutex) == xTaskGetCurrentTaskHandle() ?
+        pdMS_TO_TICKS(3000) : portMAX_DELAY;
+#endif
 #if LV_USE_FREERTOS_TASK_NOTIFY
     TaskHandle_t xCurrentTaskHandle = xTaskGetCurrentTaskHandle();
 
@@ -220,14 +246,30 @@ lv_result_t lv_thread_sync_wait(lv_thread_sync_t * pxCond)
 
     if(xSyncSygnal == pdFALSE) {
         /* Wait for other task to notify this task. */
+#ifdef ESP_PLATFORM
+        /* ORB PATCH: a missing render-worker completion keeps draw buffers owned
+         * until the supervisor reboots; never return and reuse them on timeout. */
+        if(!ulTaskNotifyTake(pdTRUE, xSyncWait)) {
+            if(orb_watchdog_display_fault) orb_watchdog_display_fault();
+            abort();
+        }
+#else
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#endif
     }
     /* If the signal was received, no wait needs to be done */
 #else
     uint32_t ulLocalWaitingThreads;
 
     /* Acquire the mutex. */
+#ifdef ESP_PLATFORM
+    if(xSemaphoreTake(pxCond->xSyncMutex, xSyncWait) != pdTRUE) {
+        if(orb_watchdog_display_fault) orb_watchdog_display_fault();
+        abort();
+    }
+#else
     xSemaphoreTake(pxCond->xSyncMutex, portMAX_DELAY);
+#endif
 
     while(!pxCond->xSyncSignal) {
         /* Increase the counter of threads blocking on condition variable, then
@@ -243,10 +285,20 @@ lv_result_t lv_thread_sync_wait(lv_thread_sync_t * pxCond)
         if(xMutexStatus == pdTRUE) {
             BaseType_t xCondWaitStatus = xSemaphoreTake(
                                              pxCond->xCondWaitSemaphore,
+#ifdef ESP_PLATFORM
+                                             xSyncWait);
+            if(xCondWaitStatus != pdTRUE) {
+                if(orb_watchdog_display_fault) orb_watchdog_display_fault();
+                abort();
+            }
+            if(xSemaphoreTake(pxCond->xSyncMutex, xSyncWait) != pdTRUE) {
+                if(orb_watchdog_display_fault) orb_watchdog_display_fault();
+                abort();
+            }
+#else
                                              portMAX_DELAY);
-
-            /* Relock the mutex. */
             xSemaphoreTake(pxCond->xSyncMutex, portMAX_DELAY);
+#endif
 
             if(xCondWaitStatus != pdTRUE) {
                 LV_LOG_ERROR("xSemaphoreTake(xCondWaitSemaphore) failed!");

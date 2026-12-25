@@ -8,6 +8,7 @@ bool agents_projection_begin(agents_state_t *state, const orb_screen_update_t *u
         update->model->size != sizeof(orb_app_agents_model_t)) return false;
     const orb_app_agents_model_t *model = update->model->data;
     if (!model->model) return false;
+    state->sliced = model->sliced;
     state->projected_page = model->page;
     state->model = model->model;
     state->idle = model->idle;
@@ -28,14 +29,41 @@ bool agents_projection_begin(agents_state_t *state, const orb_screen_update_t *u
 bool agents_projection_current(agents_state_t *state)
 {
     orb_screen_host_t *host = orb_screen_host(state->instance);
+    bool building = orb_screen_build_plan(state->instance) || state->building;
     orb_screen_update_t update = {0};
-    return host && host->config.project &&
-        host->config.project(host->config.context, state->surface, &update) &&
-        agents_projection_begin(state, &update);
+    if (!host || !host->config.project ||
+        !host->config.project(host->config.context, state->surface, &update) ||
+        !agents_projection_begin(state, &update)) return false;
+    if (building && state->build_projection) {
+        if (state->build_projection->model_revision != state->model->revision) return false;
+        state->build_projection->projection.model = state->model;
+        orb_screen_model_t view = {&state->build_projection->projection, sizeof(orb_app_agents_model_t)};
+        return agents_projection_begin(state, &(orb_screen_update_t){.model = &view});
+    }
+    if (!building) return true;
+    /* Membership and every auxiliary branch input belong to this candidate,
+     * rather than to the next idle publication or receipt mutation. */
+    agents_build_projection_t *epoch = orb_screen_alloc(state->instance, sizeof(*epoch));
+    if (!epoch) return false;
+    epoch->projection = *(const orb_app_agents_model_t *)update.model->data;
+    epoch->model_revision = state->model->revision;
+    if (state->idle) { epoch->idle = *state->idle; epoch->projection.idle = &epoch->idle; }
+    if (state->selection) { epoch->selection = *state->selection; epoch->projection.selection = &epoch->selection; }
+    if (state->receipt) { epoch->receipt = *state->receipt; epoch->projection.receipt = &epoch->receipt; }
+    state->build_projection = epoch;
+    orb_screen_model_t view = {&epoch->projection, sizeof(epoch->projection)};
+    return agents_projection_begin(state, &(orb_screen_update_t){.model = &view});
+}
+
+void agents_build_projection_end(agents_state_t *state)
+{
+    orb_screen_free(state->instance, state->build_projection);
+    state->build_projection = NULL;
 }
 
 void agents_projection_end(agents_state_t *state)
 {
+    if (state->build_projection) state->build_projection->projection.model = NULL;
     state->model = NULL;
     state->idle = NULL;
     state->selection = NULL;

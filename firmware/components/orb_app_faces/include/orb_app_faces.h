@@ -45,3 +45,5 @@ void orb_app_faces_rotary_finish(orb_screen_instance_t *instance, bool commit);
 bool orb_app_faces_retain(orb_screen_instance_t *instance, lv_obj_t *root);
 bool orb_app_faces_resume(orb_screen_instance_t *instance, lv_obj_t *page);
 bool orb_app_faces_retained(orb_screen_instance_t *instance);
+
+bool orb_app_faces_content_context(orb_screen_instance_t *instance, orb_faces_context_t *context);

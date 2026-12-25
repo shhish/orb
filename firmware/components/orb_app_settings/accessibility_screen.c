@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_app_settings_accessibility.h"
 #include "orb_fonts.h"
 #include "orb_input.h"
@@ -144,19 +146,25 @@ static lv_obj_t *preference_row(orb_screen_instance_t *instance, unsigned index,
 {
     accessibility_state_t *state = orb_screen_state(instance);
     bool toggle = !state->page && index > 0;
-    lv_obj_t *row = orb_kit_row_create(state->list, &(orb_kit_row_config_t){
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    if (!orb_screen_kit_row(plan, state->list, &state->rows[index], &(orb_kit_row_config_t){
         .title = title, .subtitle = detail,
         .glyph = icon && icon[0] ? icon : s_glyphs[0], .accent = ORB_KIT_GREY,
         .show_switch = toggle, .checked = toggle && !strcmp(orb_app_settings_accessibility_value(instance, index), "On"),
         .value = state->page == ORB_SETTINGS_ACCESS_TEXT_SIZE_PAGE && index == state->model.content_size ? ORB_ICON_CHECK : NULL,
-    });
-    lv_obj_set_user_data(row, (void *)(uintptr_t)(state->page == ORB_SETTINGS_ACCESSIBILITY_PAGE ?
-        420 + index : 430 + index));
-    lv_obj_set_event_bubble(row, true);
-    lv_obj_add_event_cb(row, clicked, toggle ? LV_EVENT_VALUE_CHANGED : LV_EVENT_CLICKED, instance);
-    orb_kit_row_set_enabled(row, state->model.interactive);
-    state->rows[index] = row;
-    orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+    })) return NULL;
+    lv_obj_t *row = state->rows[index];
+    int bind = orb_build_plan_chunk(plan);
+    if (bind < 0) return NULL;
+    if (bind) {
+        lv_obj_set_user_data(row, (void *)(uintptr_t)(state->page == ORB_SETTINGS_ACCESSIBILITY_PAGE ?
+            420 + index : 430 + index));
+        lv_obj_set_event_bubble(row, true);
+        lv_obj_add_event_cb(row, clicked, toggle ? LV_EVENT_VALUE_CHANGED : LV_EVENT_CLICKED, instance);
+        orb_kit_row_set_enabled(row, state->model.interactive);
+        state->rows[index] = row;
+        orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+    }
     return row;
 }
 
@@ -171,67 +179,72 @@ static void build(orb_screen_instance_t *instance)
 {
     accessibility_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_clean(root);
-    state->list = state->detail_toggle = NULL;
-    memset(state->rows, 0, sizeof(state->rows));
-    orb_settings_list_page_t reading = {0};
-    if (state->page <= ORB_SETTINGS_ACCESS_TEXT_SIZE_PAGE) {
-        orb_settings_list_page_begin(root, state->page ? s_names[state->page - 1] : "Accessibility", &reading);
-        state->heading = reading.heading;
-        state->list = reading.list;
-    } else state->heading = orb_kit_rim_title_create(root, s_names[state->page - 1], ORB_KIT_SECONDARY);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        lv_obj_clean(root);
+        state->list = state->detail_toggle = NULL;
+        memset(state->rows, 0, sizeof(state->rows));
+        if (state->page <= ORB_SETTINGS_ACCESS_TEXT_SIZE_PAGE) {
+            orb_settings_list_page_t reading = {0};
+            orb_settings_list_page_begin(root, state->page ? s_names[state->page - 1] : "Accessibility", &reading);
+            state->heading = reading.heading; state->list = reading.list;
+        } else state->heading = orb_kit_rim_title_create_lazy(root, s_names[state->page - 1], ORB_KIT_SECONDARY);
+    }
     if (!state->page) {
-        for (unsigned i = 0; i < 5; i++)
-            preference_row(instance, i, s_names[i],
-                i ? "" : orb_app_settings_accessibility_value(instance, i), s_glyphs[i]);
-        if (state->model.notice[0])
-            orb_settings_list_page_status(root, state->list, state->model.notice);
-        orb_settings_list_page_end(&reading);
+        for (unsigned i = 0; i < 5; i++) {
+            if (!preference_row(instance, i, s_names[i],
+                i ? "" : orb_app_settings_accessibility_value(instance, i), s_glyphs[i])) return;
+        }
+        ORB_BUILD_PART(plan) {
+            if (state->model.notice[0]) orb_settings_list_page_status(root, state->list, state->model.notice);
+        }
     } else if (state->page == ORB_SETTINGS_ACCESS_TEXT_SIZE_PAGE) {
         static const char *s_sizes[] = {"Default", "Larger", "Largest"};
-        /* The sample uses the real selected Body style, so it follows the
-         * applied size and Bold Text without temporary global font changes. */
-        /* HIG §§3/8: a single short status occupies the sample's safe chord;
-         * radio rows retain their applied selection and readable titles. */
-        if (state->model.notice[0]) orb_kit_status_caption_create(root, state->model.notice, 104);
-        else orb_kit_page_label(root, "Preview text", ORB_TEXT_BODY, false, 233, 104, 330, 1, ORB_LABEL);
-        lv_obj_set_y(state->list, 164);
-        lv_obj_set_height(state->list, 264);
-        lv_obj_t *selected = NULL;
-        for (unsigned i = 0; i < ORB_CONTENT_SIZE_COUNT; i++) {
-            lv_obj_t *row = preference_row(instance, i, s_sizes[i], "", s_glyphs[0]);
-            if (i == state->model.content_size) selected = row;
+        ORB_BUILD_PART(plan) {
+            if (state->model.notice[0]) orb_kit_status_caption_create(root, state->model.notice, 104);
+            else orb_kit_page_label(root, "Preview text", ORB_TEXT_BODY, false, 233, 104, 330, 1, ORB_LABEL);
+            lv_obj_set_y(state->list, 164); lv_obj_set_height(state->list, 264);
         }
-        orb_settings_list_page_end(&reading);
-        orb_settings_list_page_focus(state->list, selected);
+        for (unsigned i = 0; i < ORB_CONTENT_SIZE_COUNT; i++)
+            if (!preference_row(instance, i, s_sizes[i], "", s_glyphs[0])) return;
     } else {
-        if (state->model.notice[0]) orb_kit_status_caption_create(root, state->model.notice, 210);
-        else detail_label(root, s_details[state->page - 1], ORB_LABEL_LEGACY_SECONDARY);
-        const char *value = orb_app_settings_accessibility_value(instance, state->page - 1);
-        lv_obj_t *toggle = orb_kit_switch_create(root, !strcmp(value, "On"), ORB_KIT_PLAY);
-        state->detail_toggle = toggle;
-        lv_obj_set_pos(toggle, 193, 326);
-        lv_obj_set_user_data(toggle, (void *)(uintptr_t)265);
-        lv_obj_add_event_cb(toggle, clicked, LV_EVENT_VALUE_CHANGED, instance);
-        orb_kit_control_set_enabled(toggle, state->model.interactive);
-
+        ORB_BUILD_PART(plan) {
+            if (state->model.notice[0]) orb_kit_status_caption_create(root, state->model.notice, 210);
+            else detail_label(root, s_details[state->page - 1], ORB_LABEL_LEGACY_SECONDARY);
+        }
+        ORB_BUILD_PART(plan) {
+            const char *value = orb_app_settings_accessibility_value(instance, state->page - 1);
+            lv_obj_t *toggle = orb_kit_switch_create(root, !strcmp(value, "On"), ORB_KIT_PLAY);
+            state->detail_toggle = toggle;
+            lv_obj_set_pos(toggle, 193, 326);
+            lv_obj_set_user_data(toggle, (void *)(uintptr_t)265);
+            lv_obj_add_event_cb(toggle, clicked, LV_EVENT_VALUE_CHANGED, instance);
+            orb_kit_control_set_enabled(toggle, state->model.interactive);
+        }
     }
-    lv_obj_move_foreground(state->heading);
-    orb_screen_page_bind(instance, state->list, state->heading);
+    if (!orb_screen_kit_finish(plan, state->list, state->heading, 120)) return;
+    ORB_BUILD_PART(plan) {
+        if (state->page == ORB_SETTINGS_ACCESS_TEXT_SIZE_PAGE)
+            orb_settings_list_page_focus(state->list, state->rows[state->model.content_size]);
+        lv_obj_move_foreground(state->heading);
+        orb_screen_page_bind(instance, state->list, state->heading);
+    }
 }
 
 static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *args)
 {
     accessibility_state_t *state = orb_screen_state(instance);
-    state->page = args->page <= ORB_SETTINGS_ACCESS_CONTRAST_PAGE ? args->page : ORB_SETTINGS_ACCESSIBILITY_PAGE;
-    lv_obj_set_clickable(orb_screen_root(instance), false);
-    lv_obj_set_event_bubble(orb_screen_root(instance), true);
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context,
-        ORB_SETTINGS_ACCESSIBILITY_SCREEN_ID, &projection) && projection.model &&
-        projection.model->data && projection.model->size == sizeof(state->model))
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
+    if (orb_screen_build_first(instance)) {
+        state->page = args->page <= ORB_SETTINGS_ACCESS_CONTRAST_PAGE ? args->page : ORB_SETTINGS_ACCESSIBILITY_PAGE;
+        lv_obj_set_clickable(orb_screen_root(instance), false);
+        lv_obj_set_event_bubble(orb_screen_root(instance), true);
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context,
+            ORB_SETTINGS_ACCESSIBILITY_SCREEN_ID, &projection) && projection.model &&
+            projection.model->data && projection.model->size == sizeof(state->model))
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+    }
     build(instance);
     return state->heading && (state->page > ORB_SETTINGS_ACCESS_TEXT_SIZE_PAGE || state->list);
 }
@@ -264,6 +277,7 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
             !strcmp(orb_app_settings_accessibility_value(instance, state->page - 1), "On"), true);
     }
     if (!rebuild && state->model.interactive == model.interactive) return;
+    if (rebuild && !orb_screen_structure_ready(instance)) return;
     int32_t scroll = state->list ? lv_obj_get_scroll_y(state->list) : 0;
     bool selection_changed = state->model.content_size != model.content_size;
     state->model = model;
@@ -304,7 +318,8 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
     if (value.page > ORB_SETTINGS_ACCESS_CONTRAST_PAGE) return false;
     if (state->page != value.page) {
         state->page = value.page;
-        build(instance);
+        orb_screen_restore_rebuild(instance, build);
+        return true;
     }
     if (value.scroll || (state->list && lv_obj_get_scroll_y(state->list)))
         orb_page_restore(state->list, &(orb_page_context_t){.scroll = value.scroll});

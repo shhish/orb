@@ -1,4 +1,5 @@
 #include "orb_nav_compositor_private.h"
+#include "orb_nav_compositor_maps.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -27,59 +28,6 @@ static uint16_t blend(uint16_t a, uint16_t b, unsigned amount)
     return (uint16_t)((r << 11) | (g << 5) | bl);
 }
 
-static bool prepare_background(orb_nav_compositor_t *c)
-{
-    unsigned slot = 0;
-    while (slot == c->from || slot == c->to) slot++;
-    if (!orb_nav_compositor_admit_slot(c, slot)) return false;
-    /* HIG §6: depth is prepared once. Drag frames translate two immutable
-     * planes; they never rescale a whole screen or rebuild its controls. */
-    unsigned source = c->kind == ORB_NAV_TRANSITION_BACK ||
-        (c->kind == ORB_NAV_TRANSITION_IRIS && c->reverse) ? c->to : c->from;
-    /* Forward/reverse iris share the dimmed plane across descriptor swaps. */
-    if (c->prepared_valid && c->prepared == slot && c->prepared_kind == c->kind &&
-        c->prepared_source == c->slots[source].pixels &&
-        c->prepared_revision == c->slots[source].revision) {
-        c->stats.background_hits++;
-        return true;
-    }
-    c->prepared = slot;
-    c->prepared_valid = true;
-    c->prepared_kind = c->kind;
-    c->prepared_source = c->slots[source].pixels;
-    c->prepared_revision = c->slots[source].revision;
-    c->stats.background_prepares++;
-    snapshot_t *s = &c->slots[slot];
-    if (c->kind == ORB_NAV_TRANSITION_IRIS) {
-        /* HIG §§1/6: a uniform, slight dim separates the launch place from
-         * the revealed destination. Prepare it once, without blur or a glow;
-         * the aperture itself is the only moving boundary. */
-        for (size_t i = 0; i < (size_t)c->width * c->height; i++)
-            s->pixels[i] = blend(0, c->slots[source].pixels[i], 205);
-        s->valid = false; s->capturing = false;
-        return true;
-    }
-    float scale = c->kind == ORB_NAV_TRANSITION_BACK ? 0.96f : 0.92f;
-    /* A sheet arrives over a clearly receded place (polish #4): 40%, so the
-     * slab's title and controls lead and the Face's clock reads as depth. */
-    unsigned opacity = c->kind == ORB_NAV_TRANSITION_BACK ? 256 : 102;
-    float cx = (c->width - 1) * .5f, cy = (c->height - 1) * .5f;
-    int16_t source_x[1024];
-    for (unsigned x = 0; x < c->width; x++) source_x[x] = (int16_t)lroundf((x - cx) / scale + cx);
-    for (unsigned y = 0; y < c->height; y++) {
-        int sy = (int)lroundf((y - cy) / scale + cy);
-        for (unsigned x = 0; x < c->width; x++) {
-            int sx = source_x[x];
-            uint16_t value = 0;
-            if (sx >= 0 && sx < c->width && sy >= 0 && sy < c->height)
-                value = c->slots[source].pixels[(size_t)sy * c->width + sx];
-            s->pixels[(size_t)y * c->width + x] = opacity == 256 ? value : blend(0, value, opacity);
-        }
-    }
-    s->valid = false; s->capturing = false;
-    return true;
-}
-
 bool orb_nav_compositor_begin(orb_nav_compositor_t *c, orb_nav_transition_kind_t kind,
                              unsigned from, unsigned to, orb_nav_direction_t direction,
                              const orb_nav_token_rect_t *token, bool reverse, bool reduce_motion)
@@ -87,7 +35,7 @@ bool orb_nav_compositor_begin(orb_nav_compositor_t *c, orb_nav_transition_kind_t
     if (!slot_exists(c, from) || !slot_exists(c, to) ||
         (from == to && kind != ORB_NAV_TRANSITION_BOUNDARY) ||
         !c->slots[from].valid || !c->slots[to].valid) return false;
-    c->active = false;
+    c->active = c->provisional = false;
     c->from = from; c->to = to; c->kind = kind; c->direction = direction;
     c->reverse = reverse; c->reduced_motion = reduce_motion;
     c->glyph_visible = false;
@@ -97,7 +45,7 @@ bool orb_nav_compositor_begin(orb_nav_compositor_t *c, orb_nav_transition_kind_t
     c->fade_elapsed = 0;
     if (!reduce_motion && (kind == ORB_NAV_TRANSITION_SHEET || kind == ORB_NAV_TRANSITION_BACK ||
                           kind == ORB_NAV_TRANSITION_IRIS) &&
-        !prepare_background(c)) return false;
+        !orb_nav_compositor_prepare_background(c)) return false;
     c->active = c->dragging = true;
     return true;
 }
@@ -121,7 +69,7 @@ float orb_nav_compositor_reverse_iris_round_start(orb_nav_compositor_t *c)
      * canvas for several frames. Skip that source-identical interval too:
      * compare immutable planes once at admission, never during rendering. */
     const uint16_t *source = c->slots[c->from].pixels;
-    const uint16_t *backdrop = c->slots[c->prepared].pixels;
+    const uint16_t *backdrop = c->slots[c->to].pixels;
     int32_t token_x2 = c->token.x * 2 + c->token.width;
     int32_t token_y2 = c->token.y * 2 + c->token.height;
     int64_t panel_diameter = (c->width < c->height ? c->width : c->height) + 1;
@@ -130,15 +78,31 @@ float orb_nav_compositor_reverse_iris_round_start(orb_nav_compositor_t *c)
     for (unsigned y = 0; y < c->height; y++) {
         int64_t panel_y2 = (int64_t)y * 2 - (c->height - 1);
         int64_t token_dy2 = (int64_t)y * 2 - token_y2;
-        for (unsigned x = 0; x < c->width; x++) {
-            size_t index = (size_t)y * c->width + x;
-            if (source[index] == backdrop[index]) continue;
+        /* Search each chord from its farther end. Once an endpoint lies
+         * inside the best radius, every remaining pixel on that chord does
+         * too. Black canvas never needs dimming. This preserves the exact
+         * invisible prefix without a full-frame depth scan before Back. */
+        unsigned band = y / 32;
+        int left = c->slots[c->from].ink[band].left < c->slots[c->to].ink[band].left ?
+            c->slots[c->from].ink[band].left : c->slots[c->to].ink[band].left;
+        int right = (c->slots[c->from].ink[band].right > c->slots[c->to].ink[band].right ?
+            c->slots[c->from].ink[band].right : c->slots[c->to].ink[band].right) - 1;
+        while (left <= right) {
+            int64_t ld = (int64_t)left * 2 - token_x2;
+            int64_t rd = (int64_t)right * 2 - token_x2;
+            bool take_left = ld * ld > rd * rd;
+            int x = take_left ? left++ : right--;
+            int64_t dx = take_left ? ld : rd;
+            uint64_t square = (uint64_t)(dx * dx + token_dy2 * token_dy2);
+            if (square <= farthest_square) break;
             int64_t panel_x2 = (int64_t)x * 2 - (c->width - 1);
             if (panel_x2 * panel_x2 + panel_y2 * panel_y2 >= panel_diameter * panel_diameter) continue;
-            int64_t token_dx2 = (int64_t)x * 2 - token_x2;
-            uint64_t square = (uint64_t)(token_dx2 * token_dx2 + token_dy2 * token_dy2);
-            if (square > farthest_square) farthest_square = square;
+            size_t index = (size_t)y * c->width + x;
+            if (!source[index] && !backdrop[index]) continue;
+            if (source[index] == orb_nav_dim(backdrop[index], 205)) continue;
+            farthest_square = square;
             differs = true;
+            break;
         }
     }
     if (differs) distance = sqrtf((float)farthest_square) * .5f;
@@ -271,7 +235,12 @@ bool orb_nav_compositor_tick(orb_nav_compositor_t *c, uint32_t elapsed_ms)
 
 void orb_nav_compositor_cancel(orb_nav_compositor_t *c)
 {
-    if (c) { c->active = c->dragging = false; c->position = c->target = c->velocity = 0; }
+    if (!c) return;
+    if (c->provisional) {
+        c->slots[c->to].valid = c->slots[c->to].filled = c->slots[c->to].capturing = false;
+    }
+    c->active = c->dragging = c->provisional = false;
+    c->position = c->target = c->velocity = 0;
 }
 
 bool orb_nav_compositor_active(const orb_nav_compositor_t *c) { return c && c->active; }
@@ -472,25 +441,56 @@ static void translated_row(const orb_nav_compositor_t *c, unsigned slot, int dx,
               c->slots[slot].pixels + (size_t)sy * c->width + left - dx, right - left, swapped);
 }
 
-/* HIG §6 / polish #3-#4: translate the complete rectangular plane. The
- * hardware bezel supplies the only circular clip; a second moving disc mask
- * cuts controls into wedges and reveals the underlying place through corners. */
+/* HIG §6: sample the same receded place without retaining its full plane.
+ * The panel's fixed-size maps live in flash; portable sizes keep the oracle's
+ * float/lroundf order. Only uncovered spans are sampled. */
+static int backdrop_coordinate(int position, int extent, bool back)
+{
+    if (extent == 466) return back ? s_backdrop_96[position] : s_backdrop_92[position];
+    float center = (extent - 1) * .5f;
+    return (int)lroundf((position - center) / (back ? .96f : .92f) + center);
+}
+
+static void backdrop_span(const orb_nav_compositor_t *c, int x, int y, int width,
+                          uint8_t *dst, bool swapped)
+{
+    bool back = c->kind == ORB_NAV_TRANSITION_BACK;
+    int sy = backdrop_coordinate(y, c->height, back);
+    const uint16_t *source = c->slots[back ? c->to : c->from].pixels;
+    if (sy < 0 || sy >= c->height) { memset(dst, 0, (size_t)width * 2); return; }
+    source += (size_t)sy * c->width;
+    /* Hoist the fixed-panel dispatch: IDF must not call the generic float
+     * coordinate helper once per gathered PSRAM pixel. */
+    const int16_t *map = c->width == 466 ? (back ? s_backdrop_96 : s_backdrop_92) : NULL;
+    for (int col = 0; col < width; col++) {
+        int sx = map ? map[x + col] : backdrop_coordinate(x + col, c->width, back);
+        uint16_t value = sx < 0 || sx >= c->width ? 0 : source[sx];
+        if (!back) value = orb_nav_dim(value, 102);
+        /* Byte stores also support odd capture destinations on S3, without
+         * calling IDF's non-builtin memcpy for every gathered pixel. */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        dst[col * 2] = swapped ? value >> 8 : value & 255;
+        dst[col * 2 + 1] = swapped ? value & 255 : value >> 8;
+#else
+        dst[col * 2] = value >> 8;
+        dst[col * 2 + 1] = value & 255;
+#endif
+    }
+}
+
 static void overlay_row(const orb_nav_compositor_t *c, unsigned slot, int dx, int dy,
                         int x, int y, int width, uint8_t *dst, bool swapped)
 {
-    const uint16_t *background = c->slots[c->prepared].pixels + (size_t)y * c->width + x;
     int sy = y - dy;
     int left = x > dx ? x : dx;
     int right = x + width < dx + c->width ? x + width : dx + c->width;
     if (sy < 0 || sy >= c->height || left >= right) {
-        copy_span(dst, background, width, swapped);
+        backdrop_span(c, x, y, width, dst, swapped);
         return;
     }
-    /* Immutable planes permit disjoint spans: one PSRAM read per pixel. */
-    copy_span(dst, background, left - x, swapped);
+    backdrop_span(c, x, y, left - x, dst, swapped);
     translated_row(c, slot, dx, dy, x, y, width, dst, swapped);
-    copy_span(dst + (size_t)(right - x) * 2, background + right - x,
-              x + width - right, swapped);
+    backdrop_span(c, right, y, x + width - right, dst + (size_t)(right - x) * 2, swapped);
 }
 
 /* Plan only the row about to be copied; no mask, extra plane or arena.
@@ -539,30 +539,69 @@ static void iris_plan_row(const iris_frame_t *frame, int y, iris_row_t *plan)
     }
 }
 
+/* RGB channels from two pixels occupy independent 16-bit lanes. The
+ * products never carry between lanes; +128 before >>8 matches blend(0,p,205).
+ * Reuse the SIMD stream copy into DMA, then transform internal words once. */
+static uint32_t dim_pair(uint32_t pair)
+{
+    uint32_t r = (((pair >> 11) & 0x001f001fu) * 205u + 0x00800080u) >> 8;
+    uint32_t g = (((pair >> 5) & 0x003f003fu) * 205u + 0x00800080u) >> 8;
+    uint32_t b = ((pair & 0x001f001fu) * 205u + 0x00800080u) >> 8;
+    return ((r & 0x001f001fu) << 11) | ((g & 0x003f003fu) << 5) | (b & 0x001f001fu);
+}
+
+static void dim_span(uint8_t *dst, const uint16_t *src, int count, bool swapped)
+{
+    if (count <= 0) return;
+    copy_span(dst, src, count, false);
+    /* Odd capture addresses cannot be word-aligned with a halfword peel. */
+    while (count && ((uintptr_t)dst & 3)) {
+        uint16_t pixel = (uint16_t)(dst[0] | dst[1] << 8);
+        pixel = orb_nav_dim(pixel, 205);
+        dst[0] = swapped ? pixel >> 8 : pixel & 255;
+        dst[1] = swapped ? pixel & 255 : pixel >> 8;
+        dst += 2; count--;
+    }
+    typedef uint32_t __attribute__((__may_alias__)) dim_word_t;
+    dim_word_t *words = (dim_word_t *)dst;
+    while (count >= 2) {
+        uint32_t pair = dim_pair(*words);
+        if (swapped) pair = ((pair & 0xff00ff00u) >> 8) | ((pair & 0x00ff00ffu) << 8);
+        *words++ = pair; count -= 2;
+    }
+    if (count) {
+        dst = (uint8_t *)words;
+        uint16_t pixel = orb_nav_dim((uint16_t)(dst[0] | dst[1] << 8), 205);
+        dst[0] = swapped ? pixel >> 8 : pixel & 255;
+        dst[1] = swapped ? pixel & 255 : pixel >> 8;
+    }
+}
+
 static void iris_row(const orb_nav_compositor_t *c, const iris_row_t *plan,
                      int x, int y, int width, uint8_t *dst, bool swapped)
 {
     unsigned inside = c->reverse ? c->from : c->to;
     const uint16_t *inner = c->slots[inside].pixels + (size_t)y * c->width;
-    const uint16_t *outer = c->slots[c->prepared].pixels + (size_t)y * c->width;
+    const uint16_t *outer = c->slots[c->reverse ? c->to : c->from].pixels + (size_t)y * c->width;
     if (plan->source) {
-        copy_span(dst, (plan->source == 2 ? inner : outer) + x, width, swapped);
+        if (plan->source == 2) copy_span(dst, inner + x, width, swapped);
+        else dim_span(dst, outer + x, width, swapped);
         return;
     }
     int left = plan->left > x ? plan->left : x;
     int right = plan->right < x + width - 1 ? plan->right : x + width - 1;
     /* Disjoint immutable spans avoid rereading the covered PSRAM plane. */
     if (left <= right) {
-        copy_span(dst, outer + x, left - x, swapped);
+        dim_span(dst, outer + x, left - x, swapped);
         copy_span(dst + (size_t)(left - x) * 2, inner + left, right - left + 1, swapped);
-        copy_span(dst + (size_t)(right + 1 - x) * 2, outer + right + 1, x + width - right - 1, swapped);
-    } else copy_span(dst, outer + x, width, swapped);
+        dim_span(dst + (size_t)(right + 1 - x) * 2, outer + right + 1, x + width - right - 1, swapped);
+    } else dim_span(dst, outer + x, width, swapped);
     if (plan->edge_left >= x && plan->edge_left < x + width)
         put_pixel(dst + (size_t)(plan->edge_left - x) * 2,
-            blend(outer[plan->edge_left], inner[plan->edge_left], plan->alpha_left), swapped);
+            blend(orb_nav_dim(outer[plan->edge_left], 205), inner[plan->edge_left], plan->alpha_left), swapped);
     if (plan->edge_right >= x && plan->edge_right < x + width)
         put_pixel(dst + (size_t)(plan->edge_right - x) * 2,
-            blend(outer[plan->edge_right], inner[plan->edge_right], plan->alpha_right), swapped);
+            blend(orb_nav_dim(outer[plan->edge_right], 205), inner[plan->edge_right], plan->alpha_right), swapped);
 }
 
 bool orb_nav_compositor_render_band(orb_nav_compositor_t *c, int x, int y,
@@ -573,11 +612,11 @@ bool orb_nav_compositor_render_band(orb_nav_compositor_t *c, int x, int y,
         y + height > c->height || stride < (size_t)width * 2 ||
         !c->slots[c->from].valid || !c->slots[c->to].valid) return false;
     /* DMA ownership must never alias an immutable snapshot, including an
-     * interior pointer or the sheet's prepared plane. */
+     * interior pointer into either retained plane. */
     uintptr_t output_begin = (uintptr_t)pixels;
     uintptr_t output_end = output_begin + (size_t)(height - 1) * stride + (size_t)width * 2;
     size_t snapshot_bytes = (size_t)c->width * c->height * 2;
-    for (unsigned slot = 0; slot < ORB_NAV_SNAPSHOT_SLOTS; slot++) {
+    for (unsigned slot = 0; slot < ORB_NAV_PLANES; slot++) {
         uintptr_t source_begin = (uintptr_t)c->slots[slot].pixels;
         if (source_begin && output_begin < source_begin + snapshot_bytes && output_end > source_begin) return false;
     }
@@ -644,4 +683,41 @@ bool orb_nav_compositor_render_band(orb_nav_compositor_t *c, int x, int y,
 void orb_nav_compositor_stats(const orb_nav_compositor_t *c, orb_nav_compositor_stats_t *stats)
 {
     if (c && stats) *stats = c->stats;
+}
+
+bool orb_nav_compositor_destination_visible(const orb_nav_compositor_t *c, int x, int y)
+{
+    if (!c) return false;
+    if (c->reduced_motion) return true;
+    if (c->kind == ORB_NAV_TRANSITION_BOUNDARY) return false;
+    float p = fminf(1.f, fmaxf(0.f, c->position));
+    if (c->kind == ORB_NAV_TRANSITION_IRIS) {
+        float cx = c->token.x + c->token.width * .5f, cy = c->token.y + c->token.height * .5f;
+        float far_x = fmaxf(cx, c->width - 1 - cx), far_y = fmaxf(cy, c->height - 1 - cy);
+        float initial = fmaxf(c->token.width, c->token.height) * .5f;
+        float amount = c->reverse ? 1 - p : p;
+        float radius = initial + (hypotf(far_x, far_y) + 1 - initial) * amount;
+        bool inside = hypotf(x - cx, y - cy) <= radius;
+        return c->reverse ? !inside : inside;
+    }
+    if (c->kind == ORB_NAV_TRANSITION_BACK) {
+        return c->direction == ORB_NAV_DIRECTION_RIGHT ? x < p * c->width :
+            c->direction == ORB_NAV_DIRECTION_LEFT ? x > c->width * (1 - p) :
+            c->direction == ORB_NAV_DIRECTION_DOWN ? y < p * c->height : y > c->height * (1 - p);
+    }
+    return true;
+}
+
+void orb_nav_compositor_incoming_offset(const orb_nav_compositor_t *c, int *x, int *y)
+{
+    *x = *y = 0;
+    if (!c || c->reduced_motion || (c->kind != ORB_NAV_TRANSITION_SLIDE && c->kind != ORB_NAV_TRANSITION_SHEET)) return;
+    float p = fminf(1.f, fmaxf(0.f, c->position));
+    int sign = c->direction == ORB_NAV_DIRECTION_LEFT || c->direction == ORB_NAV_DIRECTION_UP ? -1 : 1;
+    bool horizontal = c->direction == ORB_NAV_DIRECTION_LEFT || c->direction == ORB_NAV_DIRECTION_RIGHT;
+    int size = horizontal ? c->width : c->height;
+    int incoming = (int)lrintf(c->position * size * sign) - sign *
+        (size + (int)lrintf(.06f * size * sinf((float)M_PI * p)));
+    if (horizontal) *x = incoming;
+    else *y = incoming;
 }

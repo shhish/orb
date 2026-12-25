@@ -18,7 +18,7 @@ prelude = r"""
 #include <string.h>
 #include <stdio.h>
 #include "link_control.h"
-static void link_radio_rx(size_t bytes) {(void)bytes;}
+static void link_radio_rx_message(const char *text,size_t bytes,bool binary) {(void)text;(void)bytes;(void)binary;}
 #define LINK_MAX_MSG 16384
 #define EXT_MAX_MSG 4096
 #define pdTRUE 1

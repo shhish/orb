@@ -17,6 +17,11 @@ start = view_header.index("typedef struct {")
 end = view_header.index("} orb_game_view_stats_t;", start) + len("} orb_game_view_stats_t;")
 source = view_header[start:end] + "\n" + source
 
+cache_header = (component.parent / "orb_ui/include/orb_glass_cache.h").read_text()
+cache_types = cache_header[
+    cache_header.index("typedef struct {") : cache_header.index("void orb_glass_cache_stats")
+]
+
 prelude = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -46,6 +51,7 @@ typedef struct { uint64_t frames, bands, pipeline_bands, pipeline_dropped, trans
 typedef struct { uint32_t asset_bytes; } orb_sound_stats_t;
 static unsigned sound_assets=344008;
 static void orb_sound_stats(orb_sound_stats_t *s) { s->asset_bytes=sound_assets; }
+static void orb_nav_compositor_warm_report(int (*report)(const char *, ...)) { (void)report; }
 static bool oom, locked;
 #if TEST_STATS
 static bool timeout;
@@ -67,6 +73,7 @@ static void heap_caps_free(void *p) { CHECK(p); frees++; free(p); }
 static void lv_lock(void) { CHECK(!locked); locked=true; }
 static void lv_unlock(void) { CHECK(locked); locked=false; }
 static void orb_glass_build_stats(orb_glass_build_stats_t *s) { CHECK(locked); masks_queries++; s->builds=5; }
+static void orb_glass_cache_stats(orb_glass_cache_stats_t *s) { CHECK(locked); s->hits=11; s->misses=7; s->evictions=3; s->deferrals=9; s->worst_slice_us=2001; s->budget_bytes=524288; }
 static void orb_display_counters(orb_display_counters_t *s) { CHECK(!locked); display_queries++; s->frames=19; }
 static int orb_display_pipeline_active(void) { return 1; }
 static void orb_devtools_heaptrace_report(orb_devtools_report_fn reply) { (void)reply; }
@@ -89,6 +96,10 @@ static void vTaskGetInfo(TaskHandle_t worker, TaskStatus_t *s, int highwater, in
 }
 #endif
 """
+prelude = prelude.replace(
+    "typedef struct { unsigned builds", cache_types + "\ntypedef struct { unsigned builds"
+)
+
 tests = r"""
 int main(void) {
     /* A failed optional detail allocation neither samples nor dereferences
@@ -101,6 +112,8 @@ int main(void) {
     CHECK(allocations==2 && frees==1 && !locked && masks_queries==1 && display_queries==1);
     CHECK(strstr(output,"@@ORBDEV MASKS builds=5") && strstr(output,"@@ORBDEV DISPLAY pipeline=1 frames=19"));
     CHECK(strstr(output,"@@ORBDEV HEAP_UNOWNED sound_assets=0"));
+    CHECK(strstr(output,"budget=524288") && strstr(output,"hits=11 misses=7 evictions=3 deferrals=9"));
+    CHECK(strstr(output,"worst_slice_us=2001"));
     for (unsigned i=0;i<100;i++) orb_devtools_heap_detail(report), output[0]=0;
     CHECK(allocations==frees+1);
     orb_devtools_game_cpu_t cpu;

@@ -21,7 +21,10 @@ import time
 import zlib
 from pathlib import Path
 
-import serial
+try:
+    import serial
+except ImportError:
+    serial = None
 
 LINE = re.compile(rb"@@([0-9a-f]{5}) ([A-Za-z0-9+/=]+)")
 BEGIN = re.compile(rb"@@ORBSHOT BEGIN (\d+) (\d+) rgb565le (\d+) (\d+) ([0-9a-f]{8})")
@@ -144,6 +147,7 @@ def command_timeout(command):
         "bench_transition": 1,
         "bench_quiet": 1,
         "bench_open": 1,
+        "bench_launch": 1,
         "bench_game": 2,
         "bench_nav": 2,
         "bench_scroll": 2,
@@ -155,6 +159,10 @@ def command_timeout(command):
     if words[0] == "bench_open":
         if words[1] not in ("play", "dot", "agents", "apps", "back"):
             raise ValueError("open surface must be play|dot|agents|apps|back")
+        return 20
+    if words[0] == "bench_launch":
+        if words[1] not in ("marble", "beads", "orbit", "ring-snake", "pop"):
+            raise ValueError("game must be marble|beads|orbit|ring-snake|pop")
         return 20
     if words[0] == "micrecord":
         return 90  # Five seconds capture, then bounded base64 stereo output.

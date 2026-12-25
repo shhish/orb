@@ -41,3 +41,5 @@ orb_screen_instance_t *orb_system_views_current(orb_system_views_t *views, orb_s
 bool orb_system_views_update(orb_system_views_t *views,
     const orb_shell_snapshot_t *status, const orb_shell_snapshot_t *previous);
 void orb_system_views_poll(orb_system_views_t *views, bool onboarding);
+
+bool orb_system_views_refresh(orb_system_views_t *, orb_shell_surface_t);

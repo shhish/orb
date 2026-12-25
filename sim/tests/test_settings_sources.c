@@ -256,6 +256,7 @@ static void preference_attribution(orb_screen_host_t *host)
     assert(orb_screen_update(&instance, &update));
     assert(orb_app_settings_sources_changed(&instance) == -1);
     assert(orb_screen_restore(&instance, context, size));
+    orb_test_screen_finish(&instance);
     assert(orb_app_settings_sources_changed(&instance) == -1);
     assert(!has_text(orb_screen_root(&instance), ORB_ICON_WARNING " Not saved"));
     assert(s_intents == before);
@@ -283,6 +284,7 @@ static void preference_attribution(orb_screen_host_t *host)
     create_projected(&instance, host, &update);
     assert(orb_screen_update(&instance, &update));
     assert(orb_screen_restore(&instance, context, size));
+    orb_test_screen_finish(&instance);
     assert(orb_app_settings_sources_changed(&instance) == 2);
     assert(s_intents == before);
     model.hub_pref_operation = 13;

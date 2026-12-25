@@ -212,3 +212,44 @@ bool orb_round_idle(void)
 {
     return s_chord_render_display && lv_tick_elaps(s_chord_render_tick) >= ORB_ROUND_IDLE_MS;
 }
+
+uint32_t orb_round_source_hash(lv_obj_t *obj, const lv_area_t *origin, uint32_t hash, bool root)
+{
+    lv_area_t a; lv_obj_get_coords(obj, &a);
+    const uintptr_t fields[] = {(uintptr_t)obj, a.x1 - origin->x1, a.y1 - origin->y1,
+        lv_area_get_width(&a), lv_area_get_height(&a), lv_obj_is_hidden(obj),
+        lv_color_to_u32(lv_obj_get_style_text_color(obj, 0)), lv_obj_get_style_text_opa(obj, 0),
+        root ? 0 : lv_obj_get_style_opa(obj, 0), root ? 0 : lv_color_to_u32(lv_obj_get_style_bg_color(obj, 0)),
+        root ? 0 : lv_obj_get_style_bg_opa(obj, 0),
+        root ? 0 : lv_obj_get_style_radius(obj, 0),
+        lv_obj_get_style_outline_width(obj, 0), lv_obj_get_style_outline_pad(obj, 0),
+        lv_obj_get_style_outline_opa(obj, 0), lv_obj_get_style_text_letter_space(obj, 0),
+        lv_obj_get_style_text_line_space(obj, 0),
+        (uintptr_t)lv_obj_get_style_text_font(obj, 0), orb_fonts_revision()};
+    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        hash = (hash ^ (uint32_t)fields[i]) * 16777619u;
+    if (lv_obj_check_type(obj, &lv_label_class))
+        for (const unsigned char *s = (const unsigned char *)lv_label_get_text(obj); *s; s++)
+            hash = (hash ^ *s) * 16777619u;
+    for (unsigned i = 0; i < lv_obj_get_child_count(obj); i++)
+        hash = orb_round_source_hash(lv_obj_get_child(obj, i), origin, hash, false);
+    return hash;
+}
+
+bool orb_round_source_trailing(lv_obj_t *child, int width, int x, int cw)
+{
+    lv_align_t align = lv_obj_get_style_align(child, 0);
+    return align == LV_ALIGN_RIGHT_MID || align == LV_ALIGN_TOP_RIGHT || align == LV_ALIGN_BOTTOM_RIGHT ||
+        (x > width / 2 && cw <= 128 && x + cw >= width - 24);
+}
+
+void orb_round_source_release_payload(round_chord_row_t *r)
+{
+    for (unsigned i = 0; i < r->count; i++) {
+        orb_round_text_dots_release(r->children[i].dots);
+        orb_ui_free(r->children[i].cut);
+    }
+    orb_ui_free(r->source_run_index);
+    orb_ui_free(r->pixels);
+    orb_ui_free(r);
+}

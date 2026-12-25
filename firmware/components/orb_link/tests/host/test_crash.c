@@ -9,6 +9,8 @@
 #include "link_crash.h"
 #include "link_crash_elf.h"
 #include "link_proto.h"
+#include "esp_app_desc.h"
+#include "orb_watchdog.h"
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%d: %s\n", __LINE__, #c); exit(1); } } while (0)
 #define REPORT_MS 60000
@@ -20,7 +22,9 @@ static uint8_t s_image[1024];
 static const esp_partition_t s_partition = {.address = 0x1f00000, .size = 0x100000};
 static unsigned s_reads, s_checks;
 static esp_err_t s_check_error, s_read_error;
-static bool s_panic, s_fail_send, s_fail_alloc;
+static bool s_panic, s_fail_send, s_fail_alloc, s_stale_fixture;
+static int s_reason;
+static unsigned s_commits;
 static cJSON *s_received;
 static bool s_have_power, s_end;
 static link_power_t s_power;
@@ -83,7 +87,25 @@ bool esp_ptr_executable(const void *pc)
     uintptr_t address = (uintptr_t)pc;
     return address >= 0x40000000 && address < 0x44000000;
 }
-int esp_reset_reason(void) { return s_panic ? 4 : 1; }
+int esp_reset_reason(void) { return s_reason; }
+const esp_app_desc_t *esp_app_get_description(void) {
+    static const esp_app_desc_t app = {.version="test-fw", .app_elf_sha256={1}};
+    return &app;
+}
+bool orb_watchdog_breadcrumb(orb_watchdog_breadcrumb_t *out) {
+    *out=(orb_watchdog_breadcrumb_t){.fault=3,.cache_illegal=32,.lock_owner="ui"}; return true;
+}
+int nvs_open(const char *name,int mode,int *h) { CHECK(!strcmp(name,"orb_crash")); *h=mode; return ESP_OK; }
+int nvs_set_blob(int h,const char *key,const void *data,size_t size) {
+    CHECK(h==1 && !strcmp(key,"reported") && data && size==32); return ESP_OK;
+}
+int nvs_get_blob(int h,const char *key,void *data,size_t *size) {
+    CHECK(h==0 && !strcmp(key,"reported") && *size==32);
+    if (!s_stale_fixture) return ESP_ERR_NOT_FOUND;
+    memcpy(data,s_image+sizeof(s_image)-32,32); return ESP_OK;
+}
+int nvs_commit(int h) { CHECK(h==1); s_commits++; return ESP_OK; }
+void nvs_close(int h) { (void)h; }
 const char *esp_err_to_name(esp_err_t error)
 {
     return error == ESP_ERR_NOT_FOUND ? "ESP_ERR_NOT_FOUND" : "ESP_ERR_INVALID_CRC";
@@ -110,6 +132,9 @@ int main(int argc, char **argv)
 {
     CHECK(argc == 2);
     s_panic = strcmp(argv[1], "normal") != 0;
+    s_reason = !s_panic ? 1 : !strcmp(argv[1], "task-wdt") ? 6 :
+               !strcmp(argv[1], "int-wdt") ? 5 : 4;
+    s_stale_fixture = !strcmp(argv[1], "stale");
     fixture();
     orb_link_crash_t summary;
     CHECK(orb_link_crash_read(&summary) == ESP_OK);
@@ -143,17 +168,28 @@ int main(int argc, char **argv)
     if (unavailable) s_check_error = !strcmp(argv[1], "missing") ? ESP_ERR_NOT_FOUND : ESP_ERR_INVALID_CRC;
     cJSON_Hooks hooks = {test_malloc, free}; cJSON_InitHooks(&hooks);
     s_fail_alloc = true; send_report(); s_fail_alloc = false;
-    CHECK(s_end); s_end = false;
+    CHECK(!s_end); s_end = false;
     s_fail_send = true; send_report(); s_fail_send = false;
-    CHECK(s_end); s_end = false;
+    CHECK(!s_end); s_end = false;
     CHECK(!!cJSON_GetObjectItemCaseSensitive(s_received, "crash") == s_panic);
     send_report(); CHECK(!s_end);
     cJSON *crash = cJSON_GetObjectItemCaseSensitive(s_received, "crash");
     CHECK(!!crash == s_panic);
-    if (unavailable) {
+    if (unavailable || s_stale_fixture) {
         CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(crash, "error")));
         CHECK(!cJSON_GetObjectItemCaseSensitive(crash, "pc"));
-    } else if (s_panic) CHECK(cJSON_GetObjectItemCaseSensitive(crash, "pc")->valuedouble == 0x42000000);
+    } else if (s_panic) {
+        CHECK(cJSON_GetObjectItemCaseSensitive(crash, "pc")->valuedouble == 0x42000000);
+        CHECK(cJSON_GetObjectItemCaseSensitive(crash, "cause")->valuedouble == 7);
+        CHECK(cJSON_GetObjectItemCaseSensitive(crash, "vaddr")->valuedouble == 0xdeadbeef);
+    }
+    if (s_panic) {
+        CHECK(cJSON_GetObjectItemCaseSensitive(crash, "reset_reason")->valuedouble == s_reason);
+        CHECK(!strcmp(cJSON_GetObjectItemCaseSensitive(crash, "firmware")->valuestring, "test-fw"));
+        cJSON *crumb=cJSON_GetObjectItemCaseSensitive(crash,"breadcrumb");
+        CHECK(cJSON_GetObjectItemCaseSensitive(crumb,"cache_illegal")->valuedouble==32);
+    }
+    CHECK(s_commits == (unavailable ? 0u : 1u));
     unsigned checks = s_checks;
     send_report(); CHECK(!cJSON_GetObjectItemCaseSensitive(s_received, "crash") && s_checks == checks);
     cJSON_Delete(s_received);

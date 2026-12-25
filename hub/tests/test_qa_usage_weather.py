@@ -17,6 +17,12 @@ from orb_agents.usage import UsageCollector, UsageObservation, UsageWindow
 from orb_hub.weather import WeatherLocation, geocode, parse_forecast
 
 
+def rollout_path(root):
+    folder = root / datetime.now(UTC).strftime("%Y/%m/%d")
+    folder.mkdir(parents=True)
+    return folder / "rollout-fixture.jsonl"
+
+
 @pytest.mark.parametrize("query", ["Columbia, MD 29201", "Columbia, OR 21044"])
 async def test_geocoding_requires_every_explicit_qualifier(query):
     async def fetch(_url, _params):
@@ -72,7 +78,7 @@ def test_codex_naive_timestamp_is_utc_and_independent_of_host_timezone():
 
 
 def test_codex_malformed_event_does_not_hide_valid_discovery(tmp_path):
-    path = tmp_path / "rollout-fixture.jsonl"
+    path = rollout_path(tmp_path)
     stamp = datetime.now(UTC).isoformat()
     records = [
         {"type": "session_meta", "timestamp": stamp, "payload": {"id": "fixture", "title": "Fixture"}},
@@ -86,7 +92,7 @@ def test_codex_malformed_event_does_not_hide_valid_discovery(tmp_path):
 
 
 async def test_codex_discovery_reads_in_worker_and_publishes_on_event_loop(tmp_path):
-    path = tmp_path / "rollout-fixture.jsonl"
+    path = rollout_path(tmp_path)
     path.write_text(json.dumps({"type": "session_meta", "payload": {"id": "fixture"}}) + "\n")
     store = StateStore()
     adapter = CodexAdapter(store, sessions_root=tmp_path)
@@ -124,7 +130,7 @@ def test_deeply_nested_json_does_not_hide_valid_discovery(tmp_path, provider):
         )
         assert _transcript_metadata(tmp_path, native)[1] == "Visible answer"
     else:
-        (tmp_path / "rollout-fixture.jsonl").write_text(
+        rollout_path(tmp_path).write_text(
             nested + json.dumps({"type": "session_meta", "payload": {"id": "fixture"}}) + "\n"
         )
         store = StateStore()

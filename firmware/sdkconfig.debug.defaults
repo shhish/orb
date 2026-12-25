@@ -1,0 +1,3 @@
+# Deliberate debugger sessions only; isolated config, never a release image.
+CONFIG_ESP_DEBUG_OCDAWARE=y
+CONFIG_ESP_TASK_WDT_PANIC=y

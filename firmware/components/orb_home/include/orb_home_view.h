@@ -11,8 +11,16 @@ void orb_home_view_set_transition(orb_home_view_t *view, orb_home_transition_cb_
 /* UI-thread owned. No network calls, timers are paused when at rest. Writes
  * leave through the copied command port; NULL calls the service directly. */
 orb_home_view_t *orb_home_view_create(lv_obj_t *parent, const orb_home_commands_t *commands);
+/* Shell admission holds its scaffold while this view is built in slices. */
+orb_home_view_t *orb_home_view_create_deferred(lv_obj_t *parent, const orb_home_commands_t *commands);
+void orb_home_view_admitted(orb_home_view_t *view);
+bool orb_home_view_build_step(orb_home_view_t *view);
+bool orb_home_view_build_pending(const orb_home_view_t *view);
 void orb_home_view_destroy(orb_home_view_t *view);
 void orb_home_view_poll(orb_home_view_t *view);
+/* Flush deferred structural work before publishing a retained destination. */
+void orb_home_view_refresh(orb_home_view_t *view, bool rebuild);
+void orb_home_view_suspend(orb_home_view_t *view, bool contact);
 void orb_home_view_select(orb_home_view_t *view, orb_home_page_t page);
 void orb_home_view_open(orb_home_view_t *view, const char *id);
 void orb_home_view_room(orb_home_view_t *view, const char *id);
@@ -38,6 +46,7 @@ lv_color_t orb_home_light_colour(const orb_home_state_t *state);
 
 /* Explicit private fixture; no polling of the live Home store. */
 orb_home_view_t *orb_home_view_create_fixture(lv_obj_t *parent, const orb_home_snapshot_t *snapshot);
+orb_home_view_t *orb_home_view_create_fixture_deferred(lv_obj_t *parent, const orb_home_snapshot_t *snapshot);
 /* Edge contacts belong to orb_nav. Native Home lists own scroll; only
  * adjustable accessory details register a normalized value owner. */
 void orb_home_view_system_navigation(orb_home_view_t *view, bool enabled);

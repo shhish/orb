@@ -54,8 +54,8 @@ static bool handle_glyph(const lv_font_t *font, lv_font_glyph_dsc_t *glyph,
 
 static const void *handle_bitmap(lv_font_glyph_dsc_t *glyph, lv_draw_buf_t *buffer)
 {
-    if (glyph->req_raw_bitmap) return NULL;
     const font_handle_t *handle = glyph->resolved_font->dsc;
+    if (glyph->req_raw_bitmap && !handle->source->static_bitmap) return NULL;
     lv_font_glyph_dsc_t local = {0};
     if (!handle->source->get_glyph_dsc(handle->source, &local, glyph->gid.index, 0)) return NULL;
     local.resolved_font = handle->source;
@@ -65,6 +65,7 @@ static const void *handle_bitmap(lv_font_glyph_dsc_t *glyph, lv_draw_buf_t *buff
     if (local.box_w != glyph->box_w || local.box_h != glyph->box_h ||
         local.ofs_x != glyph->ofs_x || local.ofs_y != glyph->ofs_y ||
         local.stride != glyph->stride || local.format != glyph->format) return NULL;
+    local.req_raw_bitmap = glyph->req_raw_bitmap;
     return local.resolved_font->get_glyph_bitmap(&local, buffer);
 }
 
@@ -92,7 +93,9 @@ static void bind_handle(font_handle_t *handle, const orb_font_set_t *set, unsign
     handle->font.get_glyph_dsc = handle_glyph;
     handle->font.get_glyph_bitmap = handle_bitmap;
     handle->font.release_glyph = NULL;
-    handle->font.static_bitmap = 0; /* never expose a borrowed payload pointer */
+    /* Only set-owned PSRAM clock masks expose immutable bytes. The existing
+     * publication draw barrier drains all borrowers before their retirement. */
+    handle->font.static_bitmap = source->static_bitmap;
 }
 
 bool orb_fonts_handles_prepare(void)

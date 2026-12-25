@@ -111,3 +111,22 @@ bool orb_workspace_home_refresh(workspace_home_t **current, const orb_home_snaps
     return true;
 }
 
+workspace_projection_t orb_workspace_build_projection(workspace_snapshots_t *job,
+    const workspace_snapshots_t *live, const orb_model_snapshot_t **model, const orb_home_snapshot_t **home, bool sliced)
+{
+    workspace_projection_t previous = {*model, *home};
+    /* Re-enumeration must see stable membership and branches. Retaining the
+     * existing COW epoch makes no model copy for a construction slice. */
+    if (sliced) {
+        if (!job->model) (void)orb_workspace_snapshots_init(job, live, NULL, NULL);
+        *model = &job->model->value; *home = &job->home->value;
+    }
+    return previous;
+}
+
+void orb_workspace_build_projection_end(workspace_snapshots_t *job,
+    const orb_model_snapshot_t **model, const orb_home_snapshot_t **home, workspace_projection_t live, bool complete)
+{
+    *model = live.model; *home = live.home;
+    if (complete) orb_workspace_snapshots_release(job);
+}

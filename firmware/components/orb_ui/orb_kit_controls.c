@@ -301,6 +301,7 @@ void kit_ring_pointer_event(lv_event_t *event)
 void kit_ring_event(lv_event_t *e)
 {
     kit_ring_t *ring = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, orb_ui_reclaim_size(ring, sizeof(*ring)))) return;
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_DELETE) {
         if (ring->external_label && ring->value_label)
@@ -486,6 +487,7 @@ void orb_kit_switch_set_checked(lv_obj_t *obj, bool checked, bool animated)
 static void switch_event(lv_event_t *e)
 {
     kit_switch_t *control = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, orb_ui_reclaim_size(control, sizeof(*control)))) return;
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_DELETE) {
         orb_kit_motion_cancel(control->obj, &s_switch_motion_key, false);

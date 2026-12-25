@@ -138,7 +138,7 @@ typedef struct {
     uint32_t sequence;
     orb_shell_surface_t surface;
     bool cold, active, content_ready;
-    bool retaining_snapshot;
+    bool retaining_snapshot, admission_pending;
     int64_t input_us, transition_end_us;
     uint64_t object_us, max_slice_us;
     uint32_t build_slices;

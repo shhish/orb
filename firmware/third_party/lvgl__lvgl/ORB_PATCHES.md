@@ -4,6 +4,21 @@ LVGL 9.6.0 (from the component registry, `lvgl/lvgl`), trimmed to what the
 firmware builds (no demos, examples, docs, tests, dev scripts or CI files),
 with these changes. Every change is marked `ORB PATCH` in the source.
 
+## D2: direct glyph spring overshoot
+
+`lv_obj_set_raster_scale_spring()` exposes the existing IMAGE compositor's
+centred scale with a bounded 106.25% overshoot. The original row scale API
+retains its 100% clamp. Non-matte raster damage now joins source and scaled
+bounds, so overshooting ink cannot leave stale pixels outside its source.
+This adds no buffers or draw-time allocations. Apps contracts each flat circle
+geometrically and uses this API on its existing glyph raster, preserving the
+350 ms spring and per-draw opacity without transformed composite layers.
+
+Host regression: `test_apps_pop` (refresh-profile build), Default, AX3 and
+Reduce Motion, checks every sampled incremental frame against a full repaint,
+unchanged logical targets, zero layers, exact endpoints and interruption.
+Evidence and the other-animation audit: `docs/optimization/d2-apps-entrance.md`.
+
 ## Band split hook
 
 `lv_display_set_band_cb()`: in partial render mode, a callback chooses each
@@ -962,3 +977,123 @@ dispatch whose owner is the deleted object, saving that list's current array
 (callbacks may have added descriptors) for release after the loop. Nested
 dispatches on the same owner defer release to the outermost one, as before.
 `sim/tests/test_event_owner_lifetime.c` covers the bubbled-delete case.
+
+### A timer runs at most once per handler pass
+
+`lv_timer_handler` restarts its walk from the head whenever a callback creates
+or deletes a timer. A callback that does both (building and deleting temporary
+objects whose widgets own timers) and takes longer than its own period is due
+again at every restart, so the pass never returns: no refresh, no input, the
+LVGL lock held indefinitely. The dev board showed exactly this from warm
+navigation captures (`nav_tick`): the liveness watchdog saw the UI hold the lock
+for 4 s while each individual callback ran only milliseconds. Each timer now
+carries the pass that last visited it (`lv_timer_t.pass`), and a restart skips
+timers already visited in the current pass. Timers created during the pass still
+run once in it. `sim/tests/test_timer_pass.c` covers the self-retriggering case.
+
+## Retained-tree admission and deletion accounting
+
+`lv_obj_raster_admit_begin()` defers stale retained sources. Automatic refresh
+and ordinary subtree preparation skip them; `lv_obj_raster_admit_step()` prepares
+at most one visible source per 16 ms opportunity, children before parents. Orb's
+Home host keeps the previous/scaffold navigation plane until this admission is
+complete. Hidden rows retain ordinary on-demand preparation. The explicit
+`lv_obj_raster_drop_subtree()` seam drops pixels without changing presentation
+configuration, for pressure/cold-cache diagnostics.
+
+`LV_EVENT_GET_RECLAIM_SIZE` is a read-only, non-bubbling census. Common object,
+label, local-style, event and raster storage is counted centrally; Home and kit
+callbacks enumerate their owned payloads. Shared icon/dot/motion allocations
+are credited only when the subtree owns every reference. Providers expose
+requested allocation sizes through `lv_mem_set_size_cb()`; Orb's CLIB provider
+uses its existing allocation headers, and the tracked host providers use theirs.
+Other widgets must implement the query for their private payloads before using
+it as a complete deletion measurement. This does not add allocation headers,
+change allocation placement, or count shared caches which survive deletion.
+
+## Optional admission creation counter
+
+`CONFIG_ORB_ADMISSION_PROFILE` enables `lv_obj_get_created_count()`, a UI-owner
+monotonic count of successful `lv_obj_class_create_obj()` calls. It counts gross
+creations, including transient objects deleted before a profiler scope ends.
+Normal builds contain neither counter writes nor the accessor. Orb's shared
+admission profiler reports unsigned counter deltas without walking the tree.
+
+## Shared cache pressure handoff (C5)
+
+`src/core/lv_obj_raster.c` services deferred blur-worker pressure after pinning
+visible raster entries and before rendering bands. This also runs without raster
+objects. `src/draw/sw/lv_draw_sw_blur_cache.c` uses worker-safe admission, queues a
+failed request for that UI slot, and cancels pending demand when reconfigured.
+Workers never delete UI-owned caches. A cold/denied blur entry uses the existing
+ordinary renderer; the next UI slot evicts global unpinned LRU entries for retry.
+`orb_memory` protects that requested space from intervening optional admissions.
+
+The shared reserve now tracks remaining required payload envelopes rather than
+raising a fixed floor when font bitmaps move to flash. Required game runtime and
+LVGL scene envelopes are reserved together. Host finite-heap game/scene, pinned
+LRU and exact redraw checks live in `sim/tests/test_cache_pressure.c` and
+`firmware/components/orb_memory/tests/host/test_cache_policy.c`.
+
+`src/core/lv_obj_material.c` also publishes hidden-material LRU candidates and
+shared-clock use stamps. Visible objects and a display currently drawing remain
+pinned. The last eviction may retire the shared revision table; re-admission
+charges it again. Independent material/worker providers share one Glass owner
+ceiling in `orb_memory`, rather than replacing each other's eviction callbacks.
+
+## Explicit admission deadline owner (C2)
+
+`lv_obj_raster_admit_step_now()` uses the same one-source, children-first
+admission as `lv_obj_raster_admit_step()`, without the latter's global 16 ms
+gate. Home's source-holding admission owns a shared 22 ms elapsed deadline,
+yields for input/display damage, and reschedules at 1 ms. Existing callers
+retain their original cadence. No rendering, allocation or cache policy changes.
+Files: `include/lvgl/core/lv_obj_raster.h`, `src/core/lv_obj_raster.c`.
+Host coverage: `test_home_followups`, `test_home_source_hold`, `test_home_admission`.
+
+## Arc fast path and scoped sector invalidation (Wave D3)
+
+- **Full-ring fast path at any rotation**: Upstream's `lv_draw_sw_arc()` fast path
+  required `start_angle == 0` and `end_angle == 360`, missing full 360° ring tracks
+  configured with non-zero rotations (e.g. `rotation = 270` in `kit_ring_create`).
+  Start and end angles are now normalised (`start_norm` into `[0, 360)` with
+  `end_norm` shifted by the same offset): when `start_norm + 360.0f == end_norm`
+  (exact 360° span, identical to upstream's full-ring condition at any rotation),
+  the draw is redirected directly to `lv_draw_sw_border()`, bypassing software angle
+  masks entirely across all bands. Non-360° sweeps (e.g. 360.5° or > 360°) do not
+  take the fast path and render identical pixels to upstream. If rendered via software
+  masks (e.g. diagnostic `ORB_NO_ARC_FAST_PATH`), the angle mask is omitted for exact
+  360° rings to prevent angle collapse (`delta_deg = 0`).
+- **Partial arc row early-out**: In `lv_draw_sw_arc()`, scanlines outside the outer
+  radius `|y - cy| > radius` that do not intersect either end-cap bounding box
+  immediately skip mask clearing, calculation, and blending.
+- **Tight mathematical bounding box & float angle normalisation**:
+  `lv_draw_arc_get_area()` in `lv_draw_arc.c` previously fell back to the entire
+  `[center - rout, center + rout]` bounding box for any arc spanning more than 2
+  quadrants. It now checks exact endpoint coords, quadrant traversal, and cardinal
+  angle extrema (0°, 90°, 180°, 270°) with end-cap radii, creating tight per-sector
+  dispatch areas and dropping non-intersecting render bands early during task creation.
+  Angle normalisation in `lv_value_precise_t` (`lv_arc_normalise_angle()`) and floor
+  semantics ensure negative fractional angles (such as `-0.5°` mapping to `359.5°`)
+  correctly map to sector 4 rather than truncating toward 0°.
+- **Scoped indicator invalidation**: In `src/widgets/arc/lv_arc.c` (`lv_arc_set_angles`),
+  moves of 180° or less invalidate only the swept sector via `inv_arc_area()`,
+  damaging only intersecting display bands (e.g. ~2% of the full box for 5% step updates).
+  Large jumps (> 180°) retain the safety net of full object invalidation.
+
+Files: `include/lvgl/draw/lv_draw_arc.h`, `src/draw/sw/lv_draw_sw_arc.c`,
+`src/draw/lv_draw_arc.c`, `src/widgets/arc/lv_arc.c`.
+Host coverage: `sim/tests/test_arc_fast_path.c` (pixel parity across rotations and radii,
+exact 360.5° parity vs upstream, -0.5° normalisation to 359.5°, 190° jump full-invalidation,
+bounding box containment, invalidation damage, and sweep benchmarks across all firmware users).
+
+## Uniform rounded-fill scanlines (D4)
+
+`src/draw/sw/lv_draw_sw_fill.c` keeps fully covered, gradient-free scanlines
+on the ordinary unmasked fill path. The radius mask is initialized with the
+fill's opacity, so that opacity moves into the blend descriptor when omitting
+the mask; partially covered edges and gradients retain native masking.
+This avoids forcing an unchanged mask through every pixel of a large launch
+iris. No geometry, colours, timing or arc implementation changes.
+Coverage: `play_raster_default`, `play_raster_ax3` (84 circle poses each), full
+simulator CTest and settled/transition parity.

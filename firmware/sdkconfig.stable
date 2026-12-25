@@ -1,3 +1,7 @@
 # Stable release overlay. Always use an isolated SDKCONFIG; saved choices take
 # precedence over defaults, and firmware/CMakeLists.txt rejects devtools there.
 # CONFIG_ORB_DEVTOOLS is not set
+
+# Normal images must reboot even with a USB-JTAG host attached.
+# CONFIG_ESP_DEBUG_OCDAWARE is not set
+CONFIG_ESP_TASK_WDT_PANIC=y

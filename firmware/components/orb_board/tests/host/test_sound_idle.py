@@ -18,6 +18,7 @@ regions = [
             "\n#endif", source.index("static void sound_task(")
         )
     ],
+    source[source.index("bool orb_sound_init(") : source.index("\nvoid orb_sound_set_muted(")],
     source[source.index("static bool play(") : source.index("\nvoid orb_sound_stop(")],
     source[
         source.index("void orb_sound_set_speech_active(") : source.index(

@@ -21,3 +21,11 @@ crashes/
 dist/
 *.sqlite3*
 work/
+# Orb 2
+os/*/build/
+os/*/managed_components
+os/*/sdkconfig
+os/*/sdkconfig.old
+# Test programs built beside their sources (they carry local paths)
+firmware/components/*/tests/host/test_*
+!firmware/components/*/tests/host/test_*.*

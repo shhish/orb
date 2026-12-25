@@ -1,3 +1,4 @@
+#include "../../include/lvgl/core/lv_refr_profile.h"
 /**
  * @file lv_obj_raster.c
  *
@@ -83,6 +84,7 @@ typedef struct _lv_obj_raster_t {
     uint16_t scale;             /*256: native size; shrink at the round rim without rebuilding*/
     bool matte_on;
     bool dirty;
+    bool deferred;
     raster_scale_entry_t * scaled;
     lv_obj_rows_t * rows;
     bool rows_enabled;
@@ -156,6 +158,9 @@ static uint32_t raster_cnt;
 static uint32_t raster_builds;
 static uint32_t s_source_bytes, s_page_bytes, s_prepare_epoch;
 static bool s_cache_paused;
+static bool s_custom_allocator;
+static uint32_t s_admit_at;
+static bool s_admit_sliced;
 #ifndef ESP_PLATFORM
 static uint64_t s_cache_clock;
 #endif
@@ -237,9 +242,16 @@ void lv_obj_set_raster_opa(lv_obj_t * obj, lv_opa_t opa)
 
 void lv_obj_set_raster_scale(lv_obj_t * obj, uint16_t scale)
 {
+    lv_obj_set_raster_scale_spring(obj, LV_MIN(scale, LV_SCALE_NONE));
+}
+
+void lv_obj_set_raster_scale_spring(lv_obj_t * obj, uint16_t scale)
+{
     LV_CHECK_OBJ(obj, &lv_obj_class, return);
     lv_obj_raster_t * r = get_raster(obj);
-    scale = LV_MIN(scale, LV_SCALE_NONE);
+    /* ORB PATCH: small entrance overshoot is a direct IMAGE task too. Keep
+     * the shrink-only row API's existing clamp and bound the new use case. */
+    scale = LV_MIN(scale, LV_SCALE_NONE + LV_SCALE_NONE / 16);
     if(r == NULL || r->scale == scale) return;
     lv_obj_raster_invalidate_draw(obj);
     r->scale = scale;
@@ -273,9 +285,20 @@ void lv_obj_raster_invalidate_draw(const lv_obj_t * obj)
         area.y2 = area.y1 + LV_MAX(h, image_h) - 1;
         /* Non-matte parts are independently resampled and can round an edge
          * out by one pixel. Their source bound remains the conservative path. */
-        if(!r->matte_on) get_area((lv_obj_t *)obj, &area);
+        if(!r->matte_on) {
+            lv_area_t source;
+            get_area((lv_obj_t *)obj, &source);
+            /* Shrunk split parts can round outwards; spring overshoot can
+             * exceed the source bounds. Damage must cover both rectangles. */
+            lv_area_join(&area, &area, &source);
+        }
     }
-    if(lv_obj_area_is_visible(obj, &area)) lv_inv_area(lv_obj_get_display(obj), &area);
+    /* ORB PATCH: the native object's visibility helper clips to its own
+     * bounds. Spring ink may extend beyond those bounds, so clip against its
+     * parent instead while still honouring the object's hidden flag. */
+    const lv_obj_t * clip_obj = r->scale > LV_SCALE_NONE && obj->parent ? obj->parent : obj;
+    if(!lv_obj_is_hidden(obj) && lv_obj_area_is_visible(clip_obj, &area))
+        lv_inv_area(lv_obj_get_display(obj), &area);
 }
 
 void lv_obj_set_raster_rows(lv_obj_t * obj, bool enabled)
@@ -460,15 +483,125 @@ void lv_obj_invalidate_raster(lv_obj_t * obj)
 void lv_obj_raster_prepare(lv_obj_t * obj)
 {
     LV_CHECK_OBJ(obj, &lv_obj_class, return);
-    if(s_cache_paused || raster_cnt == 0) return;
+    if(s_cache_paused) return;
 
     lv_display_t * disp = lv_obj_get_display(obj);
     LV_ASSERT_MSG(!disp->rendering_in_progress, "Raster caches can't be prepared while rendering");
     if(disp->rendering_in_progress) return;
 
+    if(raster_cnt == 0) {
+        orb_memory_cache_service();
+        return;
+    }
     lv_obj_update_layout(obj);
     pin_visible(disp);
+    orb_memory_cache_service();
     lv_obj_tree_walk(obj, prepare_cb, NULL);
+}
+
+static bool raster_within(lv_obj_t * obj, lv_obj_t * root)
+{
+    for(; obj; obj = lv_obj_get_parent(obj)) if(obj == root) return true;
+    return false;
+}
+
+static bool admit_visible(lv_obj_raster_t * r, lv_obj_t * root)
+{
+    lv_area_t area; get_area(r->obj, &area);
+    /* Do not apply ancestors' navigation transforms or display clipping.
+     * Rows still respect their own semantic viewport and scroll clipping. */
+    for(lv_obj_t *p = r->obj; p; p = lv_obj_get_parent(p)) {
+        if(lv_obj_is_hidden(p)) return false;
+        if(!lv_obj_is_overflow_visible(p) && !lv_area_intersect(&area, &area, &p->coords)) return false;
+        if(p == root) return true;
+    }
+    return false;
+}
+
+bool lv_obj_raster_admit_begin(lv_obj_t * obj)
+{
+    bool cold = false;
+    for(lv_obj_raster_t * r = raster_head; r; r = r->next) {
+        if(!raster_within(r->obj, obj)) continue;
+        r->deferred = !lv_obj_raster_ready(r->obj);
+        cold |= !r->mem && r->opa > LV_OPA_MIN && r->scale && admit_visible(r, obj);
+    }
+    return cold;
+}
+
+static bool raster_admit_step(lv_obj_t * obj, bool paced)
+{
+    if(!obj || s_cache_paused) return false;
+    lv_obj_update_layout(obj);
+    pin_visible(lv_obj_get_display(obj));
+    /* Unseen children use their ordinary native fallback if an admitted
+     * parent source captures them. Never bake a suppressed child into it. */
+    for(lv_obj_raster_t * r = raster_head; r; r = r->next) {
+        if(!raster_within(r->obj, obj)) continue;
+        bool visible = r->opa > LV_OPA_MIN && r->scale && admit_visible(r, obj);
+        /* Earlier slices belong to the same incoming working set even while
+         * its navigation plane is translated off display. */
+        if(visible) r->pinned = s_prepare_epoch;
+        else r->deferred = false;
+    }
+    for(lv_obj_raster_t * r = raster_head; r; r = r->next) {
+        if(!r->deferred || !raster_within(r->obj, obj)) continue;
+        bool child_pending = false;
+        for(lv_obj_raster_t * child = raster_head; child; child = child->next)
+            if(child != r && child->deferred && raster_within(child->obj, r->obj)) { child_pending = true; break; }
+        if(child_pending) continue;
+        if(paced && s_admit_sliced && lv_tick_elaps(s_admit_at) < 16) return false;
+        if(paced) { s_admit_at = lv_tick_get(); s_admit_sliced = true; }
+        r->deferred = false;
+        build(r);
+        return false;
+    }
+    return true;
+}
+
+/* ORB PATCH: Explicit admission owners enforce their own elapsed deadline between units.
+ * Keep the original cadence for all callers without such a scope. */
+bool lv_obj_raster_admit_step(lv_obj_t * obj) { return raster_admit_step(obj, true); }
+bool lv_obj_raster_admit_step_now(lv_obj_t * obj) { return raster_admit_step(obj, false); }
+
+size_t lv_obj_raster_reclaim_bytes(lv_obj_t * obj)
+{
+    size_t bytes = 0;
+    for(lv_obj_raster_t * r = raster_head; r; r = r->next) {
+        if(!raster_within(r->obj, obj)) continue;
+        if(!s_custom_allocator) bytes += lv_mem_get_size(r) + lv_mem_get_size(r->mem) +
+            lv_mem_get_size(r->parts) + lv_mem_get_size(r->sample_mip);
+        else bytes += sizeof(*r) + r->mem_size + r->part_cnt * sizeof(raster_part_t) + r->sample_bytes;
+        bytes += lv_obj_rows_reclaim_bytes(r->rows);
+#if CONFIG_ORB_DISPLAY_RASTER_SCALE_CACHE
+        for(raster_scale_entry_t * e = s_scale_head; e; e = e->next) if(e->owner == r) bytes += e->bytes;
+#endif
+    }
+    return bytes;
+}
+
+size_t lv_obj_raster_cache_bytes(lv_obj_t * obj)
+{
+    size_t bytes = 0;
+    for(lv_obj_raster_t * r = raster_head; r; r = r->next) {
+        if(!raster_within(r->obj, obj)) continue;
+        bytes += r->mem_size + r->part_cnt * sizeof(raster_part_t) + r->sample_bytes;
+        bytes += lv_obj_rows_reclaim_bytes(r->rows);
+#if CONFIG_ORB_DISPLAY_RASTER_SCALE_CACHE
+        for(raster_scale_entry_t * e = s_scale_head; e; e = e->next) if(e->owner == r) bytes += e->bytes;
+#endif
+    }
+    return bytes;
+}
+
+void lv_obj_raster_drop_subtree(lv_obj_t * obj)
+{
+    for(lv_obj_raster_t * r = raster_head; r; r = r->next) {
+        if(!raster_within(r->obj, obj)) continue;
+        free_pixels(r);
+        r->dirty = true;
+        r->failed_epoch = 0;
+    }
 }
 
 bool lv_obj_raster_ready(const lv_obj_t * obj)
@@ -486,6 +619,7 @@ void lv_obj_raster_set_allocator(lv_draw_buf_malloc_cb_t malloc_cb, lv_draw_buf_
     LV_CHECK_ARG(malloc_cb != NULL && free_cb != NULL, return);
     lv_draw_buf_handlers_t * h = get_handlers();
     LV_UNUSED(h);
+    s_custom_allocator = true;
     s_raw_malloc = malloc_cb;
     s_raw_free = free_cb;
 }
@@ -557,7 +691,7 @@ bool lv_obj_raster_draw(lv_layer_t * layer, lv_obj_t * obj)
     if(r == NULL) return false;
     /* The compositor's hidden state is authoritative even before its first
      * bitmap exists. Refresh can then defer cold work until a row is shown. */
-    if(r->opa <= LV_OPA_MIN || r->scale == 0) return true;
+    if(r->deferred || r->opa <= LV_OPA_MIN || r->scale == 0) return true;
     if(r->dirty || r->mem == NULL) return false;
     r->used = cache_touch();
 
@@ -623,13 +757,16 @@ bool lv_obj_raster_draw(lv_layer_t * layer, lv_obj_t * obj)
 
 void lv_obj_raster_refresh(lv_display_t * disp)
 {
-    if(raster_cnt == 0 || disp->inv_p == 0) return;
-
+    if(disp->inv_p == 0) return;
     pin_visible(disp);
+    /* ORB PATCH: deferred draw-worker pressure is reclaimed on the UI owner
+     * before any bands acquire cache leases, even without raster objects. */
+    orb_memory_cache_service();
+    if(raster_cnt == 0) return;
     lv_obj_raster_t * r;
     for(r = raster_head; r; r = r->next) {
         lv_obj_t * obj = r->obj;
-        if(r->opa <= LV_OPA_MIN || r->scale == 0) continue;
+        if(r->deferred || r->opa <= LV_OPA_MIN || r->scale == 0) continue;
         lv_area_t area;
         get_area(obj, &area);
         bool stale = r->dirty || r->mem == NULL || lv_area_get_width(&area) != r->w ||
@@ -806,6 +943,7 @@ static bool build(lv_obj_raster_t * r)
         return false;
     }
     r->pinned = s_prepare_epoch;
+    LV_REFR_PROFILE_SCOPE(LV_REFR_PROF_RASTER, r->obj);
     free_pixels(r);
     r->page = w >= lv_display_get_horizontal_resolution(lv_obj_get_display(obj)) &&
               h >= lv_display_get_vertical_resolution(lv_obj_get_display(obj));
@@ -1604,7 +1742,7 @@ static lv_obj_tree_walk_res_t prepare_cb(lv_obj_t * obj, void * user_data)
 {
     LV_UNUSED(user_data);
     lv_obj_raster_t * r = get_raster(obj);
-    if(r == NULL) return LV_OBJ_TREE_WALK_NEXT;
+    if(r == NULL || r->deferred) return LV_OBJ_TREE_WALK_NEXT;
 
     lv_area_t area;
     get_area(obj, &area);

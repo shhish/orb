@@ -471,16 +471,23 @@ static void membership_and_paging(void)
     assert(orb_agents_host_refresh(host));
     assert(orb_agents_host_current(host) == instance && orb_screen_page_viewport(instance) == viewport);
     assert(lv_obj_get_scroll_y(viewport) == top);
+    lv_obj_t *root = orb_screen_root(instance);
     fixture.model->prefs.sources[ORB_AGENT_CODEX] = false;
-    assert(!orb_agents_host_refresh(host));
-    assert(orb_agents_host_current(host) == instance);
+    assert(orb_agents_host_refresh(host));
+    assert(orb_agents_host_current(host) == instance && orb_screen_root(instance) == root);
+    assert(orb_screen_page_viewport(instance));
     fixture.model->prefs.sources[ORB_AGENT_CODEX] = true;
     assert(orb_agents_host_refresh(host));
+    viewport = orb_screen_page_viewport(instance);
     fixture.model->session_count--;
-    assert(!orb_agents_host_refresh(host));
+    assert(!orb_agents_host_refresh_mode(host, true));
+    assert(orb_screen_structure_pending(instance));
+    assert(orb_screen_page_viewport(instance) == viewport);
+    assert(orb_agents_host_refresh(host));
+    assert(!orb_screen_structure_pending(instance));
     fixture.model->session_count++;
     fixture.idle.pending = true;
-    assert(!orb_agents_host_refresh(host));
+    assert(orb_agents_host_refresh(host));
     assert(orb_app_agents_activate(instance, ACTION_MORE, ORB_INPUT_TOUCH, false, NULL));
     assert(fixture.accepted == 1 && fixture.last.value.command.action == ACTION_MORE);
     assert(orb_agents_host_detach_page(host, page));
@@ -544,6 +551,79 @@ static void destruction_during_accept(void)
     quiescent();
 }
 
+static unsigned admit_sliced(orb_agents_host_t *host, lv_obj_t *page, orb_screen_id_t route)
+{
+    unsigned calls = 0;
+    int result;
+    do {
+        result = orb_agents_host_admit(host, page, route, true);
+        assert(result >= 0 && ++calls < 100);
+        if (!result) assert(orb_agents_host_build_pending(host));
+    } while (!result);
+    assert(!orb_agents_host_build_pending(host));
+    return calls;
+}
+
+static void sliced_admission(void)
+{
+    fixture_t fixture;
+    fixture_init(&fixture, s_generations[0]);
+    orb_agents_host_t *host = host_create(&fixture, false);
+    const orb_screen_id_t routes[] = {ORB_APP_AGENTS_SCREEN, ORB_APP_AGENTS_SESSIONS,
+        ORB_APP_AGENTS_SESSION, ORB_APP_AGENTS_DOT};
+    for (unsigned i = 0; i < sizeof(routes) / sizeof(*routes); i++) {
+        lv_obj_t *page = page_create();
+        unsigned calls = admit_sliced(host, page, routes[i]);
+        assert(orb_screen_descriptor(orb_agents_host_current(host))->id == routes[i]);
+        printf("app_agents sliced route=%u opportunities=%u\n", routes[i], calls);
+        assert(orb_agents_host_detach_page(host, page));
+        lv_obj_delete(page);
+    }
+    /* Save a real reading anchor, then restore it only after its rows exist. */
+    lv_obj_t *page = page_create();
+    assert(orb_agents_host_attach(host, page, ORB_APP_AGENTS_SESSIONS));
+    (void)restore_scroll(orb_agents_host_current(host));
+    int saved = scroll_to(orb_agents_host_current(host), 120);
+    assert(saved > 0 && orb_agents_host_detach_page(host, page));
+    lv_obj_delete(page);
+    page = page_create();
+    admit_sliced(host, page, ORB_APP_AGENTS_SESSIONS);
+    assert(restore_scroll(orb_agents_host_current(host)) == saved);
+    assert(orb_agents_host_detach_page(host, page));
+    lv_obj_delete(page);
+    orb_agents_host_destroy(host);
+
+    /* A partially built candidate never consumes the current route/context.
+     * Cancel at each available boundary, including a failed later projection. */
+    for (unsigned cancel = 0; cancel < 8; cancel++) {
+        host = host_create(&fixture, false);
+        lv_obj_t *source = page_create(), *candidate = page_create();
+        assert(orb_agents_host_attach(host, source, ORB_APP_AGENTS_CARD));
+        orb_screen_instance_t *original = orb_agents_host_current(host);
+        int result = 0;
+        for (unsigned call = 0; call <= cancel && !result; call++)
+            result = orb_agents_host_admit(host, candidate, ORB_APP_AGENTS_SESSIONS, true);
+        assert(result >= 0);
+        if (!result) {
+            assert(orb_agents_host_current(host) == original);
+            if (cancel % 2) {
+                fixture.fail_project = true;
+                assert(orb_agents_host_admit(host, candidate, ORB_APP_AGENTS_SESSIONS, true) == -1);
+                fixture.fail_project = false;
+            }
+            assert(orb_agents_host_detach_page(host, candidate));
+            assert(!orb_agents_host_build_pending(host));
+            assert(orb_agents_host_current(host) == original && orb_screen_alive(original));
+        }
+        lv_obj_delete(candidate);
+        orb_agents_host_destroy(host);
+        lv_obj_delete(source);
+        if (result) break;
+    }
+    assert(!fixture.accepted);
+    quiescent();
+}
+
 int main(void)
 {
     lv_init();
@@ -590,6 +670,7 @@ int main(void)
     membership_and_paging();
     direct_crown();
     destruction_during_accept();
+    sliced_admission();
     for (unsigned i = 0; i < 4; i++) free(s_generations[i]);
     puts("app_agents: seven lifecycles, input policy, context, live generations and membership passed");
     return 0;

@@ -125,6 +125,7 @@ static void test_snapshot_transaction(void)
     CHECK(event(s) == LINK_V11_APPLIED);
     set_string(session(s), "id", "replacement");
     cJSON *p = snapshot_chunk(session(s), true, true);
+    CHECK(cJSON_AddBoolToObject(p, "urgent", true)); /* Additive interest-v1 context marker. */
     CHECK(link_v11_event("sessions.snapshot", p) == LINK_V11_APPLIED);
     CHECK(orb_model_snapshot(&s_view));
     CHECK(s_view.session_count == 1);
@@ -677,6 +678,23 @@ static void test_weather(void)
     cJSON_Delete(p);
 }
 
+static void test_optional_event_preserves_staging(void)
+{
+    static const char *optional[] = {"weather.state", "usage.snapshot", "prefs.update", "nowplaying.snapshot"};
+    for (unsigned i = 0; i < sizeof(optional) / sizeof(*optional); i++) {
+        link_v11_reset();
+        cJSON *first = cJSON_Parse("{\"sessions\":[],\"reset\":true,\"more\":true}");
+        CHECK(link_v11_event("sessions.snapshot", first) == LINK_V11_APPLIED);
+        cJSON_Delete(first);
+        cJSON *bad = cJSON_CreateObject();
+        CHECK(link_v11_event(optional[i], bad) == LINK_V11_INVALID);
+        cJSON_Delete(bad);
+        cJSON *last = cJSON_Parse("{\"sessions\":[],\"reset\":false,\"more\":false}");
+        CHECK(link_v11_event("sessions.snapshot", last) == LINK_V11_APPLIED);
+        cJSON_Delete(last);
+    }
+}
+
 int main(void)
 {
     CHECK(orb_model_init());
@@ -691,6 +709,7 @@ int main(void)
     test_live_agents();
     test_message_receipts();
     test_weather();
+    test_optional_event_preserves_staging();
     printf("v1.1 mapping: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

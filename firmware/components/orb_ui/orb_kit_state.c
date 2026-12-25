@@ -182,28 +182,38 @@ static lv_obj_t *state_text(lv_obj_t *group, const char *text, orb_text_style_t 
  * (never fixed rows, so AX3 cannot overlap them) centred in the caller's band
  * between its rim title and any bottom control. HIG §§1/3/4/8: state is
  * ordinary content; retry and dismissal belong to the screen. */
-lv_obj_t *orb_kit_state_create(lv_obj_t *parent,
-                               const orb_kit_state_config_t *config)
+bool orb_kit_state_create_step(lv_obj_t *parent, const orb_kit_state_config_t *config,
+    lv_obj_t **state, unsigned *phase)
 {
-    /* Home keeps its established compact composition. The explicit band
-     * opts status screens into the Agents lane's symbol-disc flow. */
-    if (!config->top && !config->bottom && !config->accented)
-        return state_compact_create(parent, config);
-    lv_obj_t *group = lv_obj_create(parent);
-    lv_obj_remove_style_all(group);
-    lv_obj_set_scrollable(group, false);
-    lv_obj_set_clickable(group, false);
-    lv_obj_set_event_bubble(group, true);
-    lv_obj_set_size(group, 466, 466);
-    lv_color_t accent = config->accented ? config->accent : ORB_KIT_GREY;
-    lv_obj_t *symbol = orb_kit_disc_create(group, ORB_KIT_DISC_STANDARD, ORB_KIT_TRACK,
+    lv_obj_t *group = *state;
+    if (*phase == 0) {
+        group = lv_obj_create(parent);
+        lv_obj_remove_style_all(group);
+        lv_obj_set_scrollable(group, false);
+        lv_obj_set_clickable(group, false);
+        lv_obj_set_event_bubble(group, true);
+        lv_obj_set_size(group, 466, 466);
+        lv_color_t accent = config->accented ? config->accent : ORB_KIT_GREY;
+        lv_obj_t *symbol = orb_kit_disc_create(group, ORB_KIT_DISC_STANDARD, ORB_KIT_TRACK,
                                            accent, config->glyph);
-    lv_obj_set_clickable(symbol, false);
-    lv_obj_t *name = state_text(group, config->title, ORB_TEXT_HEADLINE, ORB_TEXT_EMPHASIZED,
+        lv_obj_set_clickable(symbol, false);
+        *state = group;
+        (*phase)++;
+        return false;
+    }
+    if (*phase == 1) {
+        state_text(group, config->title, ORB_TEXT_HEADLINE, ORB_TEXT_EMPHASIZED,
                                 ORB_LABEL, LV_OPA_COVER);
-    lv_obj_t *sub = config->detail && config->detail[0] ?
-        state_text(group, config->detail, ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR,
-                   config->secondary, config->secondary_opa) : NULL;
+        if (config->detail && config->detail[0])
+            state_text(group, config->detail, ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR,
+                config->secondary, config->secondary_opa);
+        (*phase)++;
+        return false;
+    }
+    if (*phase > 2) return true;
+    lv_obj_t *symbol = lv_obj_get_child(group, 0);
+    lv_obj_t *name = lv_obj_get_child(group, 1);
+    lv_obj_t *sub = lv_obj_get_child_count(group) > 2 ? lv_obj_get_child(group, 2) : NULL;
     int32_t top = config->top > 0 ? config->top : 88;
     int32_t bottom = config->bottom > top ? config->bottom : 378;
     int32_t hint_width = 300;
@@ -232,7 +242,18 @@ lv_obj_t *orb_kit_state_create(lv_obj_t *parent,
     y += state_line(name, y, 330) + 8;
     if (sub) state_line(sub, y, hint_width);
     orb_kit_pop_in_arrival(symbol);
-    return group;
+    (*phase)++;
+    return true;
+}
+
+lv_obj_t *orb_kit_state_create(lv_obj_t *parent, const orb_kit_state_config_t *config)
+{
+    if (!config->top && !config->bottom && !config->accented)
+        return state_compact_create(parent, config);
+    lv_obj_t *state = NULL;
+    unsigned phase = 0;
+    while (!orb_kit_state_create_step(parent, config, &state, &phase)) {}
+    return state;
 }
 
 /* Both state composers keep their named state in the second child. */

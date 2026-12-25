@@ -1,4 +1,6 @@
 #include "link_radio.h"
+#include "link_interest.h"
+#include "link_traffic.h"
 
 #include <string.h>
 
@@ -83,9 +85,26 @@ void link_radio_init(void (*wake)(void))
 
 void link_radio_reset(void)
 {
+    link_interest_reset();
     s_negotiated = false;
     s_reported_background = false;
     s_report_dirty = false;
+}
+
+bool link_radio_wait_surface(void (*pump)(int64_t), const bool *ended)
+{
+    /* UI construction is asynchronous. Wait before opening TLS, so the hub's
+     * hello deadline never runs while boot presentation is still unobserved.
+     * A UI that never reports must not cost the link: after the bound, connect
+     * with the empty (urgent-only) interest and let the first report widen it. */
+    int64_t until = esp_timer_get_time() + 10000000;
+    while (!*ended && !link_interest_observed()) {
+        int64_t now = esp_timer_get_time();
+        if (now >= until) break;
+        int64_t next = now + 50000;
+        pump(next < until ? next : until);
+    }
+    return !*ended;
 }
 
 bool link_radio_hello(cJSON *hello)
@@ -93,12 +112,13 @@ bool link_radio_hello(cJSON *hello)
     cJSON *caps = cJSON_GetObjectItemCaseSensitive(hello, "caps");
     cJSON *cap = cJSON_CreateString("power_hint");
     if (!cJSON_AddItemToArray(caps, cap)) { cJSON_Delete(cap); return false; }
-    return cJSON_AddStringToObject(hello, "power_hint", background() ? "background" : "interactive") &&
+    return link_interest_hello(hello) && cJSON_AddStringToObject(hello, "power_hint", background() ? "background" : "interactive") &&
            cJSON_AddNumberToObject(hello, "ping_interval_s", 15);
 }
 
 void link_radio_accept(const cJSON *result)
 {
+    link_interest_accept(result);
     const cJSON *caps = cJSON_GetObjectItemCaseSensitive(result, "caps"), *cap;
     s_negotiated = false;
     cJSON_ArrayForEach(cap, caps) {
@@ -113,11 +133,12 @@ void link_radio_accept(const cJSON *result)
 
 bool link_radio_changed(void)
 {
-    return s_negotiated && (s_report_dirty || s_reported_background != background());
+    return link_interest_changed() || (s_negotiated && (s_report_dirty || s_reported_background != background()));
 }
 
 bool link_radio_report(cJSON *report)
 {
+    if (!link_interest_report(report)) return false;
     if (!s_negotiated) return true;
     s_pending_background = background();
     return cJSON_AddStringToObject(report, "power_hint", s_pending_background ? "background" : "interactive") &&
@@ -126,6 +147,7 @@ bool link_radio_report(cJSON *report)
 
 void link_radio_report_sent(void)
 {
+    link_interest_sent();
     s_reported_background = s_pending_background;
     s_report_dirty = false;
 }
@@ -182,6 +204,7 @@ void link_radio_rx(size_t bytes)
 
 void link_radio_tx(size_t bytes)
 {
+    link_traffic_record(NULL, bytes, true, true);
     taskENTER_CRITICAL(&s_lock);
     s_counters.messages_tx++;
     s_counters.bytes_tx += bytes;
@@ -203,4 +226,19 @@ esp_err_t orb_link_counters(orb_link_counters_t *out)
     *out = s_counters;
     taskEXIT_CRITICAL(&s_lock);
     return ESP_OK;
+}
+
+void link_radio_tx_text(const char *text, size_t bytes)
+{
+    link_traffic_record(text, bytes, false, true);
+    taskENTER_CRITICAL(&s_lock);
+    s_counters.messages_tx++;
+    s_counters.bytes_tx += bytes;
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+void link_radio_rx_message(const char *text, size_t bytes, bool binary)
+{
+    link_traffic_record(text, bytes, binary, false);
+    link_radio_rx(bytes);
 }

@@ -145,7 +145,7 @@ static bool caption_is(lv_obj_t *obj, const char *caption)
 
 static lv_obj_t *control_matching(lv_obj_t *root, const char *caption, bool visible)
 {
-    if (visible && !lv_obj_is_visible(root)) return NULL;
+    if (visible && (!lv_obj_is_visible(root) || lv_obj_get_style_opa(root, 0) <= LV_OPA_MIN)) return NULL;
     /* The shared Face launcher migrated from a60px button to the kit56 mini. */
     if (!strcmp(caption, "Apps") && lv_obj_is_clickable(root) &&
         lv_obj_get_width(root) == 56 && lv_obj_get_height(root) == 56) return root;
@@ -248,7 +248,11 @@ static void picker_swipe(int direction)
 static bool picker_select(const char *name)
 {
     for (unsigned i = 0; i < ORB_GAME_COUNT; i++) {
-        if (visible_caption(lv_screen_active(), name)) return true;
+        /* The held source may name the same game. Its title alone does not
+         * prove that the incoming picker has admitted its launch control. */
+        for (unsigned wait = 0; wait < 1200 && !control(lv_screen_active(), "Play"); wait += 16)
+            advance(16, false, true);
+        if (visible_caption(lv_screen_active(), name) && control(lv_screen_active(), "Play")) return true;
         picker_swipe(-1);
     }
     return false;
@@ -330,7 +334,7 @@ static bool returned_item(lv_obj_t *shell_screen, const char *name)
 
 static lv_obj_t *visible_caption(lv_obj_t *root, const char *caption)
 {
-    if (!lv_obj_is_visible(root)) return NULL;
+    if (!lv_obj_is_visible(root) || lv_obj_get_style_opa(root, 0) <= LV_OPA_MIN) return NULL;
     if (caption_is(root, caption)) return root;
     for (unsigned i = 0; i < lv_obj_get_child_count(root); i++) {
         lv_obj_t *found = visible_caption(lv_obj_get_child(root, (int32_t)i), caption);

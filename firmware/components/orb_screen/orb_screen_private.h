@@ -1,6 +1,7 @@
 #pragma once
 
 #include "orb_app.h"
+#include "orb_build.h"
 
 typedef struct orb_screen_payload {
     struct orb_screen_payload *next;
@@ -27,7 +28,14 @@ typedef struct {
     uint64_t environment_revision;
     size_t payload_used, payload_peak;
     unsigned silent;
+    orb_screen_args_t build_args;
+    unsigned build_cursor;
+    orb_build_plan_t build_plan;
+    void (*build_restore)(orb_screen_instance_t *);
+    bool build_running, build_initialized, restore_pending, restore_queued;
+    bool build_pending;
     bool updated, preview, destroying, create_entered, rim_callback;
+    bool defer_structure, structure_pending;
     orb_input_origin_t origin;
     bool physical;
     orb_visibility_t visibility;

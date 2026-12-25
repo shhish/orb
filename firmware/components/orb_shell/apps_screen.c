@@ -7,8 +7,10 @@
 #include "orb_input.h"
 #include "orb_kit.h"
 #include "orb_kit_effects.h"
+#include "orb_kit_disc_arrival.h"
 #include "orb_memory.h"
 #include "orb_ui.h"
+#include "orb_build.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -34,7 +36,7 @@ typedef struct {
     lv_obj_t *caption, *discs[7];
     unsigned built;
     uint32_t arrival_generation;
-    bool arrival_final;
+    bool arrival_final, caption_ready;
 } apps_state_t;
 
 struct orb_apps_view {
@@ -225,14 +227,22 @@ bool orb_apps_screen_build(orb_screen_instance_t *instance, bool progressive, bo
         orb_kit_disc_set_focus(disc, s_items[i].action == state->model.context.focused);
         if (s_items[i].action == ORB_APPS_TIME && !state->model.time_available) lv_obj_add_state(disc, LV_STATE_DISABLED);
         if (!state->arrival_final && state->arrival_generation == orb_kit_motion_interrupt_generation())
-            orb_kit_pop_in_arrival(disc);
+            orb_kit_disc_arrival(disc);
         state->built++;
     }
-    if (last < 7) return false;
+    if (last < 7 || (progressive && orb_build_active() && first < 7)) return false;
     if (!state->caption) {
-        state->caption = orb_kit_rim_caption_create(orb_screen_root(instance), name(state->model.context.focused));
+        state->caption = orb_build_active() ?
+            orb_kit_rim_caption_create_lazy(orb_screen_root(instance), name(state->model.context.focused)) :
+            orb_kit_rim_caption_create(orb_screen_root(instance), name(state->model.context.focused));
         orb_kit_rim_caption_set_style(state->caption, ORB_TEXT_CAPTION2,
             ORB_TEXT_EMPHASIZED, ORB_LABEL, LV_OPA_COVER);
+        if (orb_build_active()) return false;
+    }
+    if (!state->caption_ready) {
+        if (orb_build_active()) orb_build_cost(ORB_BUILD_RASTER);
+        if (!orb_kit_rim_prepare_step(state->caption)) return false;
+        state->caption_ready = true;
     }
     return true;
 }
@@ -248,7 +258,7 @@ bool orb_apps_arrival_prepare(orb_screen_instance_t *instance, bool fresh)
     orb_kit_arrival_complete(root, false);
     if (!fresh) { state->arrival_final = true; orb_kit_motion_finish(root); return false; }
     if (state->arrival_final || state->arrival_generation != orb_kit_motion_interrupt_generation()) return false;
-    for (unsigned i = 0; i < state->built; i++) orb_kit_pop_in_arrival(state->discs[i]);
+    for (unsigned i = 0; i < state->built; i++) orb_kit_disc_arrival(state->discs[i]);
     return !orb_ui_reduce_motion() && orb_kit_motion_settling(root);
 }
 
@@ -314,7 +324,12 @@ bool orb_apps_view_build(orb_apps_view_t *view, lv_obj_t *page, bool progressive
             .active = view->active, .owner = view->context};
         if (!orb_app_host_set_model(view->host, &model, sizeof(model)) || !orb_app_host_attach(view->host, page)) return true;
     }
-    return orb_apps_screen_build(orb_apps_view_current(view), progressive, time_available);
+    orb_screen_instance_t *current = orb_apps_view_current(view);
+    /* Back can reuse the catalog still held beneath an unfinished app. Move
+     * its complete tree before disposing that source page. */
+    if (current && lv_obj_get_parent(orb_screen_root(current)) != page)
+        lv_obj_set_parent(orb_screen_root(current), page);
+    return orb_apps_screen_build(current, progressive, time_available);
 }
 
 lv_obj_t *orb_apps_view_caption(orb_apps_view_t *view)

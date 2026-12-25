@@ -60,6 +60,11 @@ foreach(hotspot FUSED_GLASS ROWS_AT_SIZE)
     endif()
 endforeach()
 
+option(ORB_ADMISSION_PROFILE "Log admission units and gross LVGL creations" OFF)
+if(ORB_ADMISSION_PROFILE)
+    add_compile_definitions(CONFIG_ORB_ADMISSION_PROFILE=1)
+endif()
+
 option(ORB_OPEN_LATENCY_FIXES "Preload/stage app opens (OFF is instrumentation control)" ON)
 add_compile_definitions(ORB_OPEN_LATENCY_FIXES=$<BOOL:${ORB_OPEN_LATENCY_FIXES}>)
 option(ORB_UI_SCROLL_EDGE_SOFT "Consistent soft list/prose scroll edges" ON)
@@ -69,6 +74,10 @@ option(ORB_DISPLAY_GLASS_MOTION_QUALITY "Quarter-resolution moving backdrop" OFF
 option(ORB_DISPLAY_RASTER_SCALE_CACHE "Exact scaled row variants" OFF)
 option(ORB_DISPLAY_RGB565_SCALE_FAST "Exact opaque scale-only specialization" OFF)
 option(ORB_DISPLAY_RASTER_COVER_CHECK "Correct cached-root cover search" ON)
+option(ORB_REFRESH_PROFILE "Attribute slow refreshes and structural render reasons" OFF)
+if(ORB_REFRESH_PROFILE)
+    target_compile_definitions(lvgl PUBLIC CONFIG_ORB_REFRESH_PROFILE=1)
+endif()
 option(ORB_DISPLAY_DRAW_PROFILE "Collect draw-task timing counters" OFF)
 option(ORB_DISPLAY_RENDER_ACCOUNTING "Collect whole-update preparation and cadence counters" OFF)
 option(ORB_DISPLAY_RETAINED_MATERIAL "Retain exact settled material presentation" OFF)
@@ -101,6 +110,7 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_nav/orb_nav_compositor.c
     ${COMPONENTS}/orb_nav/orb_nav_compositor_slots.c
     ${COMPONENTS}/orb_nav/orb_nav_admission.c
+    ${COMPONENTS}/orb_nav/orb_admission_profile.c
     ${COMPLICATION_FONTS}
     ${COMPONENTS}/orb_ui/orb_delight_motion.c
     ${COMPONENTS}/orb_shell/orb_feedback.c
@@ -119,6 +129,9 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_time/orb_time_record.c
     ${COMPONENTS}/orb_time/orb_time_voice.c
     ${COMPONENTS}/orb_time_app/orb_time_view.c
+    ${COMPONENTS}/orb_time_app/orb_time_laps.c
+    ${COMPONENTS}/orb_time_app/orb_time_admission.c
+    ${COMPONENTS}/orb_time_app/orb_time_build.c
     ${COMPONENTS}/orb_time_app/orb_time_transport.c
     ${COMPONENTS}/orb_time_app/orb_time_digits.c
     ${COMPONENTS}/orb_time_app/orb_time_sheet.c
@@ -148,11 +161,18 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_app_agents/orb_session_copy.c
     ${COMPONENTS}/orb_shell/orb_shell.c
     ${COMPONENTS}/orb_shell/orb_workspace.c
+    ${COMPONENTS}/orb_shell/orb_workspace_page.c
+    ${COMPONENTS}/orb_shell/orb_workspace_refresh.c
     ${COMPONENTS}/orb_shell/orb_workspace_snapshot.c
+    ${COMPONENTS}/orb_shell/orb_neighbour_keys.c
+    ${COMPONENTS}/orb_shell/orb_neighbour_settings_keys.c
     ${COMPONENTS}/orb_shell/orb_neighbour.c
+    ${COMPONENTS}/orb_shell/orb_neighbour_capture.c
     ${COMPONENTS}/orb_shell/control_screen.c
     ${COMPONENTS}/orb_shell/apps_screen.c
     ${COMPONENTS}/orb_shell/stack_screen.c
+    ${COMPONENTS}/orb_shell/stack_data.c
+    ${COMPONENTS}/orb_shell/stack_projection.c
     ${COMPONENTS}/orb_shell/system/mac_screen.c
     ${COMPONENTS}/orb_shell/system/boot_screen.c
     ${COMPONENTS}/orb_shell/system/system_scaffold.c
@@ -174,8 +194,10 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_app_voice/voice_manifest.c
     ${COMPONENTS}/orb_app_voice/spoken_reply_screen.c
     ${COMPONENTS}/orb_shell/orb_agents_host.c
+    ${COMPONENTS}/orb_shell/orb_app_admission.c
     ${COMPONENTS}/orb_shell/orb_app_host.c
     ${COMPONENTS}/orb_shell/orb_home_host.c
+    ${COMPONENTS}/orb_shell/orb_home_plane.c
     ${COMPONENTS}/orb_shell/orb_faces_host.c
     ${COMPONENTS}/orb_app_faces/face_screen.c
     ${COMPONENTS}/orb_app_faces/face_projection.c
@@ -219,12 +241,15 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_faces/orb_faces_measure.c
     ${COMPONENTS}/orb_faces/orb_faces_model.c
     ${COMPONENTS}/orb_faces/orb_faces.c
+    ${COMPONENTS}/orb_faces/orb_faces_build.c
     ${COMPONENTS}/orb_faces/orb_faces_motion.c
     ${COMPONENTS}/orb_faces/orb_faces_data.c
     ${COMPONENTS}/orb_home_data/orb_home.c
     ${COMPONENTS}/orb_home/orb_home_rooms.c
     ${COMPONENTS}/orb_home/orb_home_motion.c
     ${COMPONENTS}/orb_home/orb_home_view.c
+    ${COMPONENTS}/orb_home/orb_home_build.c
+    ${COMPONENTS}/orb_home/orb_home_sources.c
     ${COMPONENTS}/orb_home/orb_home_pages.c
     ${COMPONENTS}/orb_home/orb_home_detail.c
     ${COMPONENTS}/orb_home/orb_home_detail_view.c
@@ -233,10 +258,14 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_home/orb_home_fill.c
     ${COMPONENTS}/orb_home/orb_home_text.c
     ${COMPONENTS}/orb_ui/tokens/orb_palette.c
+    ${COMPONENTS}/orb_ui/orb_home_profile.c
     ${COMPONENTS}/orb_ui/orb_ui.c
     ${COMPONENTS}/orb_ui/orb_scroll_edge.c
     ${COMPONENTS}/orb_ui/orb_round_source.c
+    ${COMPONENTS}/orb_ui/orb_round_admit.c
     ${COMPONENTS}/orb_ui/orb_round_text.c
+    ${COMPONENTS}/orb_ui/orb_round_reclaim.c
+    ${COMPONENTS}/orb_ui/orb_glass_reclaim.c
     ${COMPONENTS}/orb_ui/orb_kit_shell_controls.c
     ${COMPONENTS}/orb_ui/orb_kit_motion.c
     ${COMPONENTS}/orb_ui/orb_kit_disc_motion.c
@@ -248,6 +277,9 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_ui/orb_kit_level.c
     ${COMPONENTS}/orb_ui/orb_kit_row.c
     ${COMPONENTS}/orb_ui/orb_kit_row_effects.c
+    ${COMPONENTS}/orb_ui/orb_kit_row_icon.c
+    ${COMPONENTS}/orb_ui/orb_kit_row_flow.c
+    ${COMPONENTS}/orb_ui/orb_kit_row_lazy.c
     ${COMPONENTS}/orb_ui/orb_kit_row_layout.c
     ${COMPONENTS}/orb_ui/orb_kit_text.c
     ${COMPONENTS}/orb_ui/orb_kit_value.c
@@ -265,7 +297,9 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_ui/orb_kit_page_dots.c
     ${COMPONENTS}/orb_ui/orb_input.c
     ${COMPONENTS}/orb_ui/orb_glass.c
+    ${COMPONENTS}/orb_ui/orb_glass_reveal.c
     ${COMPONENTS}/orb_ui/orb_glass_masks.c
+    ${COMPONENTS}/orb_ui/orb_glass_plane.c
     ${COMPONENTS}/orb_ui/orb_glass_fused.c
     ${COMPONENTS}/orb_ui/orb_glass_sdf.c
     ${COMPONENTS}/orb_ui/orb_motion.c
@@ -273,7 +307,9 @@ add_library(orb STATIC
     ${COMPONENTS}/orb_demo/orb_demo.c
     ${COMPONENTS}/orb_demo/orb_demo_fixture.c
     ${COMPONENTS}/orb_display/orb_display_geom.c)
+target_include_directories(orb PRIVATE ${COMPONENTS}/orb_ui)
 target_include_directories(orb PUBLIC
+    ${COMPONENTS}/orb_display/include
     ${COMPONENTS}/orb_board/include
     ${COMPONENTS}/orb_buttons/include
     ${COMPONENTS}/orb_fonts/include
@@ -309,7 +345,8 @@ target_include_directories(orb PUBLIC
     ${COMPONENTS}/orb_ui/include
     ${COMPONENTS}/orb_demo/include
     ${COMPONENTS}/orb_display)
-target_include_directories(orb PUBLIC ${COMPONENTS}/orb_display/include)
+target_include_directories(orb PUBLIC
+    ${COMPONENTS}/orb_display/include ${COMPONENTS}/orb_display/include)
 target_link_libraries(orb PUBLIC orb_tokens lvgl ZLIB::ZLIB pthread)
 target_compile_definitions(orb PRIVATE ORB_FONT_PACK_PATH="${COMPONENTS}/orb_fonts/pack/orb_fonts.pack")
 target_compile_definitions(orb PRIVATE ORB_SOUND_HOST_PACK="${CMAKE_CURRENT_SOURCE_DIR}/../tools/sounds/out/palette.orbs")
@@ -374,7 +411,9 @@ target_link_libraries(test_dark_refresh PRIVATE lvgl m)
 target_compile_options(test_dark_refresh PRIVATE ${ORB_WARNINGS} -UNDEBUG)
 add_test(NAME dark_refresh COMMAND test_dark_refresh)
 add_executable(test_game_idle ${COMPONENTS}/orb_board/tests/host/test_game_idle.c
-    sim_display.c sim_board.c ${COMPONENTS}/orb_games/orb_games.c)
+    sim_display.c sim_board.c ${COMPONENTS}/orb_games/orb_games.c
+    ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c)
 target_include_directories(test_game_idle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_game_idle PRIVATE orb_games_view)
 target_compile_options(test_game_idle PRIVATE ${ORB_WARNINGS} -UNDEBUG)
@@ -604,6 +643,11 @@ if(ORB_OPEN_LATENCY_FIXES)
     add_test(NAME open_benchmark COMMAND test_open_benchmark)
 endif()
 
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${COMPONENTS}/orb_devtools/orb_devtools_launch.c)
+file(READ ${COMPONENTS}/orb_devtools/orb_devtools_launch.c LAUNCH_SOURCE)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/devtools_launch_benchmark.inc "${LAUNCH_SOURCE}")
+
 # Execute the actual worker rather than a second copy of its step-budget loop.
 string(FIND "${DEVTOOLS_SOURCE}" "static void game_benchmark_drive(" GAME_WORKER_BEGIN)
 string(FIND "${DEVTOOLS_SOURCE}" "static void game_benchmark_render_latest(" GAME_WORKER_END)
@@ -796,7 +840,7 @@ add_test(NAME async_fonts_fallback COMMAND test_async_fonts --fallback-closure)
 add_test(NAME fonts_pack_memory COMMAND make -C ${COMPONENTS}/orb_fonts/tests/host
     BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}/fonts-host CC=${CMAKE_C_COMPILER} -j4 test)
 add_executable(test_mapped_pixels ${COMPONENTS}/orb_fonts/tests/host/test_mapped_pixels.c
-    ${COMPONENTS}/orb_fonts/src/orb_fonts_pack.c)
+    ${COMPONENTS}/orb_fonts/src/orb_fonts_pack.c ${COMPONENTS}/orb_fonts/src/orb_fonts_clock.c)
 target_include_directories(test_mapped_pixels PRIVATE ${COMPONENTS}/orb_fonts/include ${COMPONENTS}/orb_fonts/src)
 target_compile_definitions(test_mapped_pixels PRIVATE ORB_FONTS_TEST_MAPPING)
 target_link_libraries(test_mapped_pixels PRIVATE lvgl m)
@@ -834,6 +878,7 @@ add_library(orb_games_view STATIC
     ${COMPONENTS}/orb_games/orb_game_view.c
     ${COMPONENTS}/orb_games/orb_game_sprite_draw.c
     ${COMPONENTS}/orb_games/orb_game_chrome.c
+    ${COMPONENTS}/orb_games/orb_game_scene.c
     ${COMPONENTS}/orb_games/orb_game_native.c
     ${COMPONENTS}/orb_games/orb_game_pop.c
     ${COMPONENTS}/orb_games/orb_game_beads_draw.c
@@ -845,7 +890,9 @@ target_compile_options(orb_games_view PRIVATE ${ORB_WARNINGS})
 # F16: link the production registry provider/controller, rather than the legacy
 # shell-only Marble proof. The executable provides scoped in-memory storage.
 add_executable(orb_game_flow_sim game_flow_main.c sim_display.c sim_board.c
-    ${COMPONENTS}/orb_games/orb_games.c)
+    ${COMPONENTS}/orb_games/orb_games.c
+    ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c)
 target_link_libraries(orb_game_flow_sim PRIVATE orb_games_view)
 target_compile_options(orb_game_flow_sim PRIVATE ${ORB_WARNINGS})
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/game-flow-default
@@ -872,6 +919,18 @@ add_test(NAME games_render COMMAND test_games_render ${CMAKE_CURRENT_BINARY_DIR}
 add_executable(bench_games4 bench_games4.c sim_display.c sim_board.c)
 target_link_libraries(bench_games4 PRIVATE orb_games_view)
 target_compile_options(bench_games4 PRIVATE ${ORB_WARNINGS})
+
+add_executable(test_launch_benchmark tests/test_launch_benchmark.c sim_display.c sim_board.c
+    ${COMPONENTS}/orb_games/orb_games.c
+    ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c)
+target_include_directories(test_launch_benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR} ${COMPONENTS}/orb_fs/tests/host
+    ${COMPONENTS}/orb_devtools ${COMPONENTS}/orb_devtools/include ${COMPONENTS}/orb_display/include
+    ${COMPONENTS}/orb_mem/tests/host/stubs ${COMPONENTS}/orb_games/include)
+target_link_libraries(test_launch_benchmark PRIVATE orb_games_view orb m)
+target_compile_options(test_launch_benchmark PRIVATE ${ORB_WARNINGS})
+add_test(NAME launch_benchmark COMMAND test_launch_benchmark)
 
 # Design 2.0 game chrome: real firmware views and process-local accessibility
 # fixtures. Memory receipts use requested LVGL payload, never board heap claims.
@@ -958,12 +1017,15 @@ add_test(NAME games4_interpolate COMMAND test_games4_interpolate)
 set(GAME_RUNTIME_HOST ${COMPONENTS}/orb_games/tests/host)
 set(GAME_RUNTIME_INCLUDES
     ${GAME_RUNTIME_HOST}/runtime_stubs
+    ${COMPONENTS}/orb_nav/include
     ${COMPONENTS}/orb_games/include
     ${COMPONENTS}/orb_apps/include
     ${COMPONENTS}/orb_sound/include
     ${COMPONENTS}/orb_fs/include
     ${COMPONENTS}/orb_fs/tests/host)
-add_library(game_runtime_test_object OBJECT ${COMPONENTS}/orb_games/orb_games.c)
+add_library(game_runtime_test_object OBJECT ${COMPONENTS}/orb_games/orb_games.c
+    ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c)
 target_include_directories(game_runtime_test_object PRIVATE ${GAME_RUNTIME_INCLUDES})
 target_compile_definitions(game_runtime_test_object PRIVATE calloc=orb_test_calloc free=orb_test_free)
 target_link_libraries(game_runtime_test_object PRIVATE orb_tokens)
@@ -978,6 +1040,8 @@ target_compile_definitions(game_record_test_object PRIVATE
     orb_game_step=orb_test_real_step orb_game_action=orb_test_real_action)
 target_compile_options(game_record_test_object PRIVATE ${ORB_WARNINGS})
 add_executable(test_game_runtime ${GAME_RUNTIME_HOST}/test_game_runtime.c
+    ${COMPONENTS}/orb_nav/orb_nav_compositor.c
+    ${COMPONENTS}/orb_nav/orb_nav_compositor_slots.c
     ${COMPONENTS}/orb_games/orb_game_interpolate.c
     ${COMPONENTS}/orb_apps/orb_apps.c ${COMPONENTS}/orb_apps/orb_marble.c
     $<TARGET_OBJECTS:game_runtime_test_object> $<TARGET_OBJECTS:game_record_test_object>)
@@ -1277,7 +1341,9 @@ target_link_libraries(test_face_layout PRIVATE orb m)
 target_compile_options(test_face_layout PRIVATE ${ORB_WARNINGS})
 add_test(NAME face_layout COMMAND test_face_layout)
 add_executable(test_buttons_shell tests/test_buttons_shell.c sim_display.c sim_board.c
-    ${COMPONENTS}/orb_games/orb_games.c)
+    ${COMPONENTS}/orb_games/orb_games.c
+    ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c)
 target_include_directories(test_buttons_shell PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_buttons_shell PRIVATE orb_games_view)
 target_compile_options(test_buttons_shell PRIVATE ${ORB_WARNINGS})
@@ -1289,7 +1355,9 @@ add_test(NAME buttons_shell_ax3_bold_rt COMMAND test_buttons_shell ${CMAKE_CURRE
 # only this executable gets LVGL memory accounting; image tests keep their heap.
 add_executable(orb_emu emu_main.c emu_input.c emu_fixture.c emu_memory.c
     sim_display.c sim_board.c
-    ${COMPONENTS}/orb_games/orb_games.c ${COMPONENTS}/orb_voice/voice_core.c)
+    ${COMPONENTS}/orb_games/orb_games.c
+    ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c ${COMPONENTS}/orb_voice/voice_core.c)
 target_include_directories(orb_emu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
     ${COMPONENTS}/orb_voice)
 target_compile_definitions(orb_emu PRIVATE
@@ -1315,6 +1383,8 @@ add_test(NAME emu_memory COMMAND test_emu_memory)
 
 add_executable(test_emu_flow tests/test_emu_flow.c emu_fixture.c emu_input.c emu_memory.c
     sim_display.c sim_board.c ${COMPONENTS}/orb_games/orb_games.c
+    ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c
     ${COMPONENTS}/orb_voice/voice_core.c)
 target_include_directories(test_emu_flow PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
     ${COMPONENTS}/orb_voice)
@@ -1328,6 +1398,8 @@ set_tests_properties(emu_flow PROPERTIES TIMEOUT 60)
 # Each process starts with isolated synthetic content and no persistent settings.
 add_executable(test_design1 tests/test_design1.c emu_fixture.c emu_input.c emu_memory.c
     sim_display.c sim_board.c ${COMPONENTS}/orb_games/orb_games.c
+    ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c
     ${COMPONENTS}/orb_voice/voice_core.c)
 target_include_directories(test_design1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_voice)
 target_link_libraries(test_design1 PRIVATE orb_games_view SDL2::SDL2 m)
@@ -1612,6 +1684,22 @@ target_include_directories(orb_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(orb_parity PRIVATE ORB_TIME_TEST_STORAGE=1 ORB_ALIVE_PARITY=1)
 target_link_libraries(orb_parity PRIVATE orb_games_view m)
 target_compile_options(orb_parity PRIVATE ${ORB_WARNINGS})
+# Keep the production mask builder in the visual oracle, with an explicit
+# work clock. Only the clock definition is renamed; every allocation, row,
+# packed byte and draw path remains production code. Timing benches use orb.
+set(PARITY_MASK_SOURCE ${COMPONENTS}/orb_ui/orb_glass_masks.c)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PARITY_MASK_SOURCE})
+file(READ ${PARITY_MASK_SOURCE} parity_masks)
+string(FIND "${parity_masks}" "uint64_t orb_glass_masks_clock_us(void)" parity_clock)
+if(parity_clock LESS 0)
+    message(FATAL_ERROR "Parity mask clock definition changed; update its visual adapter")
+endif()
+string(REPLACE "uint64_t orb_glass_masks_clock_us(void)"
+    "uint64_t orb_parity_unused_wall_clock_us(void)" parity_masks "${parity_masks}")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/parity-glass-masks.c "${parity_masks}")
+target_sources(orb_parity PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/parity-glass-masks.c parity_mask_clock.c)
+target_include_directories(orb_parity PRIVATE ${COMPONENTS}/orb_ui)
+
 # Font retirement uses the exact parity presenters, but keeps each tree alive
 # across every directed accessibility pair. No approval/send/unlock fixture is
 # replayed by this test, and all fixture state remains process-local.
@@ -1791,7 +1879,9 @@ target_link_libraries(test_chord_list_asan PRIVATE orb m)
 target_compile_options(test_chord_list_asan PRIVATE ${ORB_WARNINGS})
 foreach(chord_asan_target test_chord_lifetime_asan test_chord_list_asan)
     target_sources(${chord_asan_target} PRIVATE ${COMPONENTS}/orb_ui/orb_round_source.c
-        ${COMPONENTS}/orb_ui/orb_round_text.c)
+        ${COMPONENTS}/orb_ui/orb_round_text.c
+    ${COMPONENTS}/orb_ui/orb_round_reclaim.c
+    ${COMPONENTS}/orb_ui/orb_glass_reclaim.c)
     target_compile_options(${chord_asan_target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(${chord_asan_target} PRIVATE -fsanitize=address,undefined)
 endforeach()
@@ -1908,7 +1998,9 @@ endforeach()
 # Frozen original prefix measurement checks bounded exact memoization and OOM.
 foreach(round_cuts_target test_round_cuts test_round_cuts_asan)
     add_executable(${round_cuts_target} tests/test_round_cuts.c sim_display.c sim_board.c
-        ${COMPONENTS}/orb_ui/orb_round_text.c)
+        ${COMPONENTS}/orb_ui/orb_round_text.c
+    ${COMPONENTS}/orb_ui/orb_round_reclaim.c
+    ${COMPONENTS}/orb_ui/orb_glass_reclaim.c)
     target_include_directories(${round_cuts_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_ui)
     target_link_libraries(${round_cuts_target} PRIVATE orb m)
     target_compile_options(${round_cuts_target} PRIVATE ${ORB_WARNINGS})
@@ -2162,6 +2254,17 @@ target_link_libraries(test_apps_screen PRIVATE orb m)
 target_compile_options(test_apps_screen PRIVATE ${ORB_WARNINGS} -UNDEBUG)
 add_test(NAME apps_screen COMMAND test_apps_screen)
 
+if(ORB_REFRESH_PROFILE)
+    add_executable(test_apps_pop tests/test_apps_pop.c sim_display.c sim_board.c)
+    target_include_directories(test_apps_pop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_shell)
+    target_link_libraries(test_apps_pop PRIVATE orb m)
+    target_compile_options(test_apps_pop PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+    foreach(profile default ax3 reduce-motion)
+        add_test(NAME apps_pop_${profile} COMMAND test_apps_pop ${profile})
+    endforeach()
+    add_test(NAME apps_pop_pressure COMMAND test_apps_pop ax3 - direct pressure)
+endif()
+
 add_executable(test_stack_screen tests/test_stack_screen.c tests/orb_screen_lifecycle.c sim_display.c sim_board.c)
 target_include_directories(test_stack_screen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests ${COMPONENTS}/orb_shell)
 target_link_libraries(test_stack_screen PRIVATE orb m)
@@ -2304,3 +2407,267 @@ target_include_directories(test_event_owner_lifetime PRIVATE ${CMAKE_CURRENT_SOU
 target_link_libraries(test_event_owner_lifetime PRIVATE orb m)
 target_compile_options(test_event_owner_lifetime PRIVATE ${ORB_WARNINGS} -UNDEBUG)
 add_test(NAME event_owner_lifetime COMMAND test_event_owner_lifetime)
+add_executable(test_timer_pass tests/test_timer_pass.c sim_display.c sim_board.c)
+target_include_directories(test_timer_pass PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_timer_pass PRIVATE orb m)
+target_compile_options(test_timer_pass PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME timer_pass COMMAND test_timer_pass)
+
+# Non-gating wall-clock evidence for navigation admission on this host.
+add_executable(bench_navigation tests/bench_navigation.c tests/home_scale_fixture.c tests/agents_live_fixture.c sim_display.c sim_board.c)
+target_include_directories(bench_navigation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(bench_navigation PRIVATE orb m)
+target_compile_options(bench_navigation PRIVATE ${ORB_WARNINGS})
+
+add_executable(test_navigation_admission tests/test_navigation_admission.c sim_display.c sim_board.c)
+target_include_directories(test_navigation_admission PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_navigation_admission PRIVATE orb m)
+target_compile_options(test_navigation_admission PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME navigation_admission COMMAND test_navigation_admission)
+
+# Optional exact-source scheduling baseline for host-only admission evidence.
+if(ORB_B1_WORKSPACE_SOURCE)
+    add_executable(bench_navigation_before tests/bench_navigation.c tests/home_scale_fixture.c tests/agents_live_fixture.c sim_display.c sim_board.c)
+    if(ORB_B1_CAPTURE_SOURCE)
+        target_sources(bench_navigation_before PRIVATE "${ORB_B1_CAPTURE_SOURCE}")
+    endif()
+    target_include_directories(bench_navigation_before PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_shell)
+    target_compile_definitions(bench_navigation_before PRIVATE ORB_B1_BASELINE
+        ORB_B1_WORKSPACE_SOURCE="${ORB_B1_WORKSPACE_SOURCE}")
+    target_link_libraries(bench_navigation_before PRIVATE orb m)
+    target_compile_options(bench_navigation_before PRIVATE ${ORB_WARNINGS})
+endif()
+
+add_executable(test_glass_admission tests/test_glass_admission.c sim_display.c sim_board.c)
+target_include_directories(test_glass_admission PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_glass_admission PRIVATE orb m)
+target_compile_options(test_glass_admission PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME glass_admission COMMAND test_glass_admission)
+
+add_executable(test_arc_fast_path tests/test_arc_fast_path.c sim_display.c sim_board.c)
+target_include_directories(test_arc_fast_path PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_arc_fast_path PRIVATE orb m)
+target_compile_options(test_arc_fast_path PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME arc_fast_path COMMAND test_arc_fast_path)
+
+add_test(NAME navigation_first_motion COMMAND bench_navigation --first-motion)
+add_test(NAME navigation_back_latency COMMAND bench_navigation --back-latency)
+add_test(NAME navigation_agents_slices COMMAND bench_navigation --agents-admission)
+
+add_executable(test_reverse_prefix tests/test_reverse_prefix.c)
+target_include_directories(test_reverse_prefix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(test_reverse_prefix PRIVATE orb m)
+target_compile_options(test_reverse_prefix PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME navigation_reverse_prefix COMMAND test_reverse_prefix)
+
+# Populated owners' direct entry route, plus the button/iris route.
+add_test(NAME navigation_agents_live COMMAND bench_navigation --agents-live)
+add_executable(test_agents_direct_slices tests/bench_navigation.c tests/home_scale_fixture.c
+    tests/agents_live_fixture.c ${COMPONENTS}/orb_shell/orb_agents_host.c sim_display.c sim_board.c)
+target_include_directories(test_agents_direct_slices PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test_agents_direct_slices PRIVATE ORB_REQUIRE_DIRECT_SLICES=1)
+target_compile_options(test_agents_direct_slices PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(test_agents_direct_slices PRIVATE orb m)
+add_test(NAME agents_direct_slices COMMAND test_agents_direct_slices --agents-live)
+
+# Override only this executable's creation factory so the default build also
+# exercises the profiler-enabled counter without enabling it in release code.
+add_executable(test_admission_profile tests/test_admission_profile.c
+    ${COMPONENTS}/orb_nav/orb_admission_profile.c ${LVGL_DIR}/src/core/lv_obj_class.c sim_display.c sim_board.c)
+target_include_directories(test_admission_profile PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test_admission_profile PRIVATE CONFIG_ORB_ADMISSION_PROFILE=1 ORB_ADMISSION_PROFILE_TEST=1)
+target_compile_options(test_admission_profile PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(test_admission_profile PRIVATE orb m)
+add_test(NAME admission_profile COMMAND test_admission_profile)
+add_executable(test_admission_profile_disabled tests/test_admission_profile_disabled.c)
+target_include_directories(test_admission_profile_disabled PRIVATE ${COMPONENTS}/orb_nav/include)
+target_compile_options(test_admission_profile_disabled PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME admission_profile_disabled COMMAND test_admission_profile_disabled)
+
+add_executable(test_rim_admission tests/test_rim_admission.c sim_display.c sim_board.c)
+target_include_directories(test_rim_admission PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(test_rim_admission PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(test_rim_admission PRIVATE orb m)
+add_test(NAME rim_admission COMMAND test_rim_admission)
+
+# Owner-scale Home admission benchmark and regression fixture.
+include(tests/home-scale.cmake)
+
+add_executable(bench_games tests/bench_games.c sim_display.c sim_board.c)
+target_link_libraries(bench_games PRIVATE orb_games_view)
+target_compile_options(bench_games PRIVATE ${ORB_WARNINGS})
+
+add_executable(test_game_exchange tests/test_game_exchange.c)
+target_include_directories(test_game_exchange PRIVATE ${COMPONENTS}/orb_games)
+target_compile_options(test_game_exchange PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME game_exchange COMMAND test_game_exchange)
+
+add_executable(test_game_worker tests/test_game_worker.c ${COMPONENTS}/orb_games/orb_game_worker.c)
+target_include_directories(test_game_worker PRIVATE tests/game_worker_stubs
+    ${GAME_RUNTIME_INCLUDES} ${COMPONENTS}/orb_games)
+target_link_libraries(test_game_worker PRIVATE orb_tokens)
+target_compile_definitions(test_game_worker PRIVATE ESP_PLATFORM ORB_GAME_WORKER_HOST_TEST)
+target_compile_options(test_game_worker PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME game_worker COMMAND test_game_worker)
+
+add_executable(test_warm_churn tests/test_warm_churn.c emu_memory.c sim_display.c sim_board.c)
+target_include_directories(test_warm_churn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_warm_churn PRIVATE orb m)
+target_compile_options(test_warm_churn PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME warm_churn COMMAND test_warm_churn)
+# Optional untouched sources exported before editing: the same repro links
+# those owners ahead of the production archive to report a true A/B baseline.
+set(ORB_WARM_BASELINE_DIR "" CACHE PATH "Original B1c sources for warm churn A/B")
+if(ORB_WARM_BASELINE_DIR)
+    add_executable(test_warm_churn_base tests/test_warm_churn.c emu_memory.c sim_display.c sim_board.c
+        ${ORB_WARM_BASELINE_DIR}/orb_neighbour.c ${ORB_WARM_BASELINE_DIR}/orb_neighbour_capture.c
+        ${ORB_WARM_BASELINE_DIR}/face_screen.c)
+    target_include_directories(test_warm_churn_base PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_shell)
+    target_link_libraries(test_warm_churn_base PRIVATE orb m)
+    target_compile_options(test_warm_churn_base PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+    target_compile_definitions(test_warm_churn_base PRIVATE ORB_WARM_BASELINE=1
+        ORB_WARM_WORKSPACE="${ORB_WARM_BASELINE_DIR}/orb_workspace.c")
+endif()
+
+add_executable(test_neighbour_keys tests/test_neighbour_keys.c emu_memory.c sim_display.c sim_board.c)
+target_include_directories(test_neighbour_keys PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_neighbour_keys PRIVATE orb m)
+target_compile_options(test_neighbour_keys PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME neighbour_keys COMMAND test_neighbour_keys)
+# Keep the host latency receipt independent of other simulator workloads.
+set_tests_properties(warm_churn PROPERTIES RUN_SERIAL TRUE)
+
+add_executable(bench_updates tests/bench_updates.c sim_display.c sim_board.c)
+target_include_directories(bench_updates PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_shell)
+target_link_libraries(bench_updates PRIVATE orb m)
+target_compile_options(bench_updates PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+
+add_executable(test_workspace_updates tests/test_workspace_updates.c sim_display.c sim_board.c)
+target_include_directories(test_workspace_updates PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_shell)
+target_link_libraries(test_workspace_updates PRIVATE orb m)
+target_compile_options(test_workspace_updates PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+foreach(surface agents rows usage stack)
+    foreach(profile default ax3 ax3-bold-rt reduce-motion)
+        add_test(NAME workspace_updates_${surface}_${profile} COMMAND test_workspace_updates ${surface} ${profile})
+    endforeach()
+endforeach()
+
+add_executable(test_chord_disabled tests/test_chord_disabled.c sim_display.c sim_board.c)
+target_include_directories(test_chord_disabled PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_chord_disabled PRIVATE orb m)
+target_compile_options(test_chord_disabled PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME chord_disabled COMMAND test_chord_disabled)
+
+# C1: independent old-preparation oracle, finite nav heap, and host band timings.
+add_executable(test_nav_c1 ${COMPONENTS}/orb_nav/tests/test_c1.c
+    ${COMPONENTS}/orb_nav/orb_nav_compositor.c ${COMPONENTS}/orb_nav/orb_nav_compositor_slots.c)
+target_include_directories(test_nav_c1 PRIVATE ${COMPONENTS}/orb_nav/include ${COMPONENTS}/orb_lv_simd/include)
+target_compile_definitions(test_nav_c1 PRIVATE __XTENSA__)
+target_compile_options(test_nav_c1 PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(test_nav_c1 PRIVATE m)
+add_test(NAME nav_c1 COMMAND test_nav_c1)
+add_executable(bench_compositor ${COMPONENTS}/orb_nav/tests/bench_compositor.c
+    ${COMPONENTS}/orb_nav/orb_nav_compositor.c ${COMPONENTS}/orb_nav/orb_nav_compositor_slots.c)
+target_include_directories(bench_compositor PRIVATE ${COMPONENTS}/orb_nav/include ${COMPONENTS}/orb_lv_simd/include)
+target_compile_definitions(bench_compositor PRIVATE __XTENSA__)
+target_compile_options(bench_compositor PRIVATE ${ORB_WARNINGS} -UNDEBUG -fno-builtin-memcpy)
+target_link_libraries(bench_compositor PRIVATE m)
+add_executable(test_nav_c1_game ${COMPONENTS}/orb_nav/tests/test_c1_game.c sim_display.c sim_board.c
+    ${COMPONENTS}/orb_games/orb_games.c ${COMPONENTS}/orb_games/orb_game_storage.c ${COMPONENTS}/orb_games/orb_game_worker.c)
+target_include_directories(test_nav_c1_game PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(test_nav_c1_game PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(test_nav_c1_game PRIVATE orb_games_view m)
+add_test(NAME nav_c1_game COMMAND test_nav_c1_game)
+
+# C3 uses the real shell for resident-mask inventory and a dense A8 draw oracle.
+add_executable(soak_glass ${COMPONENTS}/orb_ui/tests/host/soak_glass.c sim_display.c sim_board.c
+    ${COMPONENTS}/orb_games/orb_games.c ${COMPONENTS}/orb_games/orb_game_storage.c
+    ${COMPONENTS}/orb_games/orb_game_worker.c)
+target_include_directories(soak_glass PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(soak_glass PRIVATE orb_games_view m)
+target_compile_options(soak_glass PRIVATE ${ORB_WARNINGS})
+add_executable(bench_masks ${COMPONENTS}/orb_ui/tests/host/bench_masks.c)
+target_link_libraries(bench_masks PRIVATE orb m)
+target_compile_options(bench_masks PRIVATE ${ORB_WARNINGS})
+add_test(NAME glass_compact_exact COMMAND bench_masks)
+add_test(NAME glass_working_set COMMAND soak_glass)
+add_test(NAME glass_working_set_ax3 COMMAND soak_glass --ax3)
+
+# C5: finite host heap with the actual device cache admission paths.
+include(tests/c5.cmake)
+
+add_executable(test_surface_admission tests/test_surface_admission.c
+    ${COMPONENTS}/orb_nav/orb_admission_profile.c
+    ${LVGL_DIR}/src/core/lv_obj_class.c sim_display.c sim_board.c)
+target_include_directories(test_surface_admission PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test_surface_admission PRIVATE CONFIG_ORB_ADMISSION_PROFILE=1)
+target_compile_options(test_surface_admission PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(test_surface_admission PRIVATE orb m)
+foreach(profile default ax3)
+    add_test(NAME surface_admission_${profile} COMMAND test_surface_admission ${profile} --strict --calibrated)
+endforeach()
+
+foreach(profile default ax3)
+    add_test(NAME face_cold_meridian_${profile} COMMAND test_surface_admission ${profile} --strict --meridian)
+    add_test(NAME face_cold_activity_${profile} COMMAND test_surface_admission ${profile} --strict --activity)
+endforeach()
+
+add_executable(test_onboarding_admission tests/test_onboarding_admission.c
+    ${LVGL_DIR}/src/core/lv_obj_class.c sim_display.c sim_board.c)
+target_include_directories(test_onboarding_admission PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test_onboarding_admission PRIVATE CONFIG_ORB_ADMISSION_PROFILE=1)
+target_compile_options(test_onboarding_admission PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(test_onboarding_admission PRIVATE orb m)
+foreach(profile default ax3)
+    add_test(NAME onboarding_admission_${profile} COMMAND test_onboarding_admission ${profile})
+endforeach()
+
+add_executable(test_build_epoch tests/test_build_epoch.c sim_display.c sim_board.c
+    ${LVGL_DIR}/src/core/lv_obj_class.c)
+target_include_directories(test_build_epoch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_shell)
+target_compile_definitions(test_build_epoch PRIVATE CONFIG_ORB_ADMISSION_PROFILE=1)
+target_link_libraries(test_build_epoch PRIVATE orb orb_screen m)
+target_compile_options(test_build_epoch PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+foreach(epoch failure models idle voice projection temperature restore sources sound notifications reminders)
+    add_test(NAME build_epoch_${epoch} COMMAND test_build_epoch ${epoch})
+endforeach()
+
+# D1 owns clock masks and digit damage; keep the real two-worker renderer.
+add_executable(test_clock_d1 tests/test_clock_d1.c sim_display.c sim_board.c)
+target_include_directories(test_clock_d1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(test_clock_d1 PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(test_clock_d1 PRIVATE orb m)
+add_test(NAME clock_d1 COMMAND test_clock_d1)
+
+add_executable(bench_clock_d1 tests/bench_clock_d1.c sim_display.c sim_board.c)
+target_include_directories(bench_clock_d1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(bench_clock_d1 PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+target_link_libraries(bench_clock_d1 PRIVATE orb m)
+
+# D4: exact miniature fallback/lifetime and partial page damage checks.
+add_executable(test_play_raster tests/test_play_raster.c sim_display.c sim_board.c)
+target_link_libraries(test_play_raster PRIVATE orb m)
+target_include_directories(test_play_raster PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${COMPONENTS}/orb_shell)
+target_compile_options(test_play_raster PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+foreach(profile default ax3)
+    add_test(NAME play_raster_${profile} COMMAND test_play_raster ${profile})
+endforeach()
+
+if(ORB_REFRESH_PROFILE)
+    add_executable(bench_d4_refresh tests/bench_d4_refresh.c
+        ${COMPONENTS}/orb_nav/orb_admission_profile.c
+        ${LVGL_DIR}/src/core/lv_obj_class.c sim_display.c sim_board.c)
+    target_include_directories(bench_d4_refresh PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(bench_d4_refresh PRIVATE CONFIG_ORB_ADMISSION_PROFILE=1)
+    target_compile_options(bench_d4_refresh PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+    target_link_libraries(bench_d4_refresh PRIVATE orb m)
+endif()
+
+if(ORB_REFRESH_PROFILE)
+    add_executable(bench_d4_open tests/bench_d4_open.c sim_display.c sim_board.c)
+    target_include_directories(bench_d4_open PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_BINARY_DIR} ${COMPONENTS}/orb_devtools
+        ${COMPONENTS}/orb_display/include ${COMPONENTS}/orb_mem/tests/host/stubs)
+    target_link_libraries(bench_d4_open PRIVATE orb m)
+    target_compile_options(bench_d4_open PRIVATE ${ORB_WARNINGS})
+endif()

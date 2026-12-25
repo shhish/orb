@@ -48,3 +48,10 @@ orb_screen_instance_t *orb_workspace_fixture_home(const orb_workspace_t *w);
 bool orb_workspace_increase_contrast(const orb_workspace_t *w);
 bool orb_workspace_speech_agent(const orb_workspace_t *w, orb_agent_t *agent);
 void orb_workspace_fixture_notification_age(orb_workspace_t *w, const char *id, unsigned age_ms);
+
+/* UI-owner counters include successful structural pages and retained passes. */
+typedef struct { uint32_t page_rebuilds, value_updates; } orb_workspace_render_stats_t;
+void orb_workspace_render_stats(const orb_workspace_t *, orb_workspace_render_stats_t *);
+
+/* Construction only: motion and service waits are independent. */
+bool orb_workspace_admission_pending(const orb_workspace_t *workspace);

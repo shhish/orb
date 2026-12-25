@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_app_settings_display.h"
 #include "orb_fonts.h"
 #include "orb_input.h"
@@ -158,27 +160,37 @@ static void build(orb_screen_instance_t *instance)
 {
     display_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_clean(root);
-    state->heading = state->list = state->level_control = NULL;
-    memset(state->rows, 0, sizeof(state->rows));
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        lv_obj_clean(root);
+        state->heading = state->list = state->level_control = NULL;
+        memset(state->rows, 0, sizeof(state->rows));
+    }
     if (state->page) {
         bool idle = state->page == ORB_SETTINGS_ALWAYS_BRIGHTNESS_PAGE;
-        state->level_control = orb_kit_level_create(root, ORB_KIT_SECONDARY,
-            idle ? 1 : 0, idle ? 15 : 100, 1, level_changed, instance);
-        orb_kit_level_set_title(state->level_control, idle ? "Always On brightness" : "Brightness");
-        orb_kit_level_set_icon(state->level_control, idle ? ORB_ICON_MOON : ORB_ICON_SUN);
-        orb_kit_level_set_text_style(state->level_control, ORB_TEXT_LARGE_TITLE, ORB_TEXT_EMPHASIZED);
-        orb_kit_level_set_value_center(state->level_control, 233, 240);
-        state->level = idle ? state->model.always_on_brightness : state->model.brightness;
-        if (state->arrival) orb_kit_level_set_arrival(state->level_control, state->level);
-        else orb_kit_level_set_value(state->level_control, state->level, false);
-        /* The old Display header is deleted for these pages. The kit owns
-         * its inset level title; never hoist or enumerate that private title. */
-        orb_screen_page_bind(instance, NULL, NULL);
+        ORB_BUILD_PART(plan) {
+            state->level_control = orb_kit_level_create(root, ORB_KIT_SECONDARY,
+                idle ? 1 : 0, idle ? 15 : 100, 1, level_changed, instance);
+        }
+        ORB_BUILD_PART(plan) {
+            orb_kit_level_set_title(state->level_control, idle ? "Always On brightness" : "Brightness");
+            orb_kit_level_set_icon(state->level_control, idle ? ORB_ICON_MOON : ORB_ICON_SUN);
+            orb_kit_level_set_text_style(state->level_control, ORB_TEXT_LARGE_TITLE, ORB_TEXT_EMPHASIZED);
+            orb_kit_level_set_value_center(state->level_control, 233, 240);
+            state->level = idle ? state->model.always_on_brightness : state->model.brightness;
+            if (state->arrival) orb_kit_level_set_arrival(state->level_control, state->level);
+            else orb_kit_level_set_value(state->level_control, state->level, false);
+            /* The old Display header is deleted for these pages. The kit owns
+             * its inset level title; never hoist or enumerate that private title. */
+            orb_screen_page_bind(instance, NULL, NULL);
+        }
         return;
     }
-    state->heading = orb_kit_rim_title_create(root, "Display", ORB_KIT_SECONDARY);
-    state->list = orb_kit_list_page(root, &(orb_kit_list_page_config_t){.top = 88, .height = 340});
+    ORB_BUILD_PART(plan) {
+        state->heading = orb_kit_rim_title_create_lazy(root, "Display", ORB_KIT_SECONDARY);
+        state->list = orb_kit_list_page(root, &(orb_kit_list_page_config_t){.top = 88, .height = 340});
+        lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
+    }
     static const char *s_titles[] = {
         "Brightness", "Always On", "Always On brightness", "Wake on pickup", "Quiet mode",
     };
@@ -193,24 +205,25 @@ static void build(orb_screen_instance_t *instance)
     };
     static const char *s_glyphs[] = {ORB_ICON_SUN, ORB_ICON_WATCH, ORB_ICON_SUN_DIM, ORB_ICON_HAND, ORB_ICON_MOON};
     bool checked[] = {false, state->model.always_on, false, state->model.motion_wake, state->model.quiet};
-    lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
     for (unsigned i = 0; i < 5; i++) {
         bool toggle = i == 1 || i == 3 || i == 4;
-        state->rows[i] = orb_kit_row_create(state->list, &(orb_kit_row_config_t){
+        if (!orb_screen_kit_row(plan, state->list, &state->rows[i], &(orb_kit_row_config_t){
             .title = s_titles[i], .subtitle = toggle ? "" : values[i],
             .glyph = s_glyphs[i], .accent = ORB_KIT_GREY,
             .show_switch = toggle, .checked = checked[i],
-        });
-        lv_obj_set_user_data(state->rows[i], (void *)(uintptr_t)s_actions[i]);
-        lv_obj_set_event_bubble(state->rows[i], true);
-        lv_obj_add_event_cb(state->rows[i], clicked, toggle ? LV_EVENT_VALUE_CHANGED : LV_EVENT_CLICKED, instance);
-        orb_kit_row_set_enabled(state->rows[i], state->model.interactive &&
-            ((i != 1 && i != 3) || state->model.has_host));
-        if (i == 0 || i == 2)
-            orb_kit_row_set_live_text(state->rows[i], ORB_KIT_ROW_TEXT_SUBTITLE, values[i], "100%");
-        orb_kit_row_wrap_title(state->rows[i], ORB_TEXT_REGULAR);
+        })) return;
+        ORB_BUILD_PART(plan) {
+            lv_obj_set_user_data(state->rows[i], (void *)(uintptr_t)s_actions[i]);
+            lv_obj_set_event_bubble(state->rows[i], true);
+            lv_obj_add_event_cb(state->rows[i], clicked, toggle ? LV_EVENT_VALUE_CHANGED : LV_EVENT_CLICKED, instance);
+            orb_kit_row_set_enabled(state->rows[i], state->model.interactive &&
+                ((i != 1 && i != 3) || state->model.has_host));
+            if (i == 0 || i == 2)
+                orb_kit_row_set_live_text(state->rows[i], ORB_KIT_ROW_TEXT_SUBTITLE, values[i], "100%");
+            orb_kit_row_wrap_title(state->rows[i], ORB_TEXT_REGULAR);
+        }
     }
-    orb_kit_list_page_finish(state->list, 120);
+    if (!orb_screen_kit_finish(plan, state->list, state->heading, 120)) return;
     lv_obj_move_foreground(state->heading);
     orb_screen_page_bind(instance, state->list, state->heading);
 }
@@ -218,19 +231,21 @@ static void build(orb_screen_instance_t *instance)
 static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *args)
 {
     display_state_t *state = orb_screen_state(instance);
-    state->page = args->page <= ORB_SETTINGS_ALWAYS_BRIGHTNESS_PAGE ? args->page : ORB_SETTINGS_DISPLAY_PAGE;
-    /* Preserve the existing black page without adding a trace-visible control. */
-    lv_obj_set_clickable(orb_screen_root(instance), false);
-    lv_obj_set_event_bubble(orb_screen_root(instance), true);
-    /* Prepare the real initial strings/values once. A placeholder first build
-     * followed by an equal projection can retain stale fitting and scroll work. */
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context,
-        ORB_SETTINGS_DISPLAY_SCREEN_ID, &projection) && projection.model &&
-        projection.model->data && projection.model->size == sizeof(state->model)) {
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
-        state->projected = true;
+    if (orb_screen_build_first(instance)) {
+        state->page = args->page <= ORB_SETTINGS_ALWAYS_BRIGHTNESS_PAGE ? args->page : ORB_SETTINGS_DISPLAY_PAGE;
+        /* Preserve the existing black page without adding a trace-visible control. */
+        lv_obj_set_clickable(orb_screen_root(instance), false);
+        lv_obj_set_event_bubble(orb_screen_root(instance), true);
+        /* Prepare the real initial strings/values once. A placeholder first build
+         * followed by an equal projection can retain stale fitting and scroll work. */
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context,
+            ORB_SETTINGS_DISPLAY_SCREEN_ID, &projection) && projection.model &&
+            projection.model->data && projection.model->size == sizeof(state->model)) {
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+            state->projected = true;
+        }
     }
     state->arrival = true;
     build(instance);
@@ -290,7 +305,8 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
     if (value.page > ORB_SETTINGS_ALWAYS_BRIGHTNESS_PAGE) return false;
     if (state->page != value.page) {
         state->page = value.page;
-        build(instance);
+        orb_screen_restore_rebuild(instance, build);
+        return true;
     }
     if (state->list && value.scroll) orb_page_restore(state->list, &(orb_page_context_t){.scroll = value.scroll});
     return true;

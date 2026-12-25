@@ -168,6 +168,7 @@ static void check_cells(void) {
             "-O2",
             "-fsanitize=address,undefined",
             f"-I{GAMES / 'include'}",
+            f"-I{GAMES}",
         ]
         if cell_mode:
             objects = []

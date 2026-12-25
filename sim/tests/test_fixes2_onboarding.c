@@ -1,3 +1,4 @@
+#include "sim_admission.h"
 /* Exercise the real view with only its asynchronous storage boundary faked. */
 #include "../../firmware/components/orb_shell/system/system_views.h"
 static orb_system_views_t *create_views(bool preview,
@@ -46,6 +47,7 @@ static void step(unsigned ms)
     for (unsigned i = 0; i < ms; i += 20) { s_now += 20; orb_shell_poll(s_shell); lv_timer_handler(); }
     lv_refr_now(s_display);
 }
+static void admission_ready(void) { CHECK(sim_admission_wait(s_shell, step)); }
 static lv_obj_t *find(lv_obj_t *obj, const char *text)
 {
     if (lv_obj_is_hidden(obj)) return NULL;
@@ -68,7 +70,7 @@ static void tap(const char *text)
     lv_area_t area; lv_obj_get_coords(obj, &area);
     s_input = (lv_indev_data_t){.point={(area.x1+area.x2)/2,(area.y1+area.y2)/2}, .state=LV_INDEV_STATE_PRESSED};
     lv_indev_read(s_pointer); step(40);
-    s_input.state = LV_INDEV_STATE_RELEASED; lv_indev_read(s_pointer); step(100);
+    s_input.state = LV_INDEV_STATE_RELEASED; lv_indev_read(s_pointer); step(100); admission_ready();
 }
 static void maintenance(void)
 {
@@ -132,7 +134,7 @@ int main(int argc, char **argv)
     CHECK(orb_shell_surface(s_shell) == ORB_SHELL_ONBOARDING);
     CHECK(find(orb_shell_root(s_shell), "Saving…"));
     shot(argc > 2 ? argv[2] : NULL, "onboarding-saving");
-    s_saving = false; s_error = true; step(100);
+    s_saving = false; s_error = true; step(100); admission_ready();
     CHECK(orb_shell_surface(s_shell) == ORB_SHELL_ONBOARDING);
     CHECK(find(orb_shell_root(s_shell), "Not saved"));
     CHECK(find(orb_shell_root(s_shell), "Try again"));

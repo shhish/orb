@@ -209,6 +209,11 @@ def test_make_offer_install_policy():
     failed = {"version": "0.2.1+e1f2a3b", "result": "rolled_back"}
     assert make_offer(_manifest(), "0.2.0", failed, base)["install"] == "ask"
     assert make_offer(_manifest(), "0.2.0", {"version": "0.1.0", "result": "failed"}, base)["install"] == "now"
+    # The failure belongs to its build: a rebuild under the same version installs normally.
+    same_build = {**failed, "build": "5d1c0a9"}
+    assert make_offer(_manifest(), "0.2.0", same_build, base)["install"] == "ask"
+    other_build = {**failed, "build": "0000000"}
+    assert make_offer(_manifest(), "0.2.0", other_build, base)["install"] == "now"
 
 
 def test_publish_writes_image_and_manifest(signing_pem, short_tmp):

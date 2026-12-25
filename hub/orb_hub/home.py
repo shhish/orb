@@ -224,6 +224,8 @@ class HomeBridge:
         self._write_slots = asyncio.Semaphore(8)
         self._write_events = {}
         self._last_doorbell = {}
+        self.room_service = None
+        self._room_states = {}
 
     @classmethod
     async def open(cls, sessions, data_dir: Path, **options):
@@ -420,10 +422,17 @@ class HomeBridge:
                     cancelled = True
             if cancelled:
                 raise asyncio.CancelledError
-        for link in self._subscribers:
+        for link in list(self._subscribers):
             if link.device_id == device_id:
                 await self._refresh(link, force=True)
         return self.favourites(device_id)
+
+    async def room_request(self, device_id, method, params):
+        result = await self.room_service.request(device_id, method, params)
+        for link in list(self._subscribers):
+            if link.device_id == device_id and "room" in link.caps:
+                await self._refresh(link)
+        return result
 
     async def subscribe(self, link):
         self.sessions.attach(link)
@@ -432,6 +441,7 @@ class HomeBridge:
 
     def unsubscribe(self, link):
         self._subscribers.pop(link, None)
+        self._room_states.pop(link, None)
 
     async def _snapshot(self, link, value):
         chunks = []
@@ -499,6 +509,11 @@ class HomeBridge:
                 if len(patch) > 1:
                     await self.sessions.emit(link, "home.update", patch)
         self._subscribers[link] = value
+        if self.room_service and "room" in getattr(link, "caps", ()):
+            state = self.room_service.state(link.device_id, value)
+            if force or state != self._room_states.get(link):
+                await self.sessions.emit(link, "room.state", state)
+                self._room_states[link] = state
 
     async def _coalesce(self):
         while True:
@@ -594,10 +609,41 @@ class HomeBridge:
                 }
         if len(accessories) > 1024 or len(rooms) > 1024 or len(scenes) > 1024:
             raise LinkError("too_large", "Home relay inventory exceeds its budget")
+        if self.room_service:
+            self.room_service.retain_motion(rooms)
+            if self.available:
+                for key, item in accessories.items():
+                    previous = self.accessories.get(key)
+                    if previous and previous["room"] == item["room"]:
+                        self._snapshot_motion(previous, item)
         self.accessories, self.rooms, self.scenes = accessories, rooms, scenes
         self._raw_ids, self._write_names = raw_ids, write_names
         # Topology churn must not retain every doorbell ever seen by this hub.
         self._last_doorbell = {key: value for key, value in self._last_doorbell.items() if key in accessories}
+
+    def _snapshot_motion(self, previous, item):
+        def readings(accessory):
+            for key in ("motion", "occupancy"):
+                sources = accessory["_read_sources"].get(key)
+                if sources:
+                    for source in sources:
+                        yield (key, source["service"], source["id"]), source["value"]
+                elif key in accessory["_relay_state"]:
+                    yield (key, None, None), accessory["_relay_state"][key]
+
+        before = dict(readings(previous))
+        for key, value in readings(item):
+            if key in before:
+                self._motion_edge(item, key[0], before[key], value, item["_snapshot_at"])
+
+    def _motion_edge(self, item, characteristic, before, after, observed_at):
+        if (
+            self.room_service
+            and characteristic in ("motion", "occupancy")
+            and compact_state({characteristic: after}).get("motion") is True
+            and compact_state({characteristic: before}).get("motion") is not True
+        ):
+            self.room_service.motion(item["room"], observed_at)
 
     async def _reload(self):
         started_at = time.time()
@@ -711,6 +757,7 @@ class HomeBridge:
                 wire_key = READ_KEYS[characteristic]
                 previous = state_source(item["_relay_state"], wire_key, item["_read_order"])
                 reported = value.get("value")
+                prior_value = item["_relay_state"].get(characteristic)
                 sources = item["_read_sources"].get(characteristic, [])
                 if sources:
                     selected = next((s for s in sources if s["value"] is not None), None)
@@ -724,7 +771,12 @@ class HomeBridge:
                     )
                     if source is None:
                         return
+                    prior_value = source["value"]
                     source["value"] = reported
+                self._motion_edge(
+                    item, characteristic, prior_value, reported, observed.timestamp() if observed else None
+                )
+                if sources:
                     current = next((s for s in sources if s["value"] is not None), None)
                     # Match HomeRelay's primary-first snapshot summary. An
                     # unrelated secondary service must not replace its value,

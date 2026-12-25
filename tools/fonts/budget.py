@@ -60,6 +60,40 @@ class Record:
     def compressed_size(self) -> int:
         return len(zlib.compress(self.data, 9))
 
+    @cached_property
+    def clock_atlas(self) -> int:
+        if not self.name.startswith(("orb_clock_140_", "orb_clock_96_")):
+            return 0
+        cmap_count = struct.unpack_from("<H", self.data, 6)[0]
+        glyph_offset, cmap_offset = struct.unpack_from("<II", self.data, 24)
+        # Xtensa: eleven glyph ids plus eleven 28-byte lv_draw_buf_t headers.
+        # Native A8 stride/alignment are 1/4 bytes in both firmware and sim.
+        size = 11 * (4 + 28)
+        for cp in range(ord("0"), ord(":") + 1):
+            for i in range(cmap_count):
+                start, length, first, unicode, offsets, count, kind, ofs_size = (
+                    pack.CMAP.unpack_from(self.data, cmap_offset + i * pack.CMAP.size)
+                )
+                if not start <= cp < start + length:
+                    continue
+                at = cp - start
+                if kind in (1, 3):
+                    codepoints = struct.unpack_from(f"<{count}H", self.data, unicode)
+                    at = codepoints.index(at)
+                gid = first + at
+                if offsets:
+                    gid = first + int.from_bytes(
+                        self.data[offsets + at * ofs_size : offsets + (at + 1) * ofs_size], "little"
+                    )
+                _, _, width, height, _, _, _ = pack.GLYPH.unpack_from(
+                    self.data, glyph_offset + gid * pack.GLYPH.size
+                )
+                size += (width * height + 3) // 4 * 4
+                break
+            else:
+                raise ValueError(f"clock glyph missing: {cp}")
+        return size
+
     def metadata(self, owned_glyphs: bool) -> int:
         glyphs, cmaps = struct.unpack_from("<HH", self.data, 4)
         return RECORD_FONT + cmaps * NATIVE_CMAP + (0 if owned_glyphs else glyphs * NATIVE_GLYPH)
@@ -136,15 +170,19 @@ class Loader:
         if font_id not in self.pack.records or font_id in self.loaded:
             return
         record = self.pack.records[font_id]
-        raw = self.storage == "raw" or (self.storage == "shipped" and record.raw)
+        raw = not record.clock_atlas and (
+            self.storage == "raw" or (self.storage == "shipped" and record.raw)
+        )
         retained = self.allocate(BITMAP_LEASE) if raw else 0
         retained += self.allocate(record.prefix if raw else record.size)
-        if not raw:
+        if not raw and (self.storage == "compressed" or not record.raw):
             transient = self.allocate(STREAM_INPUT if self.streaming else record.compressed_size)
             transient += self.allocate(INFLATER)
             self.used -= transient
         self.load(record.fallback)
         retained += self.allocate(record.metadata(self.owned_glyphs))
+        if record.clock_atlas:
+            retained += self.allocate(record.clock_atlas)
         self.loaded[font_id] = retained, record.bitmap if raw else 0
 
     def preload(self, title: str) -> None:

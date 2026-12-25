@@ -1,6 +1,8 @@
 # Additive phase-3 contract tests. Existing presenters keep their original
 # linkage and parity executable; this target uses the real memory admission.
 add_library(orb_screen STATIC
+    ${COMPONENTS}/orb_screen/orb_screen_kit.c
+    ${COMPONENTS}/orb_screen/orb_build.c
     ${COMPONENTS}/orb_screen/orb_screen_host.c
     ${COMPONENTS}/orb_screen/orb_screen_registry.c
     ${COMPONENTS}/orb_screen/orb_context_store.c
@@ -11,6 +13,7 @@ add_library(orb_screen STATIC
     ${COMPONENTS}/orb_screen/orb_feedback_policy.c
     ${COMPONENTS}/orb_screen/orb_screen_resources.c
     ${COMPONENTS}/orb_nav/orb_nav.c)
+target_include_directories(orb_screen PRIVATE ${COMPONENTS}/orb_ui/include ${COMPONENTS}/orb_fonts/include ${COMPONENTS}/orb_tokens/include)
 target_include_directories(orb_screen PUBLIC
     ${COMPONENTS}/orb_screen/include ${COMPONENTS}/orb_nav/include)
 target_link_libraries(orb_screen PUBLIC lvgl orb_memory m)
@@ -37,3 +40,8 @@ add_executable(test_route_context tests/test_route_context.c)
 target_link_libraries(test_route_context PRIVATE orb_screen)
 target_compile_options(test_route_context PRIVATE ${ORB_WARNINGS} -UNDEBUG)
 add_test(NAME route_context COMMAND test_route_context)
+
+add_executable(test_screen_build tests/test_screen_build.c emu_memory.c)
+target_link_libraries(test_screen_build PRIVATE orb_screen)
+target_compile_options(test_screen_build PRIVATE ${ORB_WARNINGS} -UNDEBUG)
+add_test(NAME screen_build COMMAND test_screen_build)

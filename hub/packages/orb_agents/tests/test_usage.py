@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from orb_agents.usage import (
+    CLAUDE_USAGE_ARGS,
     CLAUDE_USAGE_INTERVAL,
     CLAUDE_USAGE_TIMEOUT,
     ClaudeUsagePoller,
@@ -265,7 +266,7 @@ def _fake_claude(directory, body):
 def _usage_body(source):
     return (
         "import pathlib, sys\n"
-        "if sys.argv[1:] != ['-p', '/usage']:\n"
+        f"if sys.argv[1:] != {list(CLAUDE_USAGE_ARGS)!r}:\n"
         "    sys.exit(9)\n"
         f"sys.stdout.write(pathlib.Path({str(source)!r}).read_text())\n"
     )

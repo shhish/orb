@@ -42,6 +42,8 @@ typedef struct { spi_transaction_t base; } spi_transaction_ext_t;
 #define ESP_ERR_INVALID_ARG -3
 #define ESP_ERR_TIMEOUT -4
 #define portMAX_DELAY 7
+#define pdMS_TO_TICKS(ms) (ms)
+_Noreturn void orb_watchdog_display_fault(void) { abort(); }
 #define LCD_QUEUE 8
 #define LCD_GAP_X 6
 #define LCD_PCLK_HZ 80000000
@@ -95,7 +97,7 @@ static int spi_device_queue_trans(int device, spi_transaction_t *t, int timeout)
     return ESP_OK;
 }
 static int spi_device_get_trans_result(int device, spi_transaction_t **out, int timeout) {
-    assert(device == 1 && timeout == portMAX_DELAY && s_returned < s_queue_count);
+    assert(device == 1 && timeout > 0 && timeout <= 3000 && s_returned < s_queue_count);
     spi_transaction_t *t = s_queued[s_returned++];
     s_now += 10;
     lcd_pre_cb(t);

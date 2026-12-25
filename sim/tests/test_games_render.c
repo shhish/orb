@@ -9,6 +9,7 @@
 
 #include "orb_fonts.h"
 #include "orb_game_view.h"
+#include "orb_game_view_private.h"
 #include "orb_game_pop.h"
 #include "orb_kit.h"
 #include "orb_ui.h"
@@ -537,6 +538,7 @@ static unsigned planting_motion(lv_display_t *display)
         check(state.game.marble.stage_cleared, "planting animation follows actual goal arrival");
         update(view, &state, state.score, false, false);
         frozen_frame(display);
+        objects = child_count(lv_screen_active()); /* First scene admission is lazy. */
         for (unsigned frame = 0; frame < 48; ++frame) {
             advance_clock(view, &state, state.score, false, false, 33);
             check(child_count(lv_screen_active()) == objects, "planting animation creates/deletes widgets");
@@ -1899,6 +1901,28 @@ static unsigned conservatory_budget(lv_display_t *display)
     return compared;
 }
 
+static void lazy_live_entry(void)
+{
+    for (orb_game_kind_t kind = 0; kind < ORB_GAME_COUNT; ++kind) {
+        orb_game_state_t state;
+        orb_game_init(&state, kind, 12345);
+        state.started = true;
+        orb_game_view_t *view = orb_game_view_create(lv_screen_active(), kind, action, NULL);
+        check(view != NULL, "live entry view");
+        orb_game_view_update(view, &state, 0, false, false);
+        check(!view->primary && !view->done && !view->replay && !view->finish &&
+              !view->settings && !view->art && !view->close && !view->garden,
+              "live entry builds no hidden reading controls");
+        check(view->preview.ticks == 0, "live entry does no attract stepping");
+        orb_game_view_update(view, &state, 0, true, false);
+        check(view->primary && view->done, "pause is admitted on demand");
+        lv_obj_t *resume = view->primary;
+        orb_game_view_update(view, &state, 0, true, false);
+        check(view->primary == resume, "settled pause retains its controls");
+        orb_game_view_destroy(view);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *directory = argc > 1 ? argv[1] : ".";
@@ -1911,6 +1935,7 @@ int main(int argc, char **argv)
     observer->evaluate_cb = count_bead_task;
     observer->dispatch_cb = passive_dispatch;
     orb_ui_init(NULL);
+    lazy_live_entry();
     check(orb_fonts_set_content_size(ORB_CONTENT_SIZE_DEFAULT) == ORB_FONTS_OK, "load default fonts");
     lv_indev_t *pointer = lv_indev_create();
     lv_indev_set_type(pointer, LV_INDEV_TYPE_POINTER);

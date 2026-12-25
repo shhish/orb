@@ -16,6 +16,7 @@
 #include "orb_kit.h"
 #include <strings.h>
 #include "sim_display.h"
+#include "sim_admission.h"
 #include "lvgl_private.h"
 
 static uint32_t s_now;
@@ -354,6 +355,9 @@ static void launcher_glyph_contrast(void)
     for (unsigned opaque = 0; opaque < 2; opaque++) {
         fresh(); orb_ui_set_reduce_transparency(opaque);
         orb_shell_navigate(s_shell, ORB_SHELL_APPS); advance(800);
+        /* Identity contrast is a settled-state assertion. Admission can end
+         * after the old fixed wait, leaving the 350 ms arrival still fading. */
+        CHECK(sim_admission_wait(s_shell, advance)); advance(400);
         for (unsigned i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++)
             icon_framebuffer_contrast(symbols[i]);
     }
@@ -362,6 +366,7 @@ static void launcher_glyph_contrast(void)
     CHECK(orb_fonts_set_bold_text(true) == ORB_FONTS_OK);
     orb_ui_set_reduce_transparency(true);
     orb_shell_navigate(s_shell, ORB_SHELL_APPS); advance(800);
+    CHECK(sim_admission_wait(s_shell, advance)); advance(400);
     icon_framebuffer_contrast(ORB_ICON_PROMPT);
     icon_framebuffer_contrast(ORB_ICON_CHAT);
 }

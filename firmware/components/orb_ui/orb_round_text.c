@@ -1,4 +1,4 @@
-#include "orb_round_source.h"
+#include "orb_round_list_private.h"
 #include "orb_ui_private.h"
 
 #include <string.h>
@@ -176,6 +176,18 @@ typedef struct chord_ellipsis {
     lv_draw_buf_t *buffer;
 } chord_ellipsis_t;
 static chord_ellipsis_t *s_chord_ellipses;
+
+void orb_round_text_reclaim(lv_event_t *e, lv_draw_buf_t *dots)
+{
+    if (!dots) return;
+    lv_reclaim_t *q = lv_event_get_param(e);
+    for (unsigned i = 0; i < q->shared_count; i++) if (q->shared[i] == dots) return;
+    for (chord_ellipsis_t *entry = s_chord_ellipses; entry; entry = entry->next) if (entry->buffer == dots) {
+        size_t bytes = orb_round_list_dot_refs(q->root, dots) == entry->refs ?
+            orb_ui_reclaim_size(entry, sizeof(*entry)) + lv_mem_get_size(dots) + lv_mem_get_size(dots->unaligned_data) : 0;
+        lv_event_reclaim_shared(e, dots, bytes); return;
+    }
+}
 
 void orb_round_text_dots_release(lv_draw_buf_t *dots)
 {

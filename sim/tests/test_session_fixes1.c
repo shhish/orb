@@ -121,6 +121,7 @@ int main(int argc, char **argv)
         sim_display_rgb(s_source_rgb); s_check_source = true;
         unsigned before = s_begins;
         lv_obj_send_event(row, LV_EVENT_CLICKED, NULL); advance(24);
+        for (unsigned wait = 0; wait < 1000 && s_begins == before; wait += 16) advance(16);
         CHECK(s_begins == before + 1); check_token(&expected); CHECK(!s_reverse);
         CHECK(sim_display_snapshot_transition_active());
         capture(argc > 2 ? argv[2] : NULL, "iris", position);

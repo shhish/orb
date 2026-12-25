@@ -69,6 +69,7 @@ static void double_click(void)
     for (unsigned i = 0; i < ORB_BUTTON_COUNT; i++) {
         orb_buttons_t buttons;
         orb_buttons_init(&buttons);
+        orb_buttons_set_double_enabled(&buttons, (orb_button_t)i, true);
         click(&buttons, 10, 1u << i);
         expected(&buttons, (orb_button_t)i, ORB_BUTTON_DOWN, 40, false);
         expected(&buttons, (orb_button_t)i, ORB_BUTTON_UP, 100, false);
@@ -80,6 +81,7 @@ static void double_click(void)
         orb_buttons_poll(&buttons, 1000, 0);
         empty(&buttons);
         orb_buttons_init(&buttons);
+        orb_buttons_set_double_enabled(&buttons, (orb_button_t)i, true);
         click(&buttons, 10, 1u << i);
         expected(&buttons, (orb_button_t)i, ORB_BUTTON_DOWN, 40, false);
         expected(&buttons, (orb_button_t)i, ORB_BUTTON_UP, 100, false);
@@ -221,8 +223,31 @@ static void wake_consumes_press(void)
     empty(&buttons);
 }
 
+static void immediate_release(void)
+{
+    orb_buttons_t buttons;
+    orb_buttons_init(&buttons);
+    for (unsigned i = 0; i < 2; i++) {
+        click(&buttons, i * 150, 2);
+        expected(&buttons, ORB_BUTTON_BOOT, ORB_BUTTON_DOWN, i * 150 + 30, false);
+        expected(&buttons, ORB_BUTTON_BOOT, ORB_BUTTON_UP, i * 150 + 90, false);
+        expected(&buttons, ORB_BUTTON_BOOT, ORB_BUTTON_SHORT, i * 150 + 90, false);
+    }
+    orb_buttons_poll(&buttons, 1000, 0);
+    empty(&buttons);
+    orb_buttons_poll(&buttons, 1010, 2);
+    orb_buttons_poll(&buttons, 1040, 2);
+    expected(&buttons, ORB_BUTTON_BOOT, ORB_BUTTON_DOWN, 1040, false);
+    orb_buttons_consume_press(&buttons, ORB_BUTTON_BOOT);
+    orb_buttons_poll(&buttons, 1100, 0);
+    orb_buttons_poll(&buttons, 1130, 0);
+    expected(&buttons, ORB_BUTTON_BOOT, ORB_BUTTON_UP, 1130, false);
+    empty(&buttons);
+}
+
 int main(void)
 {
+    immediate_release();
     debounce();
     double_click();
     hold();

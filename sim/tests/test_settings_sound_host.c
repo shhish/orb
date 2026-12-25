@@ -28,7 +28,7 @@ static size_t workspace_used(void)
 static void sound(orb_settings_host_t *host, lv_obj_t *page)
 {
     assert(orb_settings_host_stage_sound(host, lv_screen_active(), false, "", ""));
-    assert(orb_settings_host_commit_staged(host, page));
+    assert(settings_commit(host, page));
 }
 
 static void open_page(orb_settings_host_t *host, lv_obj_t *page, orb_settings_sound_page_t child)

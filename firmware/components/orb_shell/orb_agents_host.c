@@ -1,5 +1,9 @@
 #include "orb_agents_host.h"
 #include "orb_app_agents_registry.h"
+#include "orb_kit_effects.h"
+#include "orb_admission_profile.h"
+#include "orb_build.h"
+#include "orb_screen_build.h"
 
 #include <string.h>
 
@@ -15,6 +19,7 @@ struct orb_agents_host {
     orb_screen_model_t model_view;
     orb_ui_environment_t environment;
     uint64_t revision;
+    bool admitting;
 };
 
 static bool intent(void *context, const orb_intent_t *value)
@@ -51,6 +56,7 @@ static bool project(void *context, orb_screen_id_t screen, orb_screen_update_t *
     release_projection(host);
     if (!orb_app_agents_screen(screen) ||
         !host->config.project(host->config.context, screen, &host->projection)) return false;
+    host->projection.sliced = host->admitting;
     host->model_view = (orb_screen_model_t){&host->projection, sizeof(host->projection)};
     *update = (orb_screen_update_t){.revisions.model = host->revision,
         .revisions.time = host->revision, .revisions.device = host->revision,
@@ -71,7 +77,7 @@ orb_agents_host_t *orb_agents_host_create(bool preview, const orb_agents_host_co
     }
     orb_screen_host_init(&host->host, &(orb_screen_host_config_t){
         .nav = &host->nav, .project = project, .intent = intent, .context = host,
-        .preview = preview, .defer_rim = true, .allow_synthetic = allow_synthetic,
+        .preview = preview, .defer_rim = true, .hold_staged_source = true, .allow_synthetic = allow_synthetic,
         .synthetic_refused = synthetic_refused});
     return host;
 }
@@ -80,6 +86,7 @@ static bool detach(orb_agents_host_t *host)
 {
     if (!host->router.registry) return true;
     orb_router_cancel_staged(&host->router);
+    host->admitting = false;
     /* Closing transfers the already reserved context without an allocation.
      * A failed save leaves the live source available to the caller. */
     if (orb_screen_alive(host->router.current) &&
@@ -112,7 +119,9 @@ orb_screen_instance_t *orb_agents_host_current(orb_agents_host_t *host)
 
 bool orb_agents_host_attach(orb_agents_host_t *host, lv_obj_t *page, orb_screen_id_t screen)
 {
+    ORB_ADMISSION_UNIT(screen, "agents.attach.sync");
     if (!host || !page || !orb_app_agents_screen(screen)) return false;
+    host->admitting = false;
     if (!host->router.registry) {
         host->router.registry = &host->registry;
         host->router.host = &host->host;
@@ -131,23 +140,86 @@ bool orb_agents_host_attach(orb_agents_host_t *host, lv_obj_t *page, orb_screen_
     return attached;
 }
 
+static int attach_step(orb_agents_host_t *host, lv_obj_t *page, orb_screen_id_t screen)
+{
+    if (!host || !page || !orb_app_agents_screen(screen)) return -1;
+    if (!host->router.registry) {
+        host->router.registry = &host->registry;
+        host->router.host = &host->host;
+        host->router.contexts = host->saved;
+        orb_context_store_init(&host->saved);
+    }
+    host->admitting = true;
+    int result = 0;
+    if (!host->router.staged) {
+        ORB_ADMISSION_UNIT(screen, "agents.stage");
+        host->revision++;
+        host->environment.revision++;
+        if (!orb_router_stage(&host->router, &host->registry, &host->host,
+                page, screen, &(orb_screen_args_t){0}, true)) result = -1;
+    } else if (host->router.staged_parent != page || host->router.staged_route.id != screen) {
+        result = -1;
+    }
+    if (!result && host->router.staged) {
+        /* Raster/layout work can dominate even a zero-object step. Admit
+         * one indivisible operation, including title ink and final binding. */
+        orb_build_slice_begin();
+        if (orb_screen_build_pending(host->router.staged)) {
+            result = orb_router_resume_staged(&host->router);
+        } else if (orb_build_more(18000, 24)) {
+            orb_build_charge(24);
+            result = orb_app_agents_build_step(host->router.staged);
+        }
+        orb_build_end();
+        if (result > 0) {
+            ORB_ADMISSION_UNIT(screen, "agents.commit");
+            if (!orb_router_commit_staged(&host->router, page)) result = -1;
+            else orb_kit_breathe_resume(orb_screen_root(host->router.current));
+        }
+    }
+    if (result < 0) orb_router_cancel_staged(&host->router);
+    host->admitting = result == 0;
+    release_projection(host);
+    return result;
+}
+
+int orb_agents_host_admit(orb_agents_host_t *host, lv_obj_t *page, orb_screen_id_t screen, bool sliced)
+{
+    return sliced ? attach_step(host, page, screen) : orb_agents_host_attach(host, page, screen) ? 1 : -1;
+}
+
+bool orb_agents_host_build_pending(const orb_agents_host_t *host)
+{
+    return host && host->admitting && host->router.staged;
+}
+
 bool orb_agents_host_detach_page(orb_agents_host_t *host, lv_obj_t *page)
 {
-    if (!host || !orb_agents_host_current(host)) return true;
+    if (!host) return true;
+    if (orb_screen_alive(host->router.staged))
+        for (lv_obj_t *ancestor = orb_screen_root(host->router.staged); ancestor; ancestor = lv_obj_get_parent(ancestor))
+            if (ancestor == page) {
+                orb_router_cancel_staged(&host->router);
+                host->admitting = false;
+                release_projection(host);
+                break;
+            }
+    if (!orb_agents_host_current(host)) return true;
     for (lv_obj_t *ancestor = orb_screen_root(host->router.current); ancestor; ancestor = lv_obj_get_parent(ancestor))
         if (ancestor == page) return detach(host);
     return true;
 }
 
-bool orb_agents_host_refresh(orb_agents_host_t *host)
+bool orb_agents_host_refresh_mode(orb_agents_host_t *host, bool defer_structure)
 {
     orb_screen_instance_t *current = orb_agents_host_current(host);
     if (!current) return true;
     host->revision++;
     host->environment.revision++;
     orb_screen_update_t update = {0};
-    bool refreshed = project(host, orb_screen_descriptor(current)->id, &update) &&
-        orb_screen_update(current, &update) && orb_app_agents_refreshable(current);
+    bool refreshed = project(host, orb_screen_descriptor(current)->id, &update);
+    update.defer_structure = defer_structure;
+    refreshed = refreshed && orb_screen_update(current, &update) && orb_app_agents_refreshable(current);
     release_projection(host);
     return refreshed;
 }
@@ -174,4 +246,9 @@ bool orb_agents_host_clone_contexts(orb_agents_host_t *destination, orb_agents_h
     orb_context_store_clear(&destination->saved);
     destination->saved = copy;
     return true;
+}
+
+bool orb_agents_host_refresh(orb_agents_host_t *host)
+{
+    return orb_agents_host_refresh_mode(host, false);
 }

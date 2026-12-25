@@ -3,8 +3,11 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_secure_boot.h"
-#include "orb_fonts_private.h"
+#include "esp_flash_encrypt.h"
 #include "orb_memory.h"
+#include "esp_app_desc.h"
+#include "nvs.h"
+#include "orb_fonts_private.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -18,9 +21,6 @@
 
 #if !defined(CONFIG_SECURE_SIGNED_ON_UPDATE) || !defined(CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME)
 #error "Orb assets require RSA Secure Boot v2 signature verification"
-#endif
-#if !defined(CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM) || !defined(CONFIG_SPIRAM_XIP_FROM_PSRAM)
-#error "Orb assets verification requires PSRAM stacks and flash-safe PSRAM XIP"
 #endif
 
 static const char *TAG = "assets";
@@ -59,17 +59,6 @@ static orb_fonts_bitmap_t *s_bitmaps;
 static const uint8_t *s_window;
 static esp_partition_mmap_handle_t s_window_handle;
 static size_t s_window_start;
-
-/* Publish only actual flash backing. Other content sizes/Bold Text and an OTA
- * migration must not pay the higher admission floor without its font saving. */
-static void bitmap_backing(void)
-{
-    size_t bytes = 0;
-    for (orb_fonts_bitmap_t *b = s_bitmaps; b; b = b->next) {
-        if (!b->copy) bytes += b->size;
-    }
-    orb_memory_cache_set_flash_backing(bytes);
-}
 
 static void lock(void)
 {
@@ -134,6 +123,8 @@ static esp_err_t hash_partition(const esp_partition_t *part, size_t offset, size
     return ESP_OK;
 }
 
+#include "orb_assets_stamp.inc"
+
 esp_err_t orb_assets_verify_partition(const esp_partition_t *part, size_t image_size,
                                       orb_assets_info_t *out)
 {
@@ -174,6 +165,16 @@ esp_err_t orb_assets_verify_partition(const esp_partition_t *part, size_t image_
     err = hash_partition(part, ORB_ASSETS_HEADER_SIZE, info.payload_size, digest);
     if (err != ESP_OK) return err;
     if (memcmp(digest, info.payload_sha256, sizeof(digest)) != 0) return ESP_ERR_INVALID_CRC;
+    lock();
+    bool installing = s_updating;
+    unlock();
+    if (installing && part == assets_partition()) {
+        /* The installer's final verification may seed the next boot. Trust
+         * stays unavailable to live font readers until that reboot. */
+        verification_stamp_t identity;
+        orb_assets_info_t fresh;
+        if (pack_identity(part, &identity, &fresh) && !memcmp(&fresh, &info, sizeof(info))) save_stamp(&identity);
+    }
     if (out) *out = info;
     return ESP_OK;
 }
@@ -208,7 +209,14 @@ static void verify_at_boot(void *context)
 {
     boot_job_t *job = context;
     orb_assets_info_t info;
-    esp_err_t result = orb_assets_verify_partition(assets_partition(), 0, &info);
+    verification_stamp_t identity;
+    const esp_partition_t *part = assets_partition();
+    bool identified = pack_identity(part, &identity, &info);
+    bool cached = identified && stamp_matches(&identity);
+    esp_err_t result = cached ? ESP_OK : orb_assets_verify_partition(part, 0, &info);
+    if (result == ESP_OK && !cached && identified) save_stamp(&identity);
+    if (result != ESP_OK) (void)forget_stamp();
+    ESP_LOGI(TAG, "boot assets: %s", cached ? "verified stamp" : "full verification");
     lock();
     s_checked = true;
     s_verifying = false;
@@ -238,14 +246,14 @@ esp_err_t orb_assets_init(void)
     s_verifying = true;
     unlock();
     log_boot_heap("verify start");
-    /* app_main has a 3584-byte stack. Keep the RSA worker's 8 KiB in PSRAM,
-     * with no fallback to scarce internal RAM. This board enables PSRAM XIP
-     * and external task stacks; IDF keeps the TCB internal. */
+    /* RSA, NVS and partition operations can disable caches. The worker must
+     * have an internal stack, even with PSRAM XIP. Join before display/radio
+     * startup so this temporary 8 KiB cannot compete with their live reserve. */
     static StaticSemaphore_t done_buffer;
     boot_job_t job = {.done = xSemaphoreCreateBinaryStatic(&done_buffer), .result = ESP_FAIL};
     TaskHandle_t worker;
     if (xTaskCreateWithCaps(verify_at_boot, "assets_verify", 8192, &job, 5, &worker,
-                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
         lock();
         s_verifying = false;
         s_checked = true;
@@ -296,7 +304,6 @@ static bool copy_bitmaps(void)
         esp_partition_munmap(s_window_handle);
         s_window = NULL;
     }
-    bitmap_backing();
     return true;
 }
 
@@ -318,6 +325,14 @@ esp_err_t orb_assets_begin_update(void)
         xSemaphoreGive(s_switch_lock);
         return ESP_ERR_NO_MEM;
     }
+    /* Commit the tombstone before allowing the first erase. A reset during a
+     * partial download with an unchanged header must never reuse old trust. */
+    esp_err_t err = forget_stamp();
+    if (err != ESP_OK) {
+        unlock();
+        xSemaphoreGive(s_switch_lock);
+        return err;
+    }
     s_updating = true;
     s_checked = s_trusted = false;
     unlock();
@@ -336,6 +351,20 @@ void orb_assets_end_update(void)
     unlock();
 }
 
+static void read_failed_locked(void)
+{
+    if (!s_trusted) return;
+    s_trusted = false;
+    if (forget_stamp() != ESP_OK) ESP_LOGW(TAG, "could not invalidate verification stamp");
+}
+
+void orb_assets_read_failed(void)
+{
+    lock();
+    read_failed_locked();
+    unlock();
+}
+
 /* Reading straight into a PSRAM font buffer makes the flash driver allocate an
  * internal bounce buffer as large as the request (16 KiB measured on the board),
  * and font faces load when new text appears, often while Wi-Fi and TLS are busy.
@@ -348,6 +377,7 @@ static bool read_bounced(const esp_partition_t *part, size_t offset, void *dst, 
     while (size) {
         size_t n = size < sizeof(s_bounce) ? size : sizeof(s_bounce);
         if (esp_partition_read(part, offset, s_bounce, n) != ESP_OK) {
+            read_failed_locked();
             return false;
         }
         memcpy(out, s_bounce, n);
@@ -367,8 +397,10 @@ static bool section_bounds(const esp_partition_t *part, uint32_t *fo, uint32_t *
         return true;
     }
     uint8_t header[32];
-    return part && esp_partition_read(part, ORB_ASSETS_HEADER_SIZE, header, sizeof(header)) == ESP_OK &&
-           orb_assets_parse_sections(header, sizeof(header), s_info.payload_size, fo, fs, so, ss);
+    bool ok = part && esp_partition_read(part, ORB_ASSETS_HEADER_SIZE, header, sizeof(header)) == ESP_OK &&
+              orb_assets_parse_sections(header, sizeof(header), s_info.payload_size, fo, fs, so, ss);
+    if (part && !ok) read_failed_locked();
+    return ok;
 }
 
 bool orb_assets_read_payload(uint32_t offset, void *dst, size_t size)
@@ -386,6 +418,7 @@ bool orb_assets_read_payload(uint32_t offset, void *dst, size_t size)
              memcmp(header + 16, orb_fonts_table.pack_id, 16) == 0 &&
              orb_assets_rd32(header + 32) == orb_fonts_table.pack_size &&
              fs == orb_fonts_table.pack_size;
+        if (!ok) read_failed_locked();
     }
     if (ok) ok = read_bounced(part, ORB_ASSETS_HEADER_SIZE + fo + offset, dst, size);
     unlock();
@@ -424,7 +457,6 @@ orb_fonts_bitmap_t *orb_fonts_port_map(uint32_t offset, size_t size)
         b->size = size;
         b->next = s_bitmaps;
         s_bitmaps = b;
-        bitmap_backing();
     }
     unlock();
     return b;
@@ -455,7 +487,6 @@ void orb_fonts_port_unmap(orb_fonts_bitmap_t *bitmap)
             esp_partition_munmap(s_window_handle);
             s_window = NULL;
         }
-        bitmap_backing();
     }
     unlock();
 }
@@ -471,20 +502,26 @@ void orb_fonts_port_bitmap_stats(size_t *mapped, size_t *copied)
     unlock();
 }
 
+void orb_assets_free_sounds(void *data)
+{
+    orb_memory_free(data);
+}
+
 esp_err_t orb_assets_copy_sounds(void **data, size_t *size)
 {
     if (!data || !size) return ESP_ERR_INVALID_ARG;
+    check_mapping_stack(); /* Boot caller, never the PSRAM-stack playback worker. */
     *data = NULL; *size = 0;
     lock();
     const esp_partition_t *part = check_locked() ? assets_partition() : NULL;
     uint32_t fo, fs, so, ss;
     bool ok = part && section_bounds(part, &fo, &fs, &so, &ss) && ss && ss <= 1024 * 1024;
-    void *copy = ok ? heap_caps_malloc(ss, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+    void *copy = ok ? orb_memory_alloc(ORB_MEMORY_SOUND, ss) : NULL;
     if (copy) ok = read_bounced(part, ORB_ASSETS_HEADER_SIZE + so, copy, ss);
     else ok = false;
     unlock();
     if (!ok) {
-        if (copy) heap_caps_free(copy);
+        orb_assets_free_sounds(copy);
         return ESP_ERR_NOT_FOUND;
     }
     *data = copy; *size = ss;

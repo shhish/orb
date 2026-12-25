@@ -203,6 +203,7 @@ int main(void)
     mouse(SDL_MOUSEBUTTONDOWN, 400, 233);
     mouse(SDL_MOUSEMOTION, 300, 233);
     mouse(SDL_MOUSEMOTION, 150, 233);
+    for (unsigned wait = 0; wait < 1000 && !sim_display_snapshot_transition_active(); wait += 16) advance(16);
     CHECK(sim_display_snapshot_transition_active());
     mouse(SDL_MOUSEBUTTONUP, 150, 233);
     advance(1000);

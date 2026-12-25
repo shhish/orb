@@ -56,6 +56,10 @@ lv_result_t lv_mem_test_core(void);
  *   GLOBAL FUNCTIONS
  **********************/
 
+static size_t (*s_size_cb)(const void *);
+void lv_mem_set_size_cb(size_t (*callback)(const void *)) { s_size_cb = callback; }
+size_t lv_mem_get_size(const void * pointer) { return pointer && pointer != &zero_mem && s_size_cb ? s_size_cb(pointer) : 0; }
+
 void * lv_malloc(size_t size)
 {
     LV_TRACE_MEM("allocating %lu bytes", (unsigned long)size);

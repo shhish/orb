@@ -84,6 +84,7 @@ typedef struct {
     bool redact, quiet, usb, charging, have_attention, have_pickup_wake, wake_from_sleep;
     bool display_locked; /* Explicit shell lock ignores display leases, retaining system inhibitors. */
     uint8_t ignored_pickups; /* Saturates once the 60-minute suppression cap is reached. */
+    uint64_t face_down_manual_until_ms; /* Deliberate-grab lease; inhibitors cannot extend it. */
     bool automatic, pickup_glance, pickup_budgeted, cutoff_pending, shutdown_requested;
 } orb_power_controller_t;
 

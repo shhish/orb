@@ -207,6 +207,12 @@ void orb_notification_history_fixture_age(orb_notification_history_t *history, c
     record->received_known = known;
 }
 
+void orb_notification_history_clone(orb_notification_history_t *destination,
+    const orb_notification_history_t *source)
+{
+    if (destination && source) *destination = *source;
+}
+
 void orb_notification_history_clone_preview(orb_notification_history_t *destination,
     const orb_notification_history_t *source)
 {

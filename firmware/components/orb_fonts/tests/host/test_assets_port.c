@@ -7,11 +7,19 @@
 #include "orb_fonts_private.h"
 #include "assets_test_platform.h"
 #include "../../port/orb_assets_esp.c"
+/* Exercise the device consumer's matching validation-failure release too. */
+#define ESP_PLATFORM 1
+#include "../../../orb_sound/orb_sound_pcm.c"
+#undef ESP_PLATFORM
 
 static uint8_t s_flash[8192];
 static esp_partition_t s_partition = {.size = sizeof(s_flash)};
 static bool s_signature_valid = true;
 static bool s_read_fail;
+static size_t s_read_fail_offset = SIZE_MAX;
+static bool s_secure_boot, s_flash_encrypted;
+bool esp_secure_boot_enabled(void) { return s_secure_boot; }
+bool esp_flash_encryption_enabled(void) { return s_flash_encrypted; }
 static bool s_hash_fail;
 static bool s_task_fail;
 static bool s_alloc_fail;
@@ -26,16 +34,63 @@ static bool s_mapped[16];
 static bool s_wait_for_switch;
 static unsigned s_switch_waits;
 static size_t s_font_live, s_font_requests, s_font_fail_request;
-static size_t s_flash_backing;
 const orb_fonts_table_t orb_fonts_table = {.pack_size = 48};
 
-typedef union { max_align_t alignment; size_t size; } font_allocation_t;
-
-void orb_memory_cache_set_flash_backing(size_t bytes)
+static esp_app_desc_t s_app;
+static uint8_t s_app_key;
+esp_err_t esp_secure_boot_get_signature_blocks_for_running_app(bool digest, esp_image_sig_public_key_digests_t *keys)
 {
-    assert(s_lock && s_lock->available == 0);
-    s_flash_backing = bytes;
+    assert(digest);
+    keys->num_digests = 1;
+    keys->key_digests[0][0] = s_app_key;
+    return ESP_OK;
 }
+static verification_stamp_t s_saved, s_pending;
+static bool s_saved_valid, s_pending_valid, s_nvs_fail, s_commit_fail;
+static size_t s_read_bytes, s_read_calls;
+static unsigned s_stamp_writes, s_stamp_reads;
+const esp_app_desc_t *esp_app_get_description(void) { return &s_app; }
+esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *handle)
+{
+    if (mode == NVS_READWRITE) { s_pending = s_saved; s_pending_valid = s_saved_valid; }
+    assert(!strcmp(name, "orb_assets"));
+    *handle = 1;
+    return s_nvs_fail ? ESP_FAIL : ESP_OK;
+}
+esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *dst, size_t *bytes)
+{
+    assert(handle == 1 && !strcmp(key, "verified") && *bytes == sizeof(s_saved));
+    s_stamp_reads++;
+    if (!s_saved_valid) return ESP_ERR_NVS_NOT_FOUND;
+    memcpy(dst, &s_saved, sizeof(s_saved));
+    *bytes = sizeof(s_saved);
+    return ESP_OK;
+}
+esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *src, size_t bytes)
+{
+    assert(handle == 1 && !strcmp(key, "verified") && bytes == sizeof(s_pending));
+    memcpy(&s_pending, src, bytes);
+    s_pending_valid = true;
+    s_stamp_writes++;
+    return ESP_OK;
+}
+esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key)
+{
+    assert(handle == 1 && !strcmp(key, "verified"));
+    s_pending_valid = false;
+    return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t handle)
+{
+    assert(handle == 1);
+    if (s_commit_fail) return ESP_FAIL;
+    s_saved = s_pending;
+    s_saved_valid = s_pending_valid;
+    return ESP_OK;
+}
+void nvs_close(nvs_handle_t handle) { assert(handle == 1); }
+
+typedef union { max_align_t alignment; size_t size; } font_allocation_t;
 
 void *orb_fonts_port_alloc(size_t size)
 {
@@ -92,7 +147,9 @@ const esp_partition_t *esp_partition_find_first(int type, int subtype, const cha
 esp_err_t esp_partition_read(const esp_partition_t *part, size_t offset, void *dst, size_t size)
 {
     assert(part == &s_partition);
-    if (s_read_fail || offset > sizeof(s_flash) || size > sizeof(s_flash) - offset) return ESP_FAIL;
+    s_read_calls++;
+    if (s_read_fail || offset == s_read_fail_offset || offset > sizeof(s_flash) || size > sizeof(s_flash) - offset) return ESP_FAIL;
+    s_read_bytes += size;
     memcpy(dst, s_flash + offset, size);
     return ESP_OK;
 }
@@ -166,7 +223,7 @@ int xTaskCreateWithCaps(void (*function)(void *), const char *name, unsigned sta
                         void *context, unsigned priority, TaskHandle_t *handle, unsigned caps)
 {
     (void)name; (void)priority;
-    assert(stack == 8192 && caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    assert(stack == 8192 && caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     s_tasks++;
     if (s_task_fail) return 0;
     assert(s_workers == 0);
@@ -188,11 +245,14 @@ int psa_hash_setup(psa_hash_operation_t *hash, int algorithm)
 {
     assert(algorithm == PSA_ALG_SHA_256);
     hash->active = 1;
+    hash->offset = 0;
+    memset(hash->digest, 0, 32);
     return PSA_SUCCESS;
 }
 int psa_hash_update(psa_hash_operation_t *hash, const void *data, size_t size)
 {
-    (void)data; (void)size;
+    const uint8_t *p = data;
+    for (size_t i = 0; i < size; i++) hash->digest[hash->offset++ % 32] ^= p[i];
     assert(hash->active);
     return s_hash_fail ? -1 : PSA_SUCCESS;
 }
@@ -200,7 +260,7 @@ int psa_hash_finish(psa_hash_operation_t *hash, void *digest, size_t size, size_
 {
     assert(hash->active && size == 32);
     hash->active = 0;
-    memset(digest, 0, 32);
+    memcpy(digest, hash->digest, 32);
     *actual = 32;
     return PSA_SUCCESS;
 }
@@ -235,7 +295,6 @@ static void test_bitmap_updates(void)
     orb_fonts_port_unmap(retired);
     assert(s_maps == 1 && orb_fonts_port_bitmap_acquire(second));
     orb_fonts_port_bitmap_release();
-    assert(s_flash_backing == 24);
     size_t metadata = s_font_live, mapped, copied;
     orb_fonts_port_bitmap_stats(&mapped, &copied);
     assert(mapped == 24 && copied == 0);
@@ -249,7 +308,6 @@ static void test_bitmap_updates(void)
     s_font_fail_request = s_font_requests + 2;
     assert(orb_assets_begin_update() == ESP_ERR_NO_MEM);
     assert(s_font_live == metadata && s_maps == 1 && orb_assets_version() == 7);
-    assert(s_flash_backing == 24);
     uint8_t payload[48];
     assert(orb_assets_read_payload(0, payload, sizeof(payload)));
     orb_fonts_port_bitmap_stats(&mapped, &copied);
@@ -263,7 +321,6 @@ static void test_bitmap_updates(void)
     assert(s_switch_waits == 1 && s_switch_lock->available == 1);
     assert(!orb_fonts_port_begin_switch()); /* never retire fonts during OTA */
     assert(!s_maps && s_font_live == metadata + 24);
-    assert(!s_flash_backing);
     assert(orb_assets_version() == 0 && !orb_fonts_port_map(0, 8));
     orb_fonts_port_bitmap_stats(&mapped, &copied);
     assert(mapped == 0 && copied == 24);
@@ -284,15 +341,104 @@ static void test_bitmap_updates(void)
     orb_fonts_port_unmap(first);
     orb_fonts_port_bitmap_stats(&mapped, &copied);
     assert(!mapped && !copied && !s_font_live && !s_maps);
-    assert(!s_flash_backing);
 
     memcpy(s_flash + 64, saved, sizeof(saved));
     s_checked = s_trusted = true; /* restore the fixture's original verified boot */
     first = orb_fonts_port_map(8, 8);
-    assert(first && s_maps == 1 && s_flash_backing == 8);
+    assert(first && s_maps == 1);
     orb_fonts_port_unmap(first); /* normal font retirement unmaps without copying */
     assert(!s_maps && !s_font_live);
-    assert(!s_flash_backing);
+}
+
+static void reboot_fixture(void)
+{
+    assert(!s_bitmaps && !s_workers && !s_verifying);
+    s_checked = s_trusted = s_updating = false;
+}
+
+#include "test_assets_security.inc"
+#include "test_assets_sound.inc"
+
+static void test_stamps(const uint8_t *original)
+{
+    memcpy(s_flash, original, sizeof(s_flash));
+    s_read_fail = false;
+    assert(forget_stamp() == ESP_OK);
+    reboot_fixture();
+    unsigned signatures = s_signatures;
+    s_read_bytes = 0;
+    assert(orb_assets_init() == ESP_OK && s_saved_valid && s_signatures == signatures + 1);
+    size_t cold_reads = s_read_bytes;
+    unsigned writes = s_stamp_writes;
+    reboot_fixture();
+    s_read_bytes = 0;
+    assert(orb_assets_init() == ESP_OK && s_signatures == signatures + 1);
+    assert(s_stamp_writes == writes && s_read_bytes == 64 + 4096);
+    printf("stamp fixture: cold flash reads=%zu warm=%zu bytes; warm RSA=0 writes=0\n", cold_reads, s_read_bytes);
+    /* A different running app/key policy must recheck SBv2 trust. */
+    s_app.app_elf_sha256[0]++;
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && s_signatures == signatures + 2);
+    s_app_key++;
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && s_signatures == signatures + 3);
+    signatures++;
+    s_flash[4096] ^= 1;
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && s_signatures == signatures + 3);
+    s_saved.policy++;
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && s_signatures == signatures + 4);
+    /* NVS open/commit failure must prevent single-slot erase permission. */
+    s_nvs_fail = true;
+    assert(orb_assets_begin_update() != ESP_OK && !s_updating && s_trusted);
+    s_nvs_fail = false;
+    s_commit_fail = true;
+    assert(orb_assets_begin_update() != ESP_OK && !s_updating && s_trusted);
+    s_commit_fail = false;
+    assert(orb_assets_begin_update() == ESP_OK && !s_saved_valid);
+    unsigned installed = s_signatures;
+    assert(orb_assets_verify_partition(&s_partition, sizeof(s_flash), NULL) == ESP_OK && s_saved_valid);
+    assert(!s_trusted); /* A verified installer never republishes live font trust. */
+    orb_assets_end_update();
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && s_signatures == installed + 1);
+    assert(orb_assets_begin_update() == ESP_OK && !s_saved_valid);
+    /* Reset after a partial write whose outer identity did not change. */
+    s_flash[111] ^= 1;
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_ERR_INVALID_CRC && !s_saved_valid && !s_trusted);
+    memcpy(s_flash, original, sizeof(s_flash));
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && s_saved_valid);
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK);
+    /* Silent body corruption can pass the cheap identity check. A structural
+     * read failure revokes the stamp; next boot does the full digest check. */
+    s_flash[64] ^= 1;
+    uint8_t payload[48];
+    assert(!orb_assets_read_payload(0, payload, sizeof(payload)));
+    assert(!s_trusted && !s_saved_valid);
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_ERR_INVALID_CRC);
+    memcpy(s_flash, original, sizeof(s_flash));
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && s_saved_valid);
+    s_read_fail = true;
+    assert(!orb_assets_read_payload(0, payload, sizeof(payload)) && !s_saved_valid && !s_trusted);
+    s_read_fail = false;
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK);
+    orb_assets_read_failed(); /* decoder checksum/malformed-record callback */
+    assert(!s_saved_valid && !s_trusted);
+    s_nvs_fail = true;
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && !s_saved_valid); /* still usable, no cache */
+    signatures = s_signatures;
+    reboot_fixture();
+    assert(orb_assets_init() == ESP_OK && s_signatures == signatures + 1);
+    s_nvs_fail = false;
+    puts("stamp reboots: app/signature/policy changes, partial OTA, NVS failures, read/decode corruption passed");
 }
 
 int main(void)
@@ -306,6 +452,9 @@ int main(void)
     memcpy(s_flash + 64, "ORBFONTS", 8);
     write32(s_flash + 72, 1); write32(s_flash + 96, 48);
     uint8_t payload[48];
+    for (size_t i = 0; i < 48; i++) s_flash[32 + i % 32] ^= s_flash[64 + i];
+    uint8_t original[sizeof(s_flash)];
+    memcpy(original, s_flash, sizeof(original));
     CHECK(orb_assets_version() == 0);
     CHECK(!orb_fonts_port_map(0, 8));
     CHECK(!orb_assets_read_payload(0, payload, 48));
@@ -363,21 +512,42 @@ int main(void)
     write32(s_flash + 84, 80); write32(s_flash + 88, 24); write32(s_flash + 92, 104);
     memcpy(s_flash + 96, "ORBFONTS", 8); write32(s_flash + 104, 1); write32(s_flash + 128, 48);
     memcpy(s_flash + 144, "ORBSOUND", 8);
+    memset(s_flash + 32, 0, 32);
+    for (size_t i = 0; i < 104; i++) s_flash[32 + i % 32] ^= s_flash[64 + i];
     s_checked = false;
     CHECK(orb_assets_init() == ESP_OK);
     CHECK(orb_assets_read_payload(0, payload, 48));
     CHECK(!memcmp(payload, s_flash + 96, 48));
     CHECK(orb_assets_copy_sounds(&sounds, &sound_bytes) == ESP_OK && sounds && sound_bytes == 24);
     CHECK(!memcmp(sounds, s_flash + 144, 24));
-    heap_caps_free(sounds); sounds = NULL;
-    s_alloc_fail = true;
+    orb_memory_stats_t sound;
+    orb_memory_get(ORB_MEMORY_SOUND, &sound);
+    CHECK(sound.used == 24 && orb_memory_cache_used() == 0);
+    orb_assets_free_sounds(sounds); sounds = NULL;
+    orb_memory_get(ORB_MEMORY_SOUND, &sound);
+    CHECK(sound.used == 0);
+    CHECK(!orb_sound_pcm_init()); /* Invalid palette must release its owned copy. */
+    orb_memory_get(ORB_MEMORY_SOUND, &sound);
+    CHECK(sound.used == 0);
+    void *blocker = orb_memory_alloc(ORB_MEMORY_SOUND, sound.budget);
+    CHECK(blocker);
     CHECK(orb_assets_copy_sounds(&sounds, &sound_bytes) != ESP_OK && !sounds && !sound_bytes);
-    s_alloc_fail = false;
+    orb_memory_free(blocker);
+    s_read_fail_offset = 144;
+    CHECK(orb_assets_copy_sounds(&sounds, &sound_bytes) != ESP_OK && !sounds && !sound_bytes);
+    orb_memory_get(ORB_MEMORY_SOUND, &sound);
+    CHECK(sound.used == 0); /* Partial read releases the charge and copy. */
+    s_read_fail_offset = SIZE_MAX;
+    s_checked = false;
+    CHECK(orb_assets_init() == ESP_OK);
     write32(s_flash + 84, 76); /* signed but overlapping sections */
     CHECK(!orb_assets_read_payload(0, payload, 48));
     CHECK(orb_assets_copy_sounds(&sounds, &sound_bytes) != ESP_OK);
     s_read_fail = true;
     CHECK(orb_assets_verify_partition(&s_partition, 8192, NULL) != ESP_OK);
-    printf("assets port: %u checks passed\n", checks);
+    test_stamps(original);
+    test_security_states(original);
+    test_sound_resident(original);
+    printf("assets port: %u checks plus stamp lifecycle assertions passed\n", checks);
     return 0;
 }

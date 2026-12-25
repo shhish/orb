@@ -78,9 +78,17 @@ static void retire(motion_t *motion, bool finish, bool animate)
     else if (finish && value.callback) value.callback(value.context, 0, 0, true);
 }
 
+static unsigned owners_within(lv_obj_t *obj);
 static void owner_event(lv_event_t *event)
 {
     lv_obj_t *obj = lv_event_get_current_target_obj(event);
+    if (lv_event_reclaim(event, 0)) {
+        lv_reclaim_t *q = lv_event_get_param(event);
+        for (unsigned i = 0; i < q->shared_count; i++) if (q->shared[i] == s_slots) return;
+        size_t bytes = owners_within(q->root) == s_owners ? lv_mem_get_size(s_slots) + lv_mem_get_size(s_timer) : 0;
+        lv_event_reclaim_shared(event, s_slots, bytes);
+        return;
+    }
     if (lv_event_get_code(event) == LV_EVENT_DELETE) {
         if (s_slots) for (unsigned i = 0; i < MOTION_SLOTS; i++)
             if (s_slots[i].obj == obj) memset(&s_slots[i], 0, sizeof(s_slots[i]));
@@ -89,8 +97,18 @@ static void owner_event(lv_event_t *event)
     }
 }
 
+static unsigned owners_within(lv_obj_t *obj)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < lv_obj_get_event_count(obj); i++)
+        count += lv_event_dsc_get_cb(lv_obj_get_event_dsc(obj, i)) == owner_event;
+    for (unsigned i = 0; i < lv_obj_get_child_count(obj); i++) count += owners_within(lv_obj_get_child(obj, i));
+    return count;
+}
+
 static void gate_event(lv_event_t *event)
 {
+    if (lv_event_reclaim(event, lv_mem_get_size(lv_event_get_user_data(event)))) return;
     if (lv_event_get_code(event) == LV_EVENT_DELETE) lv_free(lv_event_get_user_data(event));
 }
 
@@ -121,7 +139,7 @@ void orb_kit_motion_set_active(lv_obj_t *parent, bool active)
     if (!gate) {
         gate = lv_malloc(sizeof(*gate));
         if (!gate) { if (!active) orb_kit_motion_finish(parent); return; }
-        if (!lv_obj_add_event_cb(parent, gate_event, LV_EVENT_DELETE, gate)) {
+        if (!lv_obj_add_event_cb(parent, gate_event, LV_EVENT_ALL, gate)) {
             lv_free(gate);
             if (!active) orb_kit_motion_finish(parent);
             return;
@@ -183,7 +201,7 @@ static motion_t *slot(lv_obj_t *obj, const void *key)
     for (unsigned i = 0; i < lv_obj_get_event_count(obj); i++)
         registered |= lv_event_dsc_get_cb(lv_obj_get_event_dsc(obj, i)) == owner_event;
     if (!registered) {
-        if (!lv_obj_add_event_cb(obj, owner_event, LV_EVENT_DELETE, NULL)) { clock_pause(); return NULL; }
+        if (!lv_obj_add_event_cb(obj, owner_event, LV_EVENT_ALL, NULL)) { clock_pause(); return NULL; }
         s_owners++;
     }
     motion_t *empty = NULL;

@@ -47,3 +47,10 @@ typedef struct {
 } orb_time_view_context_t;
 void orb_time_view_save(orb_time_view_t *view, orb_time_view_context_t *context);
 void orb_time_view_restore(orb_time_view_t *view, const orb_time_view_context_t *context);
+
+/* The screen host owns admission and keeps this scaffold covered until ready. */
+#include "orb_screen.h"
+orb_time_view_t *orb_time_view_create_scaffold(lv_obj_t *, const orb_time_commands_t *);
+bool orb_time_view_build_step(orb_time_view_t *, orb_screen_instance_t *, unsigned *);
+
+bool orb_time_view_build_pending(const orb_time_view_t *view);

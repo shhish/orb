@@ -1,3 +1,4 @@
+#include "../../include/lvgl/core/lv_refr_profile.h"
 /**
  * @file lv_refr.c
  *
@@ -473,6 +474,7 @@ void lv_display_refr_timer(lv_timer_t * timer)
         return;
     }
 
+    bool refr_profile_owned = lv_refr_profile_begin(disp_refr);
     /* A callback may explicitly request a synchronous refresh inside a
      * scroll transaction. Its current damage must already be visible. */
     inv_area_batch_flush(disp_refr);
@@ -480,6 +482,7 @@ void lv_display_refr_timer(lv_timer_t * timer)
     lv_draw_buf_t * buf_act = disp_refr->buf_act;
     if(!(buf_act && buf_act->data && buf_act->data_size)) {
         LV_LOG_WARN("No draw buffer");
+        lv_refr_profile_end(refr_profile_owned);
         LV_PROFILER_REFR_END;
         return;
     }
@@ -494,6 +497,7 @@ void lv_display_refr_timer(lv_timer_t * timer)
         if(delay) {
             lv_timer_set_period(timer, delay);
             lv_timer_reset(timer);
+            lv_refr_profile_end(refr_profile_owned);
             LV_PROFILER_REFR_END;
             return;
         }
@@ -514,11 +518,14 @@ void lv_display_refr_timer(lv_timer_t * timer)
     lv_result_t res = lv_display_send_event(disp_refr, LV_EVENT_REFR_START, NULL);
     if(res == LV_RESULT_INVALID) {
         if(phase_cb) phase_cb(NULL, LV_DISPLAY_REFRESH_PHASE_IDLE);
+        lv_refr_profile_end(refr_profile_owned);
         LV_TRACE_REFR("deleted");
         LV_PROFILER_REFR_END;
         return;
     }
 
+    {
+    LV_REFR_PROFILE_SCOPE(LV_REFR_PROF_LAYOUT, NULL);
     /*Refresh the screen's layout if required*/
     if(disp_refr->refresh_phase_cb) disp_refr->refresh_phase_cb(disp_refr, LV_DISPLAY_REFRESH_PHASE_LAYOUT);
     LV_PROFILER_LAYOUT_BEGIN_TAG("layout");
@@ -530,6 +537,7 @@ void lv_display_refr_timer(lv_timer_t * timer)
     lv_obj_update_layout(disp_refr->sys_layer);
     LV_PROFILER_LAYOUT_END_TAG("layout");
 
+    }
     /*Do nothing if there is no active screen*/
     if(disp_refr->act_scr == NULL) {
         disp_refr->inv_p = 0;
@@ -577,6 +585,7 @@ refr_finish:
     res = lv_display_send_event(disp_refr, LV_EVENT_REFR_READY, NULL);
     if(phase_cb) phase_cb(res == LV_RESULT_INVALID ? NULL : disp_refr, LV_DISPLAY_REFRESH_PHASE_IDLE);
 
+    lv_refr_profile_end(refr_profile_owned);
     LV_TRACE_REFR("finished");
     LV_PROFILER_REFR_END;
 }

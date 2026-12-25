@@ -30,7 +30,14 @@ void orb_game_play_view_select(orb_game_play_view_t *view, orb_game_kind_t kind)
  * retain LVGL swipes. Selection survives app launch/return and shell rebuilds. */
 void orb_game_play_view_set_system_input(orb_game_play_view_t *view, bool enabled);
 orb_game_kind_t orb_game_play_view_selected(const orb_game_play_view_t *view);
+bool orb_game_play_view_activate(orb_game_play_view_t *view);
 
 /* Embedders may reject taps already owned by a shell navigation gesture. */
 void orb_game_play_view_set_input_guard(orb_game_play_view_t *view,
                                          bool (*allowed)(void *context));
+
+/* Hidden construction; each call admits one bounded presentation operation. */
+orb_game_play_view_t *orb_game_play_view_scaffold(lv_obj_t *parent,
+    orb_game_play_action_cb_t callback, void *context,
+    const char *const progress[ORB_GAME_COUNT]);
+bool orb_game_play_view_build_step(orb_game_play_view_t *view);

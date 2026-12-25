@@ -1,6 +1,7 @@
 /* Hosting only: the existing miniature presenter keeps its artwork, input
  * timing and cues. Context contains selection, never a launch request. */
 #include "orb_app_play.h"
+#include "orb_screen_build.h"
 #include "orb_ui.h"
 #include "orb_input.h"
 
@@ -12,6 +13,8 @@ typedef struct {
     orb_app_play_model_t model;
     unsigned observed;
 } play_state_t;
+
+static orb_screen_instance_t *s_active_picker;
 
 static play_state_t *state_of(const orb_screen_instance_t *instance)
 {
@@ -48,21 +51,34 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
 {
     (void)args;
     play_state_t *state = orb_screen_state(instance);
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (!host->config.project || !host->config.project(host->config.context, ORB_APP_PLAY_SCREEN_ID, &projection) ||
-        !projection.model || !projection.model->data || projection.model->size != sizeof(state->model)) return false;
-    memcpy(&state->model, projection.model->data, sizeof(state->model));
-    lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_set_clickable(root, false);
-    lv_obj_set_event_bubble(root, true);
-    const char *lines[ORB_GAME_COUNT];
-    for (unsigned i = 0; i < ORB_GAME_COUNT; i++) lines[i] = state->model.progress[i];
-    state->view = orb_game_play_view_create(root, launch, instance, lines);
-    if (!state->view) return false;
+    unsigned chunk = 0;
+    ORB_SCREEN_BUILD(instance, chunk, 30) {
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (!host->config.project || !host->config.project(host->config.context, ORB_APP_PLAY_SCREEN_ID, &projection) ||
+            !projection.model || !projection.model->data || projection.model->size != sizeof(state->model)) return false;
+        memcpy(&state->model, projection.model->data, sizeof(state->model));
+        lv_obj_t *root = orb_screen_root(instance);
+        lv_obj_set_clickable(root, false);
+        lv_obj_set_event_bubble(root, true);
+        const char *lines[ORB_GAME_COUNT];
+        for (unsigned i = 0; i < ORB_GAME_COUNT; i++) lines[i] = state->model.progress[i];
+        state->view = orb_game_play_view_scaffold(root, launch, instance, lines);
+        if (!state->view) return false;
+        orb_game_play_view_set_system_input(state->view, state->model.system_input);
+        orb_game_play_view_set_input_guard(state->view, input_allowed);
+    }
+    if (!orb_build_active()) while (!orb_game_play_view_build_step(state->view)) {}
+    if (!orb_game_play_view_build_step(state->view)) {
+        orb_build_defer();
+        orb_screen_build_defer(instance);
+        return true;
+    }
     orb_game_play_view_set_system_input(state->view, state->model.system_input);
     orb_game_play_view_set_input_guard(state->view, input_allowed);
     orb_game_play_view_select(state->view, ORB_GAME_MARBLE);
+    orb_screen_host_t *host = orb_screen_host(instance);
+    if (host && !host->config.preview) s_active_picker = instance;
     return true;
 }
 
@@ -76,6 +92,7 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
 static void destroy(orb_screen_instance_t *instance)
 {
     /* The presenter's descendant DELETE callback releases its own resources. */
+    if (s_active_picker == instance) s_active_picker = NULL;
     play_state_t *state = orb_screen_state(instance);
     state->view = NULL;
 }
@@ -189,4 +206,29 @@ bool orb_app_play_selection_changed(orb_screen_instance_t *instance)
 void orb_app_play_rotary_finish(orb_screen_instance_t *instance, bool commit)
 {
     (void)instance; (void)commit;
+}
+
+bool orb_app_play_set_selected(orb_screen_instance_t *instance, orb_game_kind_t kind)
+{
+    play_state_t *state = state_of(instance);
+    if (!state || !state->view || (unsigned)kind >= ORB_GAME_COUNT) return false;
+    orb_game_play_view_select(state->view, kind);
+    state->observed = kind;
+    return true;
+}
+
+bool orb_app_play_activate(orb_screen_instance_t *instance)
+{
+    play_state_t *state = state_of(instance);
+    return state && state->view && orb_game_play_view_activate(state->view);
+}
+
+bool orb_app_play_select_current(orb_game_kind_t kind)
+{
+    return orb_app_play_set_selected(s_active_picker, kind);
+}
+
+bool orb_app_play_activate_current(void)
+{
+    return orb_app_play_activate(s_active_picker);
 }

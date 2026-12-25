@@ -376,9 +376,11 @@ response (§2.2) replaces the older swell for these controls. These component
 sizes supersede the earlier 72 px default for the corresponding roles; a
 40 px leading disc is content inside its 72 px row target.
 
-**No Digital Crown.** **[A]** The Digital Crown is watchOS's main navigation input, and everything it does must have a visible response. **[I] Owner decision — Design 1.0, 2026-10-28:** vertical drag, the rim and twist scroll or step focus. The always-available physical buttons are the alternatives to navigation gestures: BOOT = Back (Apps on the Face); PWR short = lock into Always On. They satisfy the visible-alternative requirement on this hardware; do not add on-screen back, paging or scroll chevrons, redundant page dots or Control Center −/+ buttons. Preserve invisible semantic navigation actions. Never use IMU tilt for primary navigation.
+**No Digital Crown.** **[A]** The Digital Crown is watchOS's main navigation input, and everything it does must have a visible response.
 
-- **Gesture ownership (owner decision, Gesture Model v3, 2026-10-28).**
+**[I] Orb 2 (owner, 2026-12-13): screens, gestures and buttons follow [orb3/DESIGN.md](orb3/DESIGN.md), which replaces every navigation and button mapping in this file.** Home is the room; tap opens what you tap; the rim changes the value on screen or scrolls the list; Back (swipe right, BOOT) is one step; PWR tapped goes home and held talks; at most two levels below home. The Gesture Model v3 notes below describe the previous firmware (`firmware/`) and are kept only for it.
+
+- **Gesture ownership (previous firmware only; Orb 2 follows orb3/DESIGN.md).**
   - **[I]** The DOWN point alone chooses ownership. Edge means distance from (233,233) ≥193 px, the outer 40 px of the 466×466 circle; the nearest top/bottom/left/right direction by angle (±45°) chooses the edge. Retain radial-versus-tangential arbitration and crown ownership in this band until lift/cancel.
   - **[I]** Inward from top opens Notifications; bottom opens Smart Stack; left is Back (including every layer); right opens Control Center. Track the finger with the existing commit, cancel and rubber-band response. Tangential travel remains the crown.
   - **[I]** Notifications dismisses upward from the bottom edge or with Back. Stack dismisses downward from the top edge or with Back. Control Center dismisses rightward from the left edge or with Back. Centre drags never open or dismiss layers, invoke Back, or move between places. Remove pull-at-list-top navigation; scrollable and non-scrollable content have the same ownership.
@@ -392,7 +394,7 @@ sizes supersede the earlier 72 px default for the corresponding roles; a
   - **[A]** Only one prominent, tinted primary action.
   - **[I]** Up to 3 glyph buttons along the bottom arc with the primary in the centre, or one full-chord capsule.
 - **Scrolling toolbar button.** **[A]** For an important but secondary action, such as New Session, place it above the top of the list; it appears when people scroll to the top.
-- **Smart Stack.**
+- **Smart Stack (previous firmware only; Orb 2 has More, see orb3/DESIGN.md).**
   - **[A]** Use a control to perform an action, a widget for information, and a Live Activity for something with a start and an end. Order by relevance.
   - **[I]** A running agent turn is a Live Activity. Live session progress and talk rank first, with Claude and Codex usage at a glance. Approvals remain reachable as waiting cards. Cards are 317×132 px with concentric corners.
 - **Lists.**
@@ -426,11 +428,11 @@ sizes supersede the earlier 72 px default for the corresponding roles; a
   - **[I]** Agent work shows its last step as static text.
 - **Always On.**
   - **[A]** Dim the screen, redact sensitive content, keep the layout stable, and update rarely. Bring motion to rest smoothly.
-  - **[I]** Also shift pixels slightly to protect against AMOLED burn-in. PWR short and idle timeout share one lock path into Always On. Touch stays locked until tap-to-wake, raise or PWR; consume the waking contact. A PWR press while off or at ≤10% brightness only wakes. Input provenance never confirms, sends or unlocks an accessory.
+  - **[I]** Also shift pixels slightly to protect against AMOLED burn-in. Idle timeout leads into Always On (in the previous firmware, PWR short too; Orb 2's PWR is in orb3/DESIGN.md). Touch stays locked until tap-to-wake, raise or PWR; consume the waking contact. A PWR tap while off or at ≤10% brightness only wakes; a hold still talks. Input provenance never confirms, sends or unlocks an accessory.
 - **Clock face.** **[I]** Use rounded type in complications, mirroring SF Compact Rounded.
 - **Games.**
   - **[A]** Games may hide bars, but always offer a reliable way back.
-  - **[I] Owner revision (2026-10-28):** PWR short pauses a running game, then locks into Always On; BOOT retains Back (Apps on Face). PWR double opens Control Center. PWR hold 2 s opens the system power sheet. The independent 10 s PMU cut is unchanged. See interaction-model.md for the full mapping.
+  - **[I]** Orb 2: BOOT or a swipe right pauses a round, then ends it and returns to More; PWR tapped goes home (orb3/DESIGN.md). The independent 10 s PMU cut is unchanged, so a PWR hold to talk sends at 9 s.
 
 Sources: [Toolbars](https://developer.apple.com/design/human-interface-guidelines/toolbars) · [Buttons](https://developer.apple.com/design/human-interface-guidelines/buttons) · [Layout](https://developer.apple.com/design/human-interface-guidelines/layout) · [Widgets](https://developer.apple.com/design/human-interface-guidelines/widgets) · [Lists](https://developer.apple.com/design/human-interface-guidelines/lists-and-tables) · [Sheets](https://developer.apple.com/design/human-interface-guidelines/sheets) · [Alerts](https://developer.apple.com/design/human-interface-guidelines/alerts) · [Notifications](https://developer.apple.com/design/human-interface-guidelines/notifications) · [Controls](https://developer.apple.com/design/human-interface-guidelines/controls) · [Page controls](https://developer.apple.com/design/human-interface-guidelines/page-controls) · [Digital Crown](https://developer.apple.com/design/human-interface-guidelines/digital-crown) · [Gestures](https://developer.apple.com/design/human-interface-guidelines/gestures) · [Loading](https://developer.apple.com/design/human-interface-guidelines/loading) · [Always On](https://developer.apple.com/design/human-interface-guidelines/always-on) · [Going full screen](https://developer.apple.com/design/human-interface-guidelines/going-full-screen) · [WWDC25 334](https://developer.apple.com/videos/play/wwdc2025/334/) · [Adopting Liquid Glass](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass)
 
@@ -452,7 +454,7 @@ Sources: [Toolbars](https://developer.apple.com/design/human-interface-guideline
 **Voice:**
 
 - **[A]** Ask for permissions in context with a clear reason. Offer text alternatives to audio.
-- **[I]** Show a persistent mic indicator while holding BOOT records. Show the transcript to confirm before sending. Voice replies always display as text, which serves as captions.
+- **[I]** Orb 2: holding PWR records, with the listening ring as the persistent indicator; letting go acts at once (orb3/DESIGN.md). Show what was heard above the answer. Voice replies always display as text, which serves as captions.
 
 **Accessibility checklist:**
 

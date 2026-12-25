@@ -40,6 +40,8 @@ typedef struct {
     orb_model_revisions_t revisions;
     const orb_screen_model_t *model;
     const orb_ui_environment_t *environment;
+    /* Values may update during input/motion; only object-membership changes wait. */
+    bool defer_structure;
 } orb_screen_update_t;
 
 typedef struct {
@@ -143,6 +145,9 @@ typedef struct {
     /* Compatibility hosts can retain the existing outer input handoff while
      * descriptors migrate. Read-only previews remain visible and silent. */
     bool defer_rim, preview;
+    /* A covered source page owns its retired tree until the outer host has
+     * finished layout/rim work and atomically reveals the complete candidate. */
+    bool hold_staged_source;
     /* Default denial is unchanged. A migration host can explicitly retain
      * safe synthetic preference actions; preview/silent guards still win. */
     bool (*allow_synthetic)(void *, const orb_intent_t *);
@@ -186,6 +191,10 @@ lv_obj_t *orb_screen_root(const orb_screen_instance_t *);
 const orb_screen_descriptor_t *orb_screen_descriptor(const orb_screen_instance_t *);
 orb_screen_host_t *orb_screen_host(const orb_screen_instance_t *);
 bool orb_screen_update(orb_screen_instance_t *, const orb_screen_update_t *);
+/* Call immediately before a structural mutation in update(). False retains
+ * the current tree/revisions and requests retry with the latest projection. */
+bool orb_screen_structure_ready(orb_screen_instance_t *);
+bool orb_screen_structure_pending(const orb_screen_instance_t *);
 void orb_screen_visibility(orb_screen_instance_t *, orb_visibility_t);
 orb_visibility_t orb_screen_visibility_get(const orb_screen_instance_t *);
 orb_back_result_t orb_screen_back(orb_screen_instance_t *);

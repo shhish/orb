@@ -43,11 +43,18 @@ typedef struct { const uint8_t *key_digests[3]; } esp_secure_boot_key_digests_t;
 const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *label);
 const esp_partition_t *esp_ota_get_running_partition(void);
 esp_err_t esp_partition_read(const esp_partition_t *, size_t, void *, size_t);
+typedef unsigned esp_partition_mmap_handle_t;
+enum { ESP_PARTITION_MMAP_DATA };
+esp_err_t esp_partition_mmap(const esp_partition_t *, size_t, size_t, int,
+                            const void **, esp_partition_mmap_handle_t *);
+void esp_partition_munmap(esp_partition_mmap_handle_t);
 esp_err_t esp_image_get_metadata(const esp_partition_pos_t *, esp_image_metadata_t *);
 esp_err_t esp_secure_boot_verify_signature(uint32_t, uint32_t);
 esp_err_t esp_secure_boot_verify_sbv2_signature_block(const ets_secure_boot_signature_t *, const uint8_t *, uint8_t *);
 esp_err_t esp_secure_boot_read_key_digests(esp_secure_boot_key_digests_t *);
+esp_err_t esp_secure_boot_get_signature_blocks_for_running_app(bool, esp_image_sig_public_key_digests_t *);
 static inline bool esp_secure_boot_enabled(void) { return false; }
+static inline bool esp_flash_encryption_enabled(void) { return false; }
 static inline const char *esp_secure_boot_get_scheme_name(int scheme) { (void)scheme; return "RSA"; }
 uint32_t esp_rom_crc32_le(uint32_t, const uint8_t *, size_t);
 esp_err_t bootloader_flash_read(size_t, void *, size_t, bool);
@@ -87,6 +94,9 @@ static inline unsigned uxTaskGetStackHighWaterMark(void *task) { (void)task; ret
 static inline const char *esp_err_to_name(esp_err_t e) { (void)e; return "verification failed"; }
 void *heap_caps_malloc(size_t, unsigned);
 void heap_caps_free(void *);
+size_t heap_caps_get_free_size(unsigned);
+size_t heap_caps_get_largest_free_block(unsigned);
+size_t heap_caps_get_minimum_free_size(unsigned);
 
 typedef int psa_status_t;
 typedef EVP_PKEY *psa_key_id_t;

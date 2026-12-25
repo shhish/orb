@@ -3,12 +3,17 @@
 import asyncio
 import contextlib
 import json
+import logging
 from dataclasses import dataclass, field
 
 from aiohttp import WSCloseCode
 
 from orb_hub import envelope, models
+from orb_hub.envelope import LinkError
+from orb_hub.link_interest import allowed, duplicate_progress, wants
 from orb_hub.session_wire import COALESCE_SECONDS, MAX_DELIVERY_QUEUE, SOURCES, USAGE_SECONDS, check_wire, encoded
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -19,9 +24,12 @@ class Subscriber:
     failed: bool = False
     focus: tuple[str, ...] = ()
     values: dict = field(default_factory=dict)
+    session_pending: set = field(default_factory=set)
+    session_sent: dict = field(default_factory=dict)
     summary: dict | None = None
     cards: set[str] = field(default_factory=set)
     sessions_enabled: bool = False
+    refreshed: float = float("-inf")
     streams: dict = field(default_factory=dict)
     stream_sent: dict = field(default_factory=dict)
     stream_seq: dict = field(default_factory=dict)
@@ -30,6 +38,7 @@ class Subscriber:
     usage: dict | None = None
     usage_sent: float = float("-inf")
     usage_pending: bool = False
+    usage_replay: bool = False
     prefs: dict | None = None
     weather: dict | None = None
     weather_pending: bool = False
@@ -56,6 +65,8 @@ class SessionDelivery:
     def refresh_weather(self, subscriber):
         if self.store.preference_updates.get(subscriber.link.device_id):
             return
+        if not wants(subscriber.link, "weather"):
+            return
         if self.weather_snapshot is None or "weather" not in getattr(subscriber.link, "caps", ()):
             return
         value = self.weather_snapshot(subscriber.link.device_id)
@@ -70,17 +81,23 @@ class SessionDelivery:
     def refresh_usage(self, subscriber):
         now = self.clock()
         if (
-            "usage" in getattr(subscriber.link, "caps", ())
+            wants(subscriber.link, "usage")
+            and "usage" in getattr(subscriber.link, "caps", ())
             and not subscriber.usage_pending
-            and subscriber.usage != self.store.usage
-            and now - subscriber.usage_sent >= USAGE_SECONDS
+            and (
+                subscriber.usage_replay
+                or (subscriber.usage != self.store.usage and now - subscriber.usage_sent >= USAGE_SECONDS)
+            )
         ):
             self.enqueue(subscriber, "usage.snapshot", self.store.usage)
             subscriber.usage = self.store.usage
             subscriber.usage_sent = now
             subscriber.usage_pending = True
+            subscriber.usage_replay = False
 
     def refresh_streams(self, subscriber, *, replay=False):
+        if not wants(subscriber.link, "agents"):
+            return
         now = self.clock()
         subscriber.streams = {k: v for k, v in subscriber.streams.items() if k in subscriber.focus}
         subscriber.stream_replay.intersection_update(subscriber.focus)
@@ -94,16 +111,19 @@ class SessionDelivery:
             if (
                 key not in subscriber.stream_pending
                 and (key in subscriber.stream_replay or changed)
-                and now - subscriber.stream_sent.get(key, float("-inf")) >= COALESCE_SECONDS
+                and now - subscriber.stream_sent.get(key, float("-inf")) >= self.cadence(subscriber)
             ):
                 if changed:
                     subscriber.stream_seq[key] = subscriber.stream_seq.get(key, 0) + 1
                 wire_value = {**value, "seq": subscriber.stream_seq[key]}
-                self.enqueue(subscriber, "agent.stream", wire_value)
-                subscriber.streams[key] = value
-                subscriber.stream_sent[key] = now
-                subscriber.stream_pending.add(key)
-                subscriber.stream_replay.discard(key)
+                try:
+                    self.enqueue(subscriber, "agent.stream", wire_value)
+                    subscriber.streams[key] = value
+                    subscriber.stream_sent[key] = now
+                    subscriber.stream_pending.add(key)
+                    subscriber.stream_replay.discard(key)
+                except LinkError:
+                    log.warning("agent.stream for %s exceeds wire limit; dropped", key)
 
     def attach(self, link):
         """Independent providers share the delivery budget without subscribing to sessions."""
@@ -122,39 +142,61 @@ class SessionDelivery:
         # queued voice events and cancel a transcript already waiting to write.
         self.refresh(subscriber, force=True)
         self.refresh_usage(subscriber)
-        self.sync_cards(subscriber, replay=True)
 
-    def refresh(self, subscriber, *, force=False):
+    @staticmethod
+    def cadence(subscriber):
+        interest = getattr(subscriber.link, "interest", None)
+        return 0.5 if interest is not None and interest.streams is not None else COALESCE_SECONDS
+
+    def refresh(self, subscriber, *, force=False, urgent=False):
         if self.store.preference_updates.get(subscriber.link.device_id):
             return
         if not subscriber.sessions_enabled:
             return
+        if not force and (
+            not wants(subscriber.link, "agents")
+            or (self.cadence(subscriber) == 0.5 and self.clock() - subscriber.refreshed < 0.5)
+        ):
+            return
+        subscriber.refreshed = self.clock()
         focus, _, summary = self.store.selection(subscriber.link.device_id)
         keys = tuple(s["id"] for s in focus)
         if force or keys != subscriber.focus:
             for key in subscriber.focus:
                 if key not in keys:
                     self.enqueue(subscriber, "session.remove", {"id": key})
+                    self.forget_session(subscriber, key)
             subscriber.focus = keys
-            self.snapshot(subscriber, focus)
+            self.snapshot(subscriber, focus, urgent=urgent)
             subscriber.values = {s["id"]: s for s in focus}
             self.enqueue(subscriber, "sessions.summary", summary)
             self.refresh_streams(subscriber, replay=True)
         else:
             for value in focus:
                 if subscriber.values.get(value["id"]) != value:
-                    self.enqueue(subscriber, "session.update", {"session": value})
+                    if self.cadence(subscriber) == 0.5 and (
+                        value["id"] in subscriber.session_pending
+                        or self.clock() - subscriber.session_sent.get(value["id"], float("-inf")) < 0.5
+                    ):
+                        continue
+                    stream = self.store.device_streams.get(subscriber.link.device_id, {}).get(
+                        value["id"], self.store.streams.get(value["id"])
+                    )
+                    if not duplicate_progress(subscriber.link, subscriber.values.get(value["id"]), value, stream):
+                        self.enqueue(subscriber, "session.update", {"session": value})
+                        subscriber.session_pending.add(value["id"])
                     subscriber.values[value["id"]] = value
             if summary != subscriber.summary:
                 self.enqueue(subscriber, "sessions.summary", summary)
             self.refresh_streams(subscriber)
         subscriber.summary = summary
 
-    def snapshot(self, subscriber, values):
+    def snapshot(self, subscriber, values, *, urgent=False):
         chunks, chunk = [], []
         for value in values:
             candidate = envelope.event(
-                "sessions.snapshot", {"sessions": chunk + [value], "reset": False, "more": False}
+                "sessions.snapshot",
+                {"sessions": chunk + [value], "reset": False, "more": False, **({"urgent": True} if urgent else {})},
             )
             if len(encoded(candidate).encode()) > models.MAX_EXTENSION_MESSAGE:
                 chunks.append(chunk)
@@ -163,8 +205,16 @@ class SessionDelivery:
         chunks.append(chunk)
         for i, part in enumerate(chunks):
             self.enqueue(
-                subscriber, "sessions.snapshot", {"sessions": part, "reset": i == 0, "more": i < len(chunks) - 1}
+                subscriber,
+                "sessions.snapshot",
+                {
+                    "sessions": part,
+                    "reset": i == 0,
+                    "more": i < len(chunks) - 1,
+                    **({"urgent": True} if urgent else {}),
+                },
             )
+        self.sync_cards(subscriber, replay=True)
 
     def card_visible(self, subscriber, device_id, source):
         return (
@@ -193,6 +243,8 @@ class SessionDelivery:
 
     def delivery_allowed(self, link, method, params):
         """Recheck source privacy after transport backpressure, without awaiting."""
+        if not allowed(link, method, params):
+            return False
         if method not in {
             "sessions.snapshot",
             "session.update",
@@ -293,13 +345,21 @@ class SessionDelivery:
                     # release accumulated updates in a burst when it recovers.
                     if method == "agent.stream":
                         subscriber.stream_pending.discard(params["session"])
-                        # A session may disappear while its final event waits
+                        # A session can leave focus while its final event waits
                         # for transport. Do not resurrect its lifetime records.
-                        if params["session"] in self.store.sessions:
+                        if params["session"] in subscriber.focus and params["session"] in self.store.sessions:
                             subscriber.stream_sent[params["session"]] = self.clock()
+                    elif method == "session.update":
+                        key = params["session"]["id"]
+                        subscriber.session_pending.discard(key)
+                        if key in subscriber.focus and key in self.store.sessions:
+                            subscriber.session_sent[key] = self.clock()
                     elif method == "usage.snapshot":
                         subscriber.usage_pending = False
                         subscriber.usage_sent = self.clock()
+                        if not wants(subscriber.link, "usage"):
+                            subscriber.usage = None
+                            subscriber.usage_sent = float("-inf")
                     elif method == "weather.state":
                         subscriber.weather_pending = False
                         if not self.delivery_allowed(subscriber.link, method, params):
@@ -314,16 +374,33 @@ class SessionDelivery:
             with contextlib.suppress(ConnectionError):
                 await subscriber.link.close(WSCloseCode.TRY_AGAIN_LATER, "state delivery stalled")
 
+    @staticmethod
+    def forget_session(subscriber, key):
+        """Release per-focus delivery state, even if the provider keeps history."""
+        subscriber.session_sent.pop(key, None)
+        subscriber.session_pending.discard(key)
+        subscriber.streams.pop(key, None)
+        subscriber.stream_sent.pop(key, None)
+        subscriber.stream_seq.pop(key, None)
+        subscriber.stream_pending.discard(key)
+        subscriber.stream_replay.discard(key)
+
     def remove_session(self, key):
         for subscriber in self.subscribers.values():
-            subscriber.streams.pop(key, None)
-            subscriber.stream_sent.pop(key, None)
-            subscriber.stream_seq.pop(key, None)
-            subscriber.stream_pending.discard(key)
-            subscriber.stream_replay.discard(key)
+            self.forget_session(subscriber, key)
 
     def show_card(self, value, device_id, source):
         for subscriber in self.subscribers.values():
             if self.card_visible(subscriber, device_id, source):
+                key = value.get("session")
+                if (
+                    not wants(subscriber.link, "agents")
+                    and key in self.store.sessions
+                    and subscriber.values.get(key) != self.store.sessions[key]
+                ):
+                    # A new approval must retain its source label/project even
+                    # when ordinary agent metadata is suppressed off-screen.
+                    self.refresh(subscriber, force=True, urgent=True)
+                    continue  # snapshot() already replays this live card.
                 subscriber.cards.add(value["id"])
                 self.enqueue(subscriber, "card.show", value)

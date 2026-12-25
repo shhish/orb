@@ -1,6 +1,7 @@
 #pragma once
 
 #include "orb_app_voice.h"
+#include "orb_screen_build.h"
 #include "orb_receipt.h"
 #include "orb_fonts.h"
 #include "orb_input.h"
@@ -30,6 +31,12 @@ typedef struct {
     const orb_model_snapshot_t *model;
     const orb_session_t *selection;
     orb_voice_flow_t *flow;
+    orb_voice_flow_t build_flow;
+    orb_app_voice_model_t build_projection;
+    orb_session_t build_selection;
+    char build_notice[120], build_target[ORB_MODEL_ID_MAX + 1], build_card[ORB_MODEL_CARD_ID_MAX + 1];
+    bool build_projected;
+    uint64_t build_model_revision;
     const char *notice;
     bool has_selection, selection_external, fixture, materialise, interactive, touch_allowed;
     lv_color_t capture_colour;
@@ -37,7 +44,11 @@ typedef struct {
     int32_t reading_scroll;
     bool restore_pending, outcome_live, result_changed;
     unsigned result_kind;
-    lv_obj_t *result_symbol;
+    lv_obj_t *result_symbol, *result_done, *send;
+    int result_top, result_y;
+    orb_voice_phase_t built_phase;
+    char review_text[ORB_MODEL_TEXT_MAX + 1];
+    bool built_blocked, refreshable;
 } voice_state_t;
 
 bool voice_projection_current(voice_state_t *state);
@@ -63,3 +74,5 @@ void voice_result(voice_state_t *state, const orb_result_copy_t *copy, const cha
     const char *body, unsigned surface, const char *identity, bool retry);
 bool voice_set(lv_obj_t *obj, char *buffer, size_t capacity, const char *value);
 void voice_fit(lv_obj_t *obj, char *buffer, size_t capacity, const char *value);
+
+bool voice_refresh_controls(voice_state_t *);

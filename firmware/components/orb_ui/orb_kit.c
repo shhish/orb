@@ -84,6 +84,7 @@ bool orb_kit_is_primary(lv_obj_t *obj)
 static void press_event(lv_event_t *e)
 {
     kit_press_t *p = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, lv_mem_get_size(p))) return;
     if (lv_event_get_target_obj(e) != p->obj) return;
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_DELETE) {
@@ -357,6 +358,8 @@ static void button_fonts(lv_observer_t *observer, lv_subject_t *subject)
 static void button_delete(lv_event_t *e)
 {
     kit_button_t *button = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, lv_mem_get_size(button) + lv_mem_get_size(button->semantic))) return;
+    if (lv_event_get_code(e) != LV_EVENT_DELETE) return;
     lv_free(button->semantic);
     lv_free(button);
 }
@@ -389,7 +392,7 @@ static lv_obj_t *button_create(lv_obj_t *parent, const char *text, bool primary,
     kit_press_t *press = press_find(b->obj);
     if (press) press->primary = primary;
     lv_subject_add_observer_obj(orb_fonts_subject(), button_fonts, b->obj, b);
-    lv_obj_add_event_cb(b->obj, button_delete, LV_EVENT_DELETE, b);
+    lv_obj_add_event_cb(b->obj, button_delete, LV_EVENT_ALL, b);
     return b->obj;
 }
 

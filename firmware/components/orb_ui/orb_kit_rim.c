@@ -21,7 +21,8 @@ typedef struct {
     orb_text_variant_t caption_variant;
     lv_color_t suffix_colour;
     lv_opa_t suffix_opacity;
-    bool caption, constructed, prepare_pending;
+    bool caption, constructed, prepare_pending, deferred;
+    unsigned prepare_index;
     uint16_t radius;
     float max_degrees; /* 0 keeps ORB_KIT_TITLE_MAX_DEGREES */
     int32_t base_x, base_y, base_width, base_height, presentation_scale;
@@ -288,7 +289,8 @@ static void rebuild(lv_obj_t *obj, rim_text_t *ctx)
      * geometry/metadata and dirty native output stay current. One owned job
      * reads the latest slices. Allocation failure retains normal pre-refresh
      * preparation/native fallback, never a stale ready bitmap. */
-    if (!ctx->constructed) prepare_rasters(ctx);
+    if (ctx->deferred) ctx->prepare_index = 0; /* Covered owner prepares each half. */
+    else if (!ctx->constructed) prepare_rasters(ctx);
     else if (!ctx->prepare_pending)
         ctx->prepare_pending = lv_async_call(prepare_rasters, ctx) == LV_RESULT_OK;
     rim_present(obj, ctx);
@@ -304,8 +306,10 @@ static void font_changed(lv_observer_t *observer, lv_subject_t *subject)
 
 static void rim_event(lv_event_t *e)
 {
-    if (lv_event_get_code(e) != LV_EVENT_DELETE) return;
     rim_text_t *ctx = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, lv_mem_get_size(ctx) + lv_mem_get_size(ctx->text) +
+        lv_mem_get_size(ctx->suffix) + lv_mem_get_size(ctx->prepared))) return;
+    if (lv_event_get_code(e) != LV_EVENT_DELETE) return;
     if (ctx->prepare_pending) lv_async_call_cancel(prepare_rasters, ctx);
     lv_free(ctx->text);
     lv_free(ctx->suffix);
@@ -314,7 +318,7 @@ static void rim_event(lv_event_t *e)
 }
 
 static lv_obj_t *create(lv_obj_t *parent, const char *text, const char *suffix,
-                        lv_color_t colour, bool caption, bool date, uint16_t radius)
+                        lv_color_t colour, bool caption, bool date, uint16_t radius, bool deferred)
 {
     rim_text_t *ctx = lv_malloc_zeroed(sizeof(*ctx));
     if (!ctx) return NULL;
@@ -327,6 +331,7 @@ static lv_obj_t *create(lv_obj_t *parent, const char *text, const char *suffix,
     ctx->presentation_scale = 256;
     ctx->presentation_opacity = LV_OPA_COVER;
     ctx->caption = caption;
+    ctx->deferred = deferred;
     ctx->radius = radius;
     ctx->caption_style = ORB_TEXT_FOOTNOTE2;
     ctx->caption_variant = ORB_TEXT_REGULAR;
@@ -336,7 +341,7 @@ static lv_obj_t *create(lv_obj_t *parent, const char *text, const char *suffix,
     lv_obj_remove_style_all(obj);
     lv_obj_set_scrollable(obj, false);
     lv_obj_set_clickable(obj, false);
-    lv_obj_add_event_cb(obj, rim_event, LV_EVENT_DELETE, ctx);
+    lv_obj_add_event_cb(obj, rim_event, LV_EVENT_ALL, ctx);
     for (unsigned i = 0; i < 2; ++i) {
         ctx->slice[i] = lv_obj_create(obj);
         lv_obj_remove_style_all(ctx->slice[i]);
@@ -355,14 +360,29 @@ static lv_obj_t *create(lv_obj_t *parent, const char *text, const char *suffix,
 
 lv_obj_t *orb_kit_rim_title_create(lv_obj_t *parent, const char *text, lv_color_t colour)
 {
-    return create(parent, text, "", colour, false, false, ORB_KIT_TITLE_RADIUS);
+    return create(parent, text, "", colour, false, false, ORB_KIT_TITLE_RADIUS, false);
+}
+
+lv_obj_t *orb_kit_rim_title_create_lazy(lv_obj_t *parent, const char *text, lv_color_t colour)
+{
+    return create(parent, text, "", colour, false, false, ORB_KIT_TITLE_RADIUS, true);
+}
+
+bool orb_kit_rim_prepare_step(lv_obj_t *obj)
+{
+    rim_text_t *ctx = obj ? rim_context(obj) : NULL;
+    if (!ctx || !ctx->deferred) return true;
+    lv_obj_raster_prepare(ctx->slice[ctx->prepare_index++]);
+    if (ctx->prepare_index < 2) return false;
+    ctx->deferred = false;
+    return true; /* Allocation rejection keeps the ordinary native fallback. */
 }
 
 lv_obj_t *orb_kit_rim_title_inset_create(lv_obj_t *parent, const char *text, lv_color_t colour)
 {
     /* HIG §§3–4: a concentric title's glyphs, not just its baseline, must
      * clear the ring. The 176px Design 2.0 baseline reserves AX3 cap height. */
-    return create(parent, text, "", colour, false, false, ORB_KIT_TITLE_INSET_RADIUS);
+    return create(parent, text, "", colour, false, false, ORB_KIT_TITLE_INSET_RADIUS, false);
 }
 
 bool orb_kit_rim_title_set_max_degrees(lv_obj_t *obj, float degrees)
@@ -391,7 +411,7 @@ bool orb_kit_rim_title_set_inset(lv_obj_t *obj, bool inset)
 lv_obj_t *orb_kit_rim_title_two_colour_create(lv_obj_t *parent, const char *text,
                                              lv_color_t colour, const char *suffix)
 {
-    return create(parent, text, suffix, colour, false, false, ORB_KIT_TITLE_RADIUS);
+    return create(parent, text, suffix, colour, false, false, ORB_KIT_TITLE_RADIUS, false);
 }
 
 lv_obj_t *orb_kit_rim_date_create(lv_obj_t *parent, const char *weekday, const char *day)
@@ -401,14 +421,19 @@ lv_obj_t *orb_kit_rim_date_create(lv_obj_t *parent, const char *weekday, const c
     if (!suffix) return NULL;
     suffix[0] = ' ';
     memcpy(suffix + 1, day ? day : "", len + 1);
-    lv_obj_t *obj = create(parent, weekday, suffix, ORB_KIT_DATE, false, true, ORB_KIT_TITLE_RADIUS);
+    lv_obj_t *obj = create(parent, weekday, suffix, ORB_KIT_DATE, false, true, ORB_KIT_TITLE_RADIUS, false);
     lv_free(suffix);
     return obj;
 }
 
 lv_obj_t *orb_kit_rim_caption_create(lv_obj_t *parent, const char *text)
 {
-    return create(parent, text, "", ORB_KIT_SECONDARY, true, false, ORB_KIT_CAPTION_RADIUS);
+    return create(parent, text, "", ORB_KIT_SECONDARY, true, false, ORB_KIT_CAPTION_RADIUS, false);
+}
+
+lv_obj_t *orb_kit_rim_caption_create_lazy(lv_obj_t *parent, const char *text)
+{
+    return create(parent, text, "", ORB_KIT_SECONDARY, true, false, ORB_KIT_CAPTION_RADIUS, true);
 }
 
 bool orb_kit_rim_caption_set_style(lv_obj_t *obj, orb_text_style_t style,
@@ -487,6 +512,7 @@ typedef struct {
 static void tick_ring_event(lv_event_t *event)
 {
     tick_ring_t *ctx = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(ctx))) return;
     lv_event_code_t code = lv_event_get_code(event);
     if (code == LV_EVENT_DELETE) {
         lv_free(ctx);

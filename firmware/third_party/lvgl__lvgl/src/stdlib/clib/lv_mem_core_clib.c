@@ -11,6 +11,13 @@
 #if LV_USE_STDLIB_MALLOC == LV_STDLIB_CLIB
 
 #include <stdlib.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+static size_t payload_size(const void * p) { return p ? malloc_size(p) : 0; }
+#elif defined(__GLIBC__)
+#include <malloc.h>
+static size_t payload_size(const void * p) { return p ? malloc_usable_size((void *)p) : 0; }
+#endif
 #ifdef ESP_PLATFORM
 #include "orb_memory.h"
 #endif
@@ -40,6 +47,11 @@
 
 void lv_mem_init(void)
 {
+#ifdef ESP_PLATFORM
+    lv_mem_set_size_cb(orb_memory_size);
+#elif defined(__APPLE__) || defined(__GLIBC__)
+    lv_mem_set_size_cb(payload_size);
+#endif
     return; /*Nothing to init*/
 }
 

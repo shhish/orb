@@ -50,7 +50,7 @@ static void * data_alloc(size_t bytes)
 #ifdef ESP_PLATFORM
     /* Draw workers cannot run UI eviction callbacks. Atomic admission shares
      * the optional cache ceiling; rejection uses the ordinary blur renderer. */
-    if(!orb_memory_reserve(ORB_MEMORY_GLASS, bytes)) return NULL;
+    if(!orb_memory_cache_reserve_worker(bytes)) return NULL;
 #endif
     void * data = cache.config.alloc_cb(bytes);
 #ifdef ESP_PLATFORM
@@ -172,6 +172,9 @@ static lv_result_t reset(const lv_draw_sw_blur_cache_config_t * config)
         return LV_RESULT_INVALID;
     }
     cache.reconfiguring = true;
+#ifdef ESP_PLATFORM
+    orb_memory_cache_cancel_worker();
+#endif
     atomic_store(&enabled, false);
     void * retired[CACHE_SLOTS];
     size_t capacities[CACHE_SLOTS];

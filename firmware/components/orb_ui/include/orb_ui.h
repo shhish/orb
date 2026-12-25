@@ -111,6 +111,8 @@ typedef struct {
      * nearby ones. A short preparation timer admits entering rows before
      * refresh, outside scroll/draw callbacks; nearby rows wait for idle. */
     bool visible_cache;
+    /* Admission owns preparation one row at a time before presentation. */
+    bool deferred;
 } orb_round_list_config_t;
 
 /* Cache direct child rows on black and scale/fade their bitmaps as they scroll
@@ -135,6 +137,13 @@ typedef struct {
  * raster presentation for the complete list, rather than a partial cache. */
 bool orb_round_list_apply(lv_obj_t *list, const orb_round_list_config_t *config);
 void orb_round_list_update(lv_obj_t *list);
+/* Explicit lazy-slot admission during scrolling; preserves existing model
+ * sources and the native/rim throw owner. UI thread, before the next paint. */
+bool orb_round_list_prepare_row(lv_obj_t *list, lv_obj_t *row);
+/* Retained-screen admission: cover the separate composed-row cache as well
+ * as LVGL rasters. One missing visible source per 16 ms; never from DRAW. */
+bool orb_round_list_admit_begin(lv_obj_t *root);
+bool orb_round_list_admit_step(lv_obj_t *root);
 
 /* A continuous non-pointer scroll owner (the rim crown) uses the same cached
  * child damage and SCROLL callbacks as a finger. BEGIN/END bracket the entire
@@ -329,3 +338,5 @@ void orb_glass_set_light(float deg, float amount);
  * keeps the raster caches of what's inside. Uses the translate style.
  */
 void orb_parallax_add(lv_obj_t *obj, float depth, int32_t max_px);
+
+bool orb_round_list_admit_step_now(lv_obj_t *root);

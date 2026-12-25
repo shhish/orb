@@ -13,3 +13,8 @@ orb_notifications_page_t orb_app_notifications_compose(orb_screen_instance_t *in
     orb_notifications_view_t *view, const orb_notifications_view_config_t *config);
 orb_notifications_page_t orb_app_notifications_page(orb_screen_instance_t *instance);
 lv_obj_t *orb_app_notifications_action(orb_screen_instance_t *instance, unsigned action);
+
+typedef struct {
+    orb_notifications_view_t *view;
+    orb_notifications_view_config_t config;
+} orb_app_notifications_model_t;

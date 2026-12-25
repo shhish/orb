@@ -66,6 +66,8 @@ void orb_notification_history_fixture_age(orb_notification_history_t *history, c
     bool known, unsigned age_ms, uint32_t now);
 /* Legacy neighbour previews copy only records/count, retaining their original
  * unmasked presentation. No cleared/undo/selection state or model pointer moves. */
+void orb_notification_history_clone(orb_notification_history_t *destination,
+    const orb_notification_history_t *source);
 void orb_notification_history_clone_preview(orb_notification_history_t *destination,
     const orb_notification_history_t *source);
 orb_notification_arrivals_t orb_notification_history_arrivals(const orb_notification_history_t *history,

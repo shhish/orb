@@ -25,20 +25,6 @@ static void room_actions_event(lv_event_t *e)
     if (orb_home_ui_dragged(v)) return;
     v->sections = true; orb_sound_play(ORB_SOUND_OPEN); orb_home_ui_render(v);
 }
-static void room_event(lv_event_t *e)
-{
-    orb_home_view_t *v = lv_event_get_user_data(e);
-    if (v->fixture || orb_home_ui_dragged(v) || orb_home_view_moving(v)) return;
-    const char *semantic = lv_obj_get_user_data(lv_event_get_current_target_obj(e));
-    if (semantic) orb_home_view_room(v, semantic + strlen("room:"));
-}
-
-static void climate_event(lv_event_t *e)
-{
-    orb_home_view_t *v = lv_event_get_user_data(e);
-    if (v->fixture || orb_home_ui_dragged(v) || orb_home_view_moving(v)) return;
-    orb_home_view_select(v, ORB_HOME_CLIMATE);
-}
 static void room_row_click(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
@@ -154,15 +140,38 @@ void orb_home_room_actions_build(orb_home_view_t *v)
     orb_home_ui_header(v, room_name(v));
     orb_home_ui_text(v->current.page, "Lights, switches & outlets", ORB_TEXT_BODY, false, 233, 170, 320, 2, SECONDARY);
     lv_obj_t *action = orb_home_ui_button(v, "All off", 233, 380, true, room_action_event, 1);
-    if (!orb_home_ui_ready(v->model) || v->model->room_off_pending || v->model->scene_pending)
-        lv_obj_add_state(action, LV_STATE_DISABLED);
+    v->current.room_action = action;
+    v->current.room_status = orb_home_ui_text(v->current.page, "", ORB_TEXT_FOOTNOTE2, false,
+        233, 280, 320, 2, SECONDARY);
+    orb_home_room_actions_refresh(v);
+}
+
+void orb_home_room_actions_refresh(orb_home_view_t *v)
+{
+    if (!v->current.room_action || !v->current.room_status) return;
+    bool disabled = !orb_home_ui_ready(v->model) || v->model->room_off_pending || v->model->scene_pending;
+    if (disabled != lv_obj_has_state(v->current.room_action, LV_STATE_DISABLED)) {
+        if (disabled) { orb_kit_press_cancel(v->current.room_action); lv_obj_add_state(v->current.room_action, LV_STATE_DISABLED); }
+        else lv_obj_remove_state(v->current.room_action, LV_STATE_DISABLED);
+    }
     bool failed = !strcmp(v->model->room_off_id, v->room) && !v->model->room_off_pending && v->model->room_off_failed;
     const char *status = !strcmp(v->model->room_off_id, v->room) ?
         v->model->room_off_pending ? "Turning off…" : failed ? ORB_ICON_WARNING_FILL " Couldn’t turn off some accessories" :
         "All off requested" : "";
-    lv_obj_t *label = orb_home_ui_text(v->current.page, status, ORB_TEXT_FOOTNOTE2, false, 233, 280, 320, 2, failed ? ORB_RED : SECONDARY);
-    orb_home_ui_wait(label, status, &v->wait);
+    lv_obj_t *label = v->current.room_status;
     bool done = !strcmp(v->model->room_off_id, v->room) && !v->model->room_off_pending && !failed;
+    bool changed = strcmp(lv_label_get_text(label), status) != 0;
+    if (!changed && !v->outcome_changed && done == (v->current.outcome != NULL)) {
+        orb_home_ui_wait(label, status, &v->wait);
+        return;
+    }
+    if (changed) lv_label_set_text(label, status);
+    orb_kit_breathe(label, false); /* Retire the old wait before changing its base ink. */
+    lv_color_t colour = failed ? ORB_RED : SECONDARY;
+    if (!lv_color_eq(lv_obj_get_style_text_color(label, 0), colour)) lv_obj_set_style_text_color(label, colour, 0);
+    lv_opa_t opacity = failed ? LV_OPA_COVER : ORB_KIT_SECONDARY_OPA;
+    if (lv_obj_get_style_text_opa(label, 0) != opacity) lv_obj_set_style_text_opa(label, opacity, 0);
+    orb_home_ui_wait(label, status, &v->wait);
     lv_point_t size;
     const lv_font_t *font = lv_obj_get_style_text_font(label, 0);
     lv_text_get_size(&size, status, font, lv_obj_get_style_text_letter_space(label, 0), 0, 320, LV_TEXT_FLAG_NONE);
@@ -291,7 +300,7 @@ void orb_home_room_values_refresh(orb_home_view_t *v)
     }
 }
 
-static bool climate_content(const orb_home_snapshot_t *model)
+bool orb_home_rooms_has_climate(const orb_home_snapshot_t *model)
 {
     for (unsigned i = 0; i < model->accessory_count; i++) {
         const orb_home_accessory_t *a = &model->accessories[i];
@@ -303,7 +312,7 @@ static bool climate_content(const orb_home_snapshot_t *model)
     return false;
 }
 
-static bool scenes_content(const orb_home_snapshot_t *model)
+bool orb_home_rooms_has_scenes(const orb_home_snapshot_t *model)
 {
     for (unsigned i = 0; i < model->scene_count; i++)
         if (!model->scenes[i].contains_unlock) return true;
@@ -316,45 +325,29 @@ uint64_t orb_home_rooms_topology(const orb_home_snapshot_t *model)
     for (unsigned r = 0; r < model->room_count; r++) {
         hash = hash_text(hash_text(hash, model->rooms[r].id), model->rooms[r].name);
     }
-    return hash ^ climate_content(model) ^ ((uint64_t)scenes_content(model) << 1);
+    return hash ^ orb_home_rooms_has_climate(model) ^ ((uint64_t)orb_home_rooms_has_scenes(model) << 1);
 }
-
-enum { ROOMS_LIST_TOP = 66, ROOMS_LIST_BOTTOM = 440, ROOMS_REST_TOP_MIN = 104 };
 
 void orb_home_rooms_summary(orb_home_view_t *v)
 {
     if (!v->current.landing || !v->current.room_list) return;
+    orb_home_summary_prepare(v);
     for (unsigned r = 0; r < v->model->room_count; r++) {
         lv_obj_t *row = v->current.room_rows[r];
         if (!row) continue;
         const char *id = v->model->rooms[r].id;
-        bool pending = v->model->room_off_pending && !strcmp(v->model->room_off_id, id);
-        bool failed = v->failure_active && !strcmp(v->model->error_id, id);
-        unsigned lights = 0; bool mixed = false, has_temp = false; float temp = 0;
-        for (unsigned i = 0; i < v->model->accessory_count; i++) {
-            const orb_home_accessory_t *a = &v->model->accessories[i];
-            if (strcmp(a->room, id)) continue;
-            pending |= a->pending;
-            failed |= v->failure_active && v->model->error[0] && !strcmp(v->model->error_id, a->id);
-            if (orb_home_summary_accessory(a)) {
-                lights += (a->state.present & ORB_HOME_ON) && a->state.on;
-                mixed |= a->kind != ORB_HOME_LIGHT;
-            }
-            if (a->state.present & ORB_HOME_TEMP) { has_temp = true; temp = a->state.temp; }
-        }
-        char state[64];
-        if (failed) snprintf(state, sizeof(state), "%s", orb_home_status_text(ORB_HOME_STATUS_FAILED));
-        else if (pending) snprintf(state, sizeof(state), "%s", orb_home_status_text(ORB_HOME_STATUS_UPDATING));
-        else if (!lights) snprintf(state, sizeof(state), "Off");
-        else snprintf(state, sizeof(state), "%u %s%s on", lights,
-            mixed ? "device" : "light", lights == 1 ? "" : "s");
-        /* HIG §§3/4: the name owns the row. The temperature follows the state,
-         * so a narrow shoulder row shortens this least important word first. */
-        if (has_temp && !failed && !pending) {
-            char temperature[24];
-            orb_home_format_temperature(temperature, sizeof(temperature), temp, v->temperature, false);
-            size_t used = strlen(state);
-            snprintf(state + used, sizeof(state) - used, " · %s", temperature);
+        const home_room_summary_t *summary = &v->summary.rooms[r];
+        const char *state = v->summary.text[r];
+        bool pending = summary->pending, failed = summary->failed;
+        unsigned lights = summary->lights;
+        if (!v->rebuilding && !(v->summary.changed & (1u << r))) {
+            /* A different request in the same room can keep the same word
+             * while changing its wait epoch. Keep that timer authoritative
+             * without reapplying text, colours or prepared row geometry. */
+            if (pending && !failed)
+                orb_kit_row_set_waiting_since(row, ORB_KIT_ROW_TEXT_SUBTITLE, true,
+                    orb_home_room_wait_start(v, id));
+            continue;
         }
         if (v->rebuilding) orb_kit_row_set_live_text(row, ORB_KIT_ROW_TEXT_SUBTITLE, state, "64 devices on · −188°");
         else orb_kit_row_set_live_text_rolling(row, ORB_KIT_ROW_TEXT_SUBTITLE, state, "64 devices on · −188°");
@@ -366,6 +359,7 @@ void orb_home_rooms_summary(orb_home_view_t *v)
         else orb_kit_row_set_live_accent_animated(row, lights ? ORB_KIT_HOME : ORB_GRAY4,
             lights ? lv_color_black() : ORB_LABEL);
     }
+    v->summary.changed = 0;
     if (v->current.climate_value) {
         char temperature[24] = "";
         for (unsigned i = 0; i < v->model->accessory_count; i++) {
@@ -377,85 +371,4 @@ void orb_home_rooms_summary(orb_home_view_t *v)
         }
         orb_kit_row_set_live_value(v->current.climate_value, temperature, ORB_HOME_TEMPERATURE_TEMPLATE);
     }
-}
-
-static lv_obj_t *landing_row(orb_home_view_t *v, lv_obj_t *list, const orb_kit_row_config_t *config,
-                             const char *semantic, lv_event_cb_t event)
-{
-    lv_obj_t *row = orb_kit_row_create(list, config);
-    lv_obj_set_user_data(row, (void *)semantic);
-    lv_obj_set_scroll_on_focus(row, false);
-    if (!v->fixture) {
-        lv_obj_add_event_cb(row, orb_home_ui_guard, LV_EVENT_CLICKED, v);
-        lv_obj_add_event_cb(row, event, LV_EVENT_CLICKED, v);
-    }
-    return row;
-}
-
-void orb_home_rooms_build(orb_home_view_t *v)
-{
-    orb_home_ui_header(v, "Home");
-    if (!orb_home_ui_ready(v->model) || !v->model->room_count) {
-        orb_home_status_t status = orb_home_status_home(v->model);
-        if (status == ORB_HOME_STATUS_OFFLINE)
-            orb_home_ui_state(v, ORB_ICON_DESKTOP, orb_home_status_text(status), "Connect your Mac to load Home.");
-        else if (status == ORB_HOME_STATUS_LOADING) orb_home_ui_state(v, ORB_ICON_HOUSE, orb_home_status_text(status), NULL);
-        else if (status == ORB_HOME_STATUS_UNAVAILABLE)
-            orb_home_ui_state(v, ORB_ICON_HOUSE, orb_home_status_text(status), "Your Mac can't reach Home right now.");
-        else orb_home_ui_state(v, ORB_ICON_HOUSE, "No rooms", "Add rooms in the Home app.");
-        return;
-    }
-    lv_obj_t *list = orb_home_ui_list(v, ROOMS_LIST_TOP, ROOMS_LIST_BOTTOM);
-    lv_obj_set_user_data(list, "rooms:list");
-    v->current.landing = true;
-    for (unsigned i = 0; i < v->model->room_count; i++) {
-        char name[33];
-        snprintf(name, sizeof(name), "%s", v->model->rooms[i].name[0] ? v->model->rooms[i].name : "Unnamed room");
-        for (char *c = name; *c; c++)
-            if ((unsigned char)*c < 0x20 || (unsigned char)*c == 0x7f) *c = ' ';
-        snprintf(v->room_semantic[i], sizeof(v->room_semantic[i]), "room:%s", v->model->rooms[i].id);
-        lv_obj_t *row = landing_row(v, list, &(orb_kit_row_config_t){.title = name,
-            .subtitle = "Off", .glyph = orb_home_room_icon(name), .accent = ORB_GRAY4}, v->room_semantic[i], room_event);
-        /* HIG §§3/4/8: names wrap; prepared live lanes keep a light's state
-         * change from typesetting or restacking any room. */
-        orb_kit_row_show_full_title(row, ORB_TEXT_REGULAR);
-        orb_kit_row_set_live_text(row, ORB_KIT_ROW_TEXT_SUBTITLE, "Off", "64 devices on · −188°");
-        orb_kit_row_set_live_accent(row, ORB_GRAY4, ORB_LABEL);
-        v->current.room_rows[i] = row;
-    }
-    lv_obj_t *last = v->current.room_rows[v->model->room_count - 1];
-    if (climate_content(v->model)) {
-        orb_home_accessory_t identity = {.kind = ORB_HOME_TEMPERATURE};
-        v->current.climate_value = landing_row(v, list, &(orb_kit_row_config_t){.title = "Climate",
-            .value = "", .glyph = orb_home_accessory_icon(&identity), .accent = ORB_KIT_HOME}, "home:climate", climate_event);
-        orb_kit_row_set_live_value(v->current.climate_value, "", ORB_HOME_TEMPERATURE_TEMPLATE);
-        last = v->current.climate_value;
-    }
-    if (scenes_content(v->model))
-        last = landing_row(v, list, &(orb_kit_row_config_t){.title = "Scenes", .glyph = ORB_ICON_SPARKLE,
-            .accent = ORB_KIT_HOME}, "scenes:open", orb_home_pages_scenes_event);
-    /* Every name can reach the equator, including the first and last. HIG
-     * §§3/4: shoulder previews may shorten; the reading position may not. */
-    lv_obj_update_layout(list);
-    lv_obj_t *first = v->current.room_rows[0];
-    int height = lv_obj_get_height(first);
-    int pad = LV_MAX(0, 233 - ROOMS_LIST_TOP - height / 2);
-    lv_obj_set_style_pad_top(list, pad, 0);
-    lv_obj_set_style_pad_bottom(list, LV_MAX(0, ROOMS_LIST_BOTTOM - 233 - lv_obj_get_height(last) / 2), 0);
-    orb_home_ui_list_finish(list, LV_MAX(0, v->rooms_scroll));
-    /* A fresh list rests with the rooms filling the circle from under the
-     * title, three whole rows at default size, rather than one centred row
-     * below an empty band. Rows have their final places only after the kit
-     * has stacked them. */
-    if (v->model->room_count > 1) {
-        int pitch = lv_obj_get_y(v->current.room_rows[1]) - lv_obj_get_y(first);
-        int rest_top = LV_MAX(ROOMS_REST_TOP_MIN, 233 - height / 2 - pitch);
-        v->current.rooms_rest = LV_MAX(0, ROOMS_LIST_TOP + pad - rest_top);
-        if (!v->rooms_scroll) {
-            lv_obj_scroll_to_y(list, v->current.rooms_rest, LV_ANIM_OFF);
-            orb_round_list_update(list);
-            lv_obj_send_event(list, LV_EVENT_SCROLL, NULL);
-        }
-    }
-    orb_home_rooms_summary(v);
 }

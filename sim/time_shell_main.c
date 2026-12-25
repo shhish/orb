@@ -1,3 +1,4 @@
+#include "sim_admission.h"
 /* Stream F: actual shell pointer input + registry lifecycle, with no hub,
  * board, wall-clock dependency, config writes or persisted utility state. */
 #include <stdio.h>
@@ -72,6 +73,7 @@ static void power_press(void)
     event.gesture = ORB_BUTTON_SHORT; event.at_ms = s_now;
     orb_shell_button(s_shell, &event);
 }
+static void ready(void) { CHECK(sim_admission_wait(s_shell, advance)); }
 static lv_obj_t *find(lv_obj_t *root, const char *caption)
 {
     /* Design 2.0 glyph controls keep nonpainting semantic names for discovery.
@@ -106,6 +108,7 @@ static lv_obj_t *find(lv_obj_t *root, const char *caption)
 }
 static void tap(const char *caption, unsigned settle)
 {
+    ready();
     s_tap_scroll = -1;
     lv_obj_t *text = find(lv_display_get_layer_top(s_display), caption);
     if (!text) text = find(orb_shell_root(s_shell), caption);
@@ -121,6 +124,13 @@ static void tap(const char *caption, unsigned settle)
             break;
         }
     }
+    ready();
+    text = find(lv_display_get_layer_top(s_display), caption);
+    if (!text) text = find(orb_shell_root(s_shell), caption);
+    CHECK(text);
+    control = lv_obj_get_parent(text);
+    while (control && !lv_obj_is_clickable(control)) control = lv_obj_get_parent(control);
+    CHECK(control);
     lv_area_t bounds; lv_obj_get_coords(control, &bounds);
     s_input.point = (lv_point_t){(bounds.x1 + bounds.x2) / 2, (bounds.y1 + bounds.y2) / 2};
     s_input.state = LV_INDEV_STATE_PRESSED; lv_indev_read(s_pointer); advance(16);
@@ -260,8 +270,11 @@ int main(int argc, char **argv)
     advance(300); CHECK(orb_apps_active() && !strcmp(orb_apps_active()->id, "time"));
     CHECK(orb_shell_surface(s_shell) == ORB_SHELL_TIME);
     orb_shell_open_metrics(s_shell, &opened);
+    for (unsigned wait = 0; wait < 1000 && opened.active; wait += 16) {
+        advance(16); orb_shell_open_metrics(s_shell, &opened);
+    }
     CHECK(opened.content_ready && !opened.active);
-    CHECK(opened.cache_entries == 3 && opened.cache_bytes == 3u * 466u * 466u * 2u);
+    CHECK(opened.cache_entries == 2 && opened.cache_bytes == 2u * 466u * 466u * 2u);
     CHECK(orb_nav_admission_last().sequence == admission.sequence);
     CHECK(find(orb_shell_root(s_shell), "Start") != NULL);
     CHECK(find(orb_shell_root(s_shell), ORB_ICON_CHEVRON_LEFT) == NULL);
@@ -275,7 +288,7 @@ int main(int argc, char **argv)
     int64_t delta = snapshot().timer_duration_us - before;
     CHECK(delta >= 6 * 60000000LL && delta <= 8 * 60000000LL);
     crown_release();
-    CHECK(orb_time_timer_set(120)); advance(260);
+    CHECK(orb_time_timer_set(120)); advance(260); ready();
     tap("00", 16); /* Select the visible seconds field without changing it. */
     before = snapshot().timer_duration_us;
     crown_quarter(); delta = snapshot().timer_duration_us - before;
@@ -299,7 +312,7 @@ int main(int argc, char **argv)
     before = snapshot().timer_duration_us;
     CHECK(orb_shell_twist(s_shell, 1)); advance(300);
     CHECK(snapshot().timer_duration_us - before == 1000000);
-    CHECK(orb_time_timer_set(120)); advance(260); tap("Start", 400);
+    CHECK(orb_time_timer_set(120)); advance(260); ready(); tap("Start", 400);
     CHECK(snapshot().timer_state == ORB_TIME_RUNNING); advance(800); equivalent_full_refresh(); shot("03-time-running");
     sim_display_take_changed();
     unsigned redraws = 0;

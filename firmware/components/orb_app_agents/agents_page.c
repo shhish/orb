@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 /* Existing reading/list compositions, with screen-owned value anchors. */
 #include "agents_internal.h"
 
@@ -123,11 +125,15 @@ static void idle_footer(agents_state_t *w)
 
 void agents_idle(agents_state_t *w)
 {
-    agents_chrome_clear(w);
-    w->heading = orb_kit_rim_title_create(w->page, "Idle sessions", ORB_KIT_SECONDARY);
-    w->list = orb_kit_list_page(w->page, &(orb_kit_list_page_config_t){.top = 88, .height = 340});
-    lv_obj_set_style_pad_top(w->list, ORB_KIT_LIST_INSET, 0);
-    w->curved = true;
+    ORB_ADMISSION_UNIT(w->surface, "agents.idle");
+    orb_build_plan_t *plan = orb_screen_build_plan(w->instance);
+    ORB_BUILD_PART(plan) {
+        agents_chrome_clear(w);
+        w->heading = orb_kit_rim_title_create_lazy(w->page, "Idle sessions", ORB_KIT_SECONDARY);
+        w->list = orb_kit_list_page(w->page, &(orb_kit_list_page_config_t){.top = 88, .height = 340});
+        lv_obj_set_style_pad_top(w->list, ORB_KIT_LIST_INSET, 0);
+        w->curved = true;
+    }
     unsigned count = 0;
     if (w->idle) for (unsigned i = 0; i < w->idle->count; i++) {
         const orb_session_t *session = &w->idle->sessions[i];
@@ -135,13 +141,13 @@ void agents_idle(agents_state_t *w)
         char detail[128];
         snprintf(detail, sizeof(detail), "%s · %s", agents_ready(w) ? session->project : "Last known",
             agents_state_text(session->state));
-        agents_row(w, session->title, detail, session->agent, ACT_IDLE_SESSION + i);
+        ORB_BUILD_PART(plan) { agents_row(w, session->title, detail, session->agent, ACT_IDLE_SESSION + i); }
         count++;
     }
-    if (!w->idle || w->idle->cursor[0] || w->idle->error[0] || w->idle->pending) idle_footer(w);
-    else if (!count) idle_more(w, "No idle sessions", "", ORB_ICON_TERMINAL, 0);
-    lv_obj_set_style_pad_bottom(w->list, 120, 0);
-    orb_kit_list_apply(w->list);
-    orb_kit_scroll_arc_attach(w->list);
+    ORB_BUILD_PART(plan) {
+        if (!w->idle || w->idle->cursor[0] || w->idle->error[0] || w->idle->pending) idle_footer(w);
+        else if (!count) idle_more(w, "No idle sessions", "", ORB_ICON_TERMINAL, 0);
+    }
+    if (!orb_screen_kit_finish(plan, w->list, w->heading, 120)) return;
     agents_reading_restore(w, w->list, ORB_SHELL_IDLE_SESSIONS, "idle-sessions");
 }

@@ -1,3 +1,4 @@
+#include "../../include/lvgl/core/lv_refr_profile.h"
 /**
  * @file lv_obj_event.c
  *
@@ -76,7 +77,13 @@ lv_result_t lv_obj_send_event(lv_obj_t * obj, lv_event_code_t event_code, void *
     uint64_t profile_started = profile_draw ? lv_draw_sw_profile_stage_begin() : 0;
 #endif
     /*Send the event*/
+#if defined(CONFIG_ORB_REFRESH_PROFILE) && CONFIG_ORB_REFRESH_PROFILE
+    uint64_t refr_started = (event_code == LV_EVENT_DRAW_MAIN || event_code == LV_EVENT_DRAW_POST) ? lv_refr_profile_start() : 0;
+#endif
     lv_result_t res = event_send_core(&e);
+#if defined(CONFIG_ORB_REFRESH_PROFILE) && CONFIG_ORB_REFRESH_PROFILE
+    lv_refr_profile_draw_event(obj, refr_started);
+#endif
 #if defined(CONFIG_ORB_DISPLAY_DRAW_PROFILE) && CONFIG_ORB_DISPLAY_DRAW_PROFILE
     if(profile_draw) lv_draw_sw_profile_stage_end(LV_DRAW_SW_PROFILE_DRAW_EVENTS, profile_started, 0);
 #endif
@@ -447,6 +454,7 @@ static bool event_is_bubbled(lv_event_t * e)
         case LV_EVENT_SIZE_CHANGED:
         case LV_EVENT_STYLE_CHANGED:
         case LV_EVENT_GET_SELF_SIZE:
+        case LV_EVENT_GET_RECLAIM_SIZE:
             return false;
         default:
             return true;
@@ -479,6 +487,7 @@ static bool event_is_trickled(lv_event_t * e)
         case LV_EVENT_SIZE_CHANGED:
         case LV_EVENT_STYLE_CHANGED:
         case LV_EVENT_GET_SELF_SIZE:
+        case LV_EVENT_GET_RECLAIM_SIZE:
             return false;
         default:
             return true;

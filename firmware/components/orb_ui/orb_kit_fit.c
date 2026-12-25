@@ -85,6 +85,7 @@ static void hero_fonts(lv_observer_t *observer, lv_subject_t *subject)
 
 static void hero_event(lv_event_t *event)
 {
+    if (lv_event_reclaim(event, sizeof(kit_hero_t))) return;
     if (lv_event_get_code(event) == LV_EVENT_DELETE) orb_ui_free(lv_event_get_user_data(event));
 }
 
@@ -99,7 +100,7 @@ bool orb_kit_hero_fit(lv_obj_t *label, const char *text, int32_t width,
         if (!hero) return false;
         memset(hero, 0, sizeof(*hero));
         hero->label = label;
-        if (!lv_obj_add_event_cb(label, hero_event, LV_EVENT_DELETE, hero)) {
+        if (!lv_obj_add_event_cb(label, hero_event, LV_EVENT_ALL, hero)) {
             orb_ui_free(hero);
             return false;
         }

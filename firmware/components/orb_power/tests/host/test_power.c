@@ -203,17 +203,40 @@ static void imu_face_down(void)
     orb_power_init(&power, 0);
     samples(&power, 0, 250, 0, 0, -1); CHECK(!snap(&power).face_down);
     samples(&power, 300, 300, 0, 0, -1); CHECK(snap(&power).face_down && snap(&power).silent && !snap(&power).panel_on);
-    CHECK(!orb_power_wake(&power, ORB_POWER_WAKE_TOUCH, 301).accepted);
-    CHECK(!orb_power_wake(&power, ORB_POWER_WAKE_PWR, 302).accepted);
+    orb_power_input_result_t wake = orb_power_wake(&power, ORB_POWER_WAKE_TOUCH, 301);
+    CHECK(wake.accepted && wake.consume_input);
+    tick(&power, 302); CHECK(snap(&power).state == ORB_POWER_ACTIVE);
+    CHECK(orb_power_request_sleep(&power, 302));
+    wake = orb_power_wake(&power, ORB_POWER_WAKE_PWR, 302);
+    CHECK(wake.accepted && wake.consume_input);
     CHECK(!orb_power_wake(&power, ORB_POWER_WAKE_ATTENTION, 303).accepted);
     CHECK(!orb_power_imu_sample(&power, NAN, 0, 1, 350)); CHECK(snap(&power).face_down);
     samples(&power, 400, 650, 0, 0, 1); CHECK(snap(&power).face_down);
-    samples(&power, 700, 700, 0, 0, 1); CHECK(!snap(&power).face_down && !snap(&power).silent && snap(&power).state == ORB_POWER_SLEEP);
+    samples(&power, 700, 700, 0, 0, 1); CHECK(!snap(&power).face_down && !snap(&power).silent && snap(&power).state == ORB_POWER_ACTIVE);
     orb_power_preferences_t prefs = orb_power_default_preferences(); prefs.motion_wake = false;
     CHECK(orb_power_set_preferences(&power, &prefs, 700));
     samples(&power, 750, 2000, 0, 0, -1); CHECK(snap(&power).face_down);
     samples(&power, 2050, 3000, 0.714143f, 0, -0.7f); CHECK(snap(&power).face_down);
     samples(&power, 3050, 4200, 0.866025f, 0, -0.5f); CHECK(!snap(&power).face_down);
+}
+static void face_down_manual_deadline(void)
+{
+    orb_power_controller_t power;
+    orb_power_init(&power, 0);
+    samples(&power, 0, 300, 0, 0, -1);
+    CHECK(orb_power_wake(&power, ORB_POWER_WAKE_PWR, 301).accepted);
+    CHECK(!orb_power_wake(&power, ORB_POWER_WAKE_PICKUP, 302).accepted);
+    CHECK(!orb_power_wake(&power, ORB_POWER_WAKE_ATTENTION, 303).accepted);
+    CHECK(orb_power_set_inhibitors(&power, ORB_POWER_INHIBIT_APP, 400));
+    tick(&power, 5000); CHECK(snap(&power).panel_on);
+    CHECK(snap(&power).next_deadline_ms <= 10301);
+    tick(&power, 10300); CHECK(snap(&power).panel_on);
+    tick(&power, 10301); CHECK(!snap(&power).panel_on);
+    CHECK(orb_power_wake(&power, ORB_POWER_WAKE_TOUCH, 10302).consume_input);
+    tick(&power, 10303); CHECK(snap(&power).panel_on);
+    CHECK(orb_power_note_activity(&power, 20000));
+    tick(&power, 20302); CHECK(snap(&power).panel_on);
+    tick(&power, 30000); CHECK(!snap(&power).panel_on);
 }
 static void imu_pickup_and_rearm(void)
 {
@@ -506,7 +529,7 @@ static void immediate_dark_handoff(void)
 int main(void)
 {
     CASE(idle_boundaries); CASE(delayed_and_stale); CASE(wakes_and_bursts);
-    CASE(preferences_and_motion); CASE(quiet_deadlines); CASE(always_on_brightness); CASE(battery_and_charge); CASE(imu_face_down);
+    CASE(preferences_and_motion); CASE(quiet_deadlines); CASE(always_on_brightness); CASE(battery_and_charge); CASE(imu_face_down); CASE(face_down_manual_deadline);
     CASE(imu_pickup_and_rearm); CASE(imu_reject_noise); CASE(inhibitors);
     CASE(dma_does_not_renew_idle); CASE(frame_cadence); CASE(board_adapter); CASE(explicit_display_sleep); CASE(copied_snapshot_adapter);
     CASE(lit_frame_handoff); CASE(reveal_at_lower_brightness); CASE(immediate_dark_handoff);

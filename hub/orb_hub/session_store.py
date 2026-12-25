@@ -1,6 +1,7 @@
 """Session domain state and durability; no provider or delivery dependencies."""
 
 import asyncio
+import copy
 import hashlib
 import json
 import sqlite3
@@ -28,6 +29,7 @@ class SessionStore:
                 source TEXT NOT NULL DEFAULT 'dot'
             );
             CREATE TABLE IF NOT EXISTS device_prefs (device TEXT PRIMARY KEY, content TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS device_rooms (device TEXT PRIMARY KEY, room TEXT NOT NULL);
         """)
         if "source" not in {row["name"] for row in self.db.execute("PRAGMA table_info(session_cards)")}:
             # Old unbound MCP cards cannot be attributed from their display
@@ -57,11 +59,15 @@ class SessionStore:
         self.usage = {"windows": [], "unknown": ["claude", "codex"]}
         self.device_connected = lambda target, device_id: None
         self.preference_updates = {}
+        self._prefs_cache = {}
         self.mutation_lock = asyncio.Lock()
         self.path = path
         self.closed = False
 
     def _saved_prefs(self, device_id):
+        cached = self._prefs_cache.get(device_id)
+        if cached is not None:
+            return copy.deepcopy(cached)
         row = self.db.execute("SELECT content FROM device_prefs WHERE device=?", (device_id,)).fetchone()
         prefs = json.loads(row[0]) if row else {"sources": dict.fromkeys(SOURCES, True), "idle_minutes": 10}
         units = prefs.get("units", {})
@@ -71,6 +77,7 @@ class SessionStore:
         if units.get("source") == "auto":
             temperature = "auto"
         prefs["units"] = {"temperature": temperature}
+        self._prefs_cache[device_id] = copy.deepcopy(prefs)
         return prefs
 
     def get_prefs(self, device_id):
@@ -81,6 +88,13 @@ class SessionStore:
             "source": "auto" if temperature == "auto" else "owner",
         }
         return prefs
+
+    def get_room(self, device_id):
+        row = self.db.execute("SELECT room FROM device_rooms WHERE device=?", (device_id,)).fetchone()
+        return row[0] if row else None
+
+    async def set_room(self, device_id, room):
+        await self.write("INSERT OR REPLACE INTO device_rooms VALUES (?,?)", (device_id, room))
 
     def selection(self, device_id):
         prefs = self.get_prefs(device_id)
@@ -273,6 +287,7 @@ class SessionStore:
             models.fields(patch["units"], {"temperature"}, {"temperature"})
             prefs["units"] = {"temperature": models.one_of(patch["units"]["temperature"], {"auto", "F", "C"})}
         await self.write("INSERT OR REPLACE INTO device_prefs VALUES (?,?)", (device_id, encoded(prefs)))
+        self._prefs_cache.pop(device_id, None)
         return self.get_prefs(device_id)
 
     def refresh_temperature(self, temperature):

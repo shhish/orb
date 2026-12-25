@@ -6,6 +6,7 @@ can contain provider text, device tokens or owner paths.
 
 import asyncio
 import logging
+import traceback
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -34,7 +35,9 @@ class LifecycleSupervisor:
     def _failed(self, name: str, error: BaseException) -> None:
         previous = self._failures.get(name, {})
         self._failures[name] = {"type": type(error).__name__, "count": previous.get("count", 0) + 1}
-        log.error("%s worker %s failed (%s)", self.owner, name, type(error).__name__)
+        frames = traceback.extract_tb(error.__traceback__)
+        tb = "".join(f'  File "{f.filename}", line {f.lineno}, in {f.name}\n' for f in frames)
+        log.error("%s worker %s failed (%s):\n%s%s", self.owner, name, type(error).__name__, tb, type(error).__name__)
 
     def spawn(
         self, operation: Coroutine[Any, Any, Any], *, name: str, expected_errors: tuple[type[Exception], ...] = ()
@@ -55,22 +58,34 @@ class LifecycleSupervisor:
         task.add_done_callback(finished)
         return task
 
-    def run(self, factory: Callable, *, name: str, restarts: int = 2, delay: float = 0.05) -> asyncio.Task:
+    def run(
+        self,
+        factory: Callable,
+        *,
+        name: str,
+        restarts: int | None = None,
+        delay: float = 0.05,
+        max_delay: float = 60.0,
+    ) -> asyncio.Task:
         """Restart read-only/reconciling workers only; commands never use this."""
-        if restarts < 0 or delay < 0:
+        if (restarts is not None and restarts < 0) or delay < 0:
             raise ValueError("Invalid recovery budget")
 
         async def worker():
-            for attempt in range(restarts + 1):
+            attempt = 0
+            backoff = delay
+            while restarts is None or attempt <= restarts:
                 try:
                     return await factory()
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:  # noqa: BLE001 - lifecycle boundary records sanitized failure types.
                     self._failed(name, error)
-                    if attempt == restarts:
+                    if restarts is not None and attempt >= restarts:
                         return None
-                    await asyncio.sleep(delay * (attempt + 1))
+                    await asyncio.sleep(backoff)
+                    attempt += 1
+                    backoff = min(backoff * 2 if backoff > 0 else (delay or 0.05), max_delay)
 
         return self.spawn(worker(), name=name)
 

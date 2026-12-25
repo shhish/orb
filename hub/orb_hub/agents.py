@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 import os
 import secrets
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 HOOK_TOKEN_PLACEHOLDER = "REPLACE_WITH_PRIVATE_ORB_HOOK_TOKEN"
 DEFAULT_HOOKS_PORT = 8447
 MAX_SESSIONS = 24
+_WIRE_STATE = {"working": "busy", "needs_approval": "waiting", "waiting_input": "waiting"}
 
 
 def _clip(value: object, maximum: int) -> str:
@@ -96,6 +98,7 @@ class AgentsBridge:
         self.data_dir = Path(data_dir)
         self.hooks_port = hooks_port
         self.poll_interval = poll_interval
+        self._poll_active = False
         self.manager = manager
         self.enable_codex_queue = enable_codex_queue
         self.claude_usage = claude_usage
@@ -113,10 +116,37 @@ class AgentsBridge:
         self._started = False
         self._closed = False
         self._last_error: str | None = None
+        self.on_job_state = None
 
     @property
     def token_file(self) -> Path:
         return self.data_dir / "agents" / "hook.token"
+
+    @property
+    def unattended_file(self) -> Path:
+        return self.data_dir / "agents" / "unattended.json"
+
+    def unattended_claude(self) -> bool:
+        """Whether the owner lets Claude work with nobody there to approve steps.
+
+        Off unless the owner has written {"claude": "auto"} to this private file. The hub
+        only reads it, on every start, so switching it needs no restart.
+        """
+        try:
+            descriptor = os.open(self.unattended_file, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                    return False
+                value = json.loads(stream.read(1024))
+        except (OSError, ValueError):
+            return False
+        return isinstance(value, dict) and value.get("claude") == "auto"
+
+    def set_poll_active(self, active: bool) -> None:
+        self._poll_active = active
+        if self.manager is not None:
+            self.manager.set_poll_active(active)
 
     async def start(self) -> None:
         if self._closed:
@@ -129,13 +159,20 @@ class AgentsBridge:
         self.manager = self.manager or AgentManager(
             poll_interval=self.poll_interval, enable_codex_queue=self.enable_codex_queue, task_owner=self.supervisor
         )
+        self.manager.set_poll_active(self._poll_active)
         if hasattr(self.manager, "bind_task_owner"):
             self.manager.bind_task_owner(self.supervisor)
         from orb_hub.agent_data import AgentData
 
         self._data = AgentData(self.manager, self.data_dir)
         secret = self._hooks_secret or await asyncio.to_thread(_load_secret, self.token_file.parent)
-        self.hooks = HookServer(self.manager.store, secret, port=self.hooks_port, task_owner=self.supervisor)
+        self.hooks = HookServer(
+            self.manager.store,
+            secret,
+            port=self.hooks_port,
+            on_discovery_event=self.manager.wake_claude_discovery,
+            task_owner=self.supervisor,
+        )
         try:
             await self.hooks.__aenter__()
             self.hooks_port = self.hooks.port
@@ -212,9 +249,7 @@ class AgentsBridge:
             "agent": value.kind,
             "title": _clip(value.title, 64),
             "project": _clip(Path(value.cwd).name, 32),
-            "state": {"working": "busy", "needs_approval": "waiting", "waiting_input": "waiting"}.get(
-                value.state, value.state
-            ),
+            "state": _WIRE_STATE.get(value.state, value.state),
             "reason": _clip(value.waiting_for, 64),
             "summary": _clip(value.last_assistant_message, 160),
             "updated": value.updated_at.timestamp(),
@@ -255,6 +290,10 @@ class AgentsBridge:
             pending_requests = {request.request_id: request for request in approvals}
             pending_sessions = {request.session_id for request in approvals}
             source = self.manager.store.sessions()
+            if self.on_job_state:
+                for value in source:
+                    if value.origin == "hub-started":
+                        self.on_job_state(session_id(value.id), self._job_state(value))
             if self._pending_starts:
                 # Preserve current metadata while the start caller owns an
                 # unassigned reserved slot. New provider events wait until its
@@ -312,6 +351,17 @@ class AgentsBridge:
                 if request.session_id in self._published and request.request_id not in self._approval_cards:
                     await self._approval(request)
             self._last_error = None
+
+    @staticmethod
+    def _job_state(value: Session) -> str:
+        return value.first_turn_outcome or _WIRE_STATE.get(value.state, value.state)
+
+    def job_state(self, wire_id: str) -> str | None:
+        # A short first turn can finish before start_session returns.
+        value = self.manager.store.get(wire_id)
+        if value is None:
+            value = next((item for item in self.manager.store.sessions() if session_id(item.id) == wire_id), None)
+        return self._job_state(value) if value is not None else None
 
     async def _approval(self, request: ApprovalRequest) -> None:
         # RPC IDs may be reused after resolution. This published card belongs
@@ -422,19 +472,32 @@ class AgentsBridge:
             return
         self._waiting_cards[value.id] = (fingerprint, card_id)
 
-    async def start_session(self, kind: str, cwd: str, prompt: str, model: str | None = None) -> dict:
+    async def start_session(
+        self, kind: str, cwd: str, prompt: str, model: str | None = None, *, unattended: bool = False
+    ) -> dict:
         from orb_agents import AgentError
 
+        if unattended and not await asyncio.to_thread(self.unattended_claude):
+            raise LinkError("unsupported", "Unattended sessions are switched off")
         async with self._start_lock:
             if not self._started or self._closed:
                 raise LinkError("unsupported", "Agent integration is not running")
             # Reserve before process/thread creation. Another provider cannot
             # fill this slot while its startup performs asynchronous I/O.
-            reservation = self.sessions.reserve_session_slot()
+            try:
+                reservation = self.sessions.reserve_session_slot()
+            except LinkError as exc:
+                # Every slot can be held by sessions the hub only observes (old
+                # desktop sessions). A start the owner asked for outranks the
+                # oldest idle one, exactly as reconcile ranks them afterwards.
+                if exc.code != "busy" or self._pending_starts or not await self._make_room():
+                    raise
+                reservation = self.sessions.reserve_session_slot()
             self._pending_starts += 1
             try:
                 try:
-                    value = await self.manager.start(kind, cwd, prompt, model)
+                    options = {"unattended": True} if unattended else {}
+                    value = await self.manager.start(kind, cwd, prompt, model, **options)
                 except AgentError as exc:
                     code = exc.code if exc.code in {"unsupported", "not_found", "bad_request"} else "internal"
                     raise LinkError(code, "Agent session could not be started") from None
@@ -453,6 +516,89 @@ class AgentsBridge:
                 self.sessions.release_session_slot(reservation)
             await self.reconcile()
             return self._session(self.manager.store.get(value.id) or value)
+
+    async def _make_room(self) -> bool:
+        """Unpublish the least recently updated idle session the hub does not own."""
+        async with self._lock:
+            candidates = []
+            for native_id in self._published:
+                value = self.manager.store.get(native_id)
+                if value is None or self._owned(value):
+                    continue
+                if value.state in {"working", "needs_approval", "waiting_input"}:
+                    continue
+                candidates.append((value.updated_at, native_id))
+            if not candidates:
+                return False
+            _, native_id = min(candidates)
+            self.sessions.unregister_message_handler(session_id(native_id))
+            await self.sessions.remove_session(session_id(native_id))
+            self._published.discard(native_id)
+            return True
+
+    async def send_message(self, wire_id: str, text: str) -> dict:
+        """Local control clients (the Server app via cortex) message a hub-owned session.
+
+        Same delivery path and limits as an Orb device reply; desktop and CLI sessions stay read-only.
+        """
+        if not isinstance(wire_id, str) or not isinstance(text, str) or not text.strip() or len(text) > 8192:
+            raise LinkError("bad_request", "Message must name a session and contain 1 to 8192 characters")
+        native = next((value for value in self._published if session_id(value) == wire_id), None)
+        if native is None:
+            raise LinkError("not_found", "No such agent session")
+        return await self._message_handler(native)("control", text)
+
+    def pending_approvals(self) -> list[dict]:
+        """Permission prompts from agent sessions, for local control clients (the Server app)."""
+        if self.manager is None:
+            return []
+        result = []
+        for request in self.manager.pending_approvals():
+            if request.scope not in {"operation", "turn"}:
+                continue
+            value = self.manager.store.get(request.session_id)
+            result.append(
+                {
+                    "id": request.request_id,
+                    "session": session_id(request.session_id),
+                    "agent": value.kind if value else request.session_id.split(":", 1)[0],
+                    "session_title": _clip(value.title, 64) if value else "",
+                    "tool": _clip(request.tool, 64),
+                    "summary": _clip(request.summary, 200),
+                    "scope": request.scope,
+                    "created": request.created_at.timestamp(),
+                    "expires": request.expires_at.timestamp() if request.expires_at else None,
+                }
+            )
+        return result
+
+    async def answer_approval(self, request_id: str, decision: str) -> dict:
+        """Allow or deny one pending permission prompt, as an Orb card answer would."""
+        from orb_agents import AgentError
+
+        if decision not in {"allow", "deny"} or not isinstance(request_id, str):
+            raise LinkError("bad_request", "Unknown permission decision")
+        if self.manager is None:
+            raise LinkError("unsupported", "Agent integration is not running")
+        request = next((item for item in self.manager.pending_approvals() if item.request_id == request_id), None)
+        if request is None:
+            raise LinkError("expired", "Permission request is no longer pending")
+        if request.scope not in {"operation", "turn"}:
+            raise LinkError("unsupported", "Review this permission in the agent application")
+        try:
+            await self.manager.approve(request.request_id, decision, expected_request=request)
+        except AgentError as exc:
+            if exc.code == "delivery_failed":
+                raise LinkError("internal", "Permission response could not be delivered") from None
+            raise LinkError("expired", "Permission request is no longer pending") from None
+        await self.reconcile()
+        return {"status": "allowed" if decision == "allow" else "denied"}
+
+    def usage(self) -> dict:
+        """The same account usage snapshot Orb devices receive."""
+        if self._data is None:
+            return {}
+        return self._data.usage.snapshot()
 
     async def status(self) -> dict:
         return {

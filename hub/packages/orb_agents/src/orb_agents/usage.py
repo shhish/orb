@@ -31,6 +31,10 @@ CLAUDE_USAGE_FILENAME = "claude-usage.json"
 CLAUDE_STATUSLINE_SOURCE = "statusline"
 CLAUDE_USAGE_SOURCE = "usage"
 CLAUDE_USAGE_INTERVAL = 5 * 60
+# Read the numbers without becoming a session: no hooks, plugins or MCP servers,
+# and no transcript. A plain `claude -p /usage` left 7,000 transcripts and ran
+# every SessionStart and SessionEnd hook every five minutes.
+CLAUDE_USAGE_ARGS = ("-p", "/usage", "--safe-mode", "--no-session-persistence")
 CLAUDE_USAGE_TIMEOUT = 30
 CLAUDE_USAGE_MAX_BACKOFF = 60 * 60
 MAX_CLAUDE_USAGE_BYTES = 128 * 1024
@@ -562,8 +566,7 @@ async def poll_claude_usage(
     try:
         process = await asyncio.create_subprocess_exec(
             str(executable),
-            "-p",
-            "/usage",
+            *CLAUDE_USAGE_ARGS,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,

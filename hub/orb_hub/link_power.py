@@ -125,6 +125,7 @@ class PowerDelivery:
         self._snapshot_ids = set()
         self.have_sessions = False
         self.replay_cards = False
+        self._deferred_snapshot = False
 
     @property
     def background(self):
@@ -159,12 +160,33 @@ class PowerDelivery:
         return True
 
     def defer(self, method, params):
+        interest = getattr(self.link, "interest", None)
+        if (
+            method == "sessions.snapshot"
+            and params.get("urgent")
+            and interest is not None
+            and interest.streams is not None
+        ):
+            if params.get("reset"):
+                # Urgent context supersedes older deferred session state. It
+                # must not overwrite this baseline again on the next wake.
+                self.pending.groups = OrderedDict(
+                    (key, group)
+                    for key, group in self.pending.groups.items()
+                    if key[0] not in {"sessions.snapshot", "session.update", "session.remove", "agent.stream"}
+                )
+                self._deferred_snapshot = False
+            return False
         # Cards require an initialized firmware session model. The first
         # complete baseline is part of hello, before queued attention cards.
         if method == "sessions.snapshot" and not self.have_sessions:
             return False
+        if method == "home.snapshot" and "room" in self.link.caps:
+            return False  # Do not defer the alias baseline behind room.state.
         if not self.background or method not in QUIET_EVENTS:
             return False
+        if method == "sessions.snapshot":
+            self._deferred_snapshot = True
         try:
             self.pending.put(method, params)
         except ConnectionError:
@@ -188,6 +210,9 @@ class PowerDelivery:
             if now - self.last_flush < BACKGROUND_SECONDS:
                 return
             self.last_flush = now
+            interest = getattr(self.link, "interest", None)
+            if interest is not None and interest.streams is not None and interest.background:
+                return  # Latest provider state is replayed on interest entry.
             events = self.pending.take_batch()
             if events:
                 await self.send(envelope.event("power.batch", {"events": events}))
@@ -219,7 +244,7 @@ class PowerDelivery:
         Provider progress can replace hundreds of retained values. Wire seq
         counts delivered replacements, so deliberate coalescing is not a gap.
         """
-        if obj.get("t") != "evt" or "power_hint" not in self.link.caps:
+        if obj.get("t") != "evt" or not {"power_hint", "interest_v1"} & self.link.caps:
             return obj
         events = obj["p"]["events"] if obj["m"] == "power.batch" else [{"m": obj["m"], "p": obj["p"]}]
         blocked = {event["m"] for event in events if event["m"] in SNAPSHOTS and not allowed(event["m"], event["p"])}
@@ -233,7 +258,9 @@ class PowerDelivery:
                     self._snapshot_ids.clear()
                 self._snapshot_ids.update(s["id"] for s in params["sessions"])
                 if not params.get("more"):
-                    self.replay_cards = self.have_sessions
+                    if self._deferred_snapshot:
+                        self.replay_cards = self.have_sessions
+                        self._deferred_snapshot = False
                     self.have_sessions = True
                     self._stream_seq = {
                         key: value for key, value in self._stream_seq.items() if key in self._snapshot_ids

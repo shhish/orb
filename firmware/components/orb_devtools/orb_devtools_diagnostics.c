@@ -13,9 +13,12 @@
 #include "orb_memory.h"
 #include "orb_model.h"
 #include "orb_ui.h"
+#include "orb_nav_compositor.h"
+#include "orb_glass_cache.h"
 
 typedef struct {
     orb_glass_build_stats_t masks;
+    orb_glass_cache_stats_t mask_cache;
     orb_display_counters_t display;
 } heap_detail_t;
 
@@ -37,13 +40,19 @@ void orb_devtools_heap_detail(orb_devtools_report_fn report)
     orb_glass_build_stats_t *masks = &detail->masks;
     lv_lock();
     orb_glass_build_stats(masks);
+    orb_nav_compositor_warm_report(report);
+    orb_glass_cache_stats(&detail->mask_cache);
     lv_unlock();
-    report("@@ORBDEV MASKS builds=%lu failures=%lu entries=%lu bytes=%u peak=%u budget=%u max_build_us=%llu circle_max_us=%llu fallback_draws=%lu\n",
+    report("@@ORBDEV MASKS builds=%lu failures=%lu entries=%lu bytes=%u peak=%u budget=%u max_build_us=%llu circle_max_us=%llu fallback_draws=%lu hits=%lu misses=%lu evictions=%lu deferrals=%lu cancellations=%lu pending=%lu pinned=%lu worst_slice_us=%llu\n",
            (unsigned long)masks->builds, (unsigned long)masks->failures,
            (unsigned long)masks->entries, (unsigned)masks->bytes,
-           (unsigned)masks->peak_bytes, 640u * 1024u,
+           (unsigned)masks->peak_bytes, (unsigned)detail->mask_cache.budget_bytes,
            (unsigned long long)masks->max_build_us, (unsigned long long)masks->circle_max_us,
-           (unsigned long)masks->fallback_draws);
+           (unsigned long)masks->fallback_draws,
+           (unsigned long)detail->mask_cache.hits, (unsigned long)detail->mask_cache.misses,
+           (unsigned long)detail->mask_cache.evictions, (unsigned long)detail->mask_cache.deferrals,
+           (unsigned long)detail->mask_cache.cancellations, (unsigned long)detail->mask_cache.pending,
+           (unsigned long)detail->mask_cache.pinned, (unsigned long long)detail->mask_cache.worst_slice_us);
     orb_display_counters_t *display = &detail->display;
     orb_display_counters(display);
     report("@@ORBDEV DISPLAY pipeline=%d frames=%llu bands=%llu copied=%llu dropped=%llu errors=%llu failed_frames=%llu last_error=%ld\n",

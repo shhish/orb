@@ -11,7 +11,7 @@ void orb_settings_list_page_begin(lv_obj_t *root, const char *title, orb_setting
     /* A plain wrapper must add neither ink nor an extra semantic control. */
     lv_obj_set_clickable(root, false);
     lv_obj_set_event_bubble(root, true);
-    page->heading = orb_kit_rim_title_create(root, title, ORB_KIT_SECONDARY);
+    page->heading = orb_kit_rim_title_create_lazy(root, title, ORB_KIT_SECONDARY);
     lv_obj_update_layout(root);
     page->list = orb_kit_list_page(root,
         &(orb_kit_list_page_config_t){.top = 88, .height = 360, .pad_bottom = 24, .reading = true});
@@ -32,6 +32,7 @@ lv_obj_t *orb_settings_list_page_status(lv_obj_t *root, lv_obj_t *list, const ch
 void orb_settings_list_page_end(const orb_settings_list_page_t *page)
 {
     orb_kit_list_page_finish(page->list, 120);
+    while (!orb_kit_rim_prepare_step(page->heading)) {}
     lv_obj_move_foreground(page->heading);
 }
 

@@ -25,3 +25,7 @@ orb_game_kind_t orb_app_play_selected(const orb_screen_instance_t *instance);
 void orb_app_play_select(orb_screen_instance_t *instance, int delta);
 bool orb_app_play_selection_changed(orb_screen_instance_t *instance);
 void orb_app_play_rotary_finish(orb_screen_instance_t *instance, bool commit);
+bool orb_app_play_set_selected(orb_screen_instance_t *instance, orb_game_kind_t kind);
+bool orb_app_play_activate(orb_screen_instance_t *instance);
+bool orb_app_play_select_current(orb_game_kind_t kind);
+bool orb_app_play_activate_current(void);

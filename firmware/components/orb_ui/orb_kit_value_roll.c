@@ -52,16 +52,70 @@ void orb_kit_value_roll_prepare(lv_obj_t *label)
     orb_kit_motion_prepare(label);
 }
 
+/* Damage remains in label coordinates so LVGL applies ancestor transforms and
+ * clipping, including scaled gallery artwork. The full line height contains
+ * both travelling poses; horizontal damage is the union of the changed ink. */
+static void roll_invalidate(kit_roll_t *roll)
+{
+    /* A transformed preview is a single resampled image. LVGL inverse-clips
+     * that source to each damaged band; changing the source extent changes
+     * its rounding phase. Preserve its legacy whole-source damage until the
+     * renderer can retain a fixed sampling origin. Native Face clocks have
+     * no transform and use only changed digit columns below. */
+    for (lv_obj_t *object = roll->label; object; object = lv_obj_get_parent(object)) {
+        if (lv_obj_get_style_transform_scale_x(object, 0) != LV_SCALE_NONE ||
+            lv_obj_get_style_transform_scale_y(object, 0) != LV_SCALE_NONE ||
+            lv_obj_get_style_transform_rotation(object, 0)) {
+            lv_obj_invalidate(object);
+            return;
+        }
+    }
+    lv_area_t box;
+    lv_obj_get_content_coords(roll->label, &box);
+    const lv_font_t *font = lv_obj_get_style_text_font(roll->label, 0);
+    for (unsigned i = 0; i < roll->count; i++) {
+        kit_roll_glyph_t *glyph = &roll->glyphs[i];
+        if (!glyph->changed && glyph->before_x == glyph->after_x) continue;
+        int32_t left = INT32_MAX, right = INT32_MIN;
+        const char *texts[] = {glyph->before, glyph->after};
+        int32_t xs[] = {glyph->before_x, glyph->after_x};
+        for (unsigned pose = 0; pose < 2; pose++) {
+            lv_font_glyph_dsc_t dsc;
+            if (!texts[pose][0] || !lv_font_get_glyph_dsc(font, &dsc,
+                    lv_text_encoded_next(texts[pose], NULL), 0) || !dsc.box_w) continue;
+            left = LV_MIN(left, xs[pose] + dsc.ofs_x);
+            right = LV_MAX(right, xs[pose] + dsc.ofs_x + dsc.box_w - 1);
+        }
+        if (left > right) continue;
+        lv_area_t area = {box.x1 + left, box.y1, box.x1 + right, box.y2};
+        if (lv_area_intersect(&area, &area, &box))
+            lv_obj_invalidate_area(roll->label, &area);
+    }
+}
+
+static void roll_opacity(kit_roll_t *roll, lv_opa_t opacity)
+{
+    lv_display_t *display = lv_obj_get_display(roll->label);
+    /* This synchronous, geometry-preserving style transaction has the same
+     * ink as the custom draw below. Replace its broad style damage explicitly. */
+    lv_display_enable_invalidation(display, false);
+    lv_obj_set_style_text_opa(roll->label, opacity, 0);
+    /* LVGL uses a nesting counter, so every disable needs one enable even
+     * when a retained navigation capture already has invalidation disabled. */
+    lv_display_enable_invalidation(display, true);
+    roll_invalidate(roll);
+}
+
 static bool roll_frame(void *context, uint32_t elapsed, uint32_t dt, bool finish)
 {
     kit_roll_t *roll = context;
     if (finish || elapsed >= 350) {
         roll->active = false;
-        lv_obj_set_style_text_opa(roll->label, roll->opacity, 0);
+        roll_opacity(roll, roll->opacity);
         return false;
     }
     orb_delight_spring_step(&roll->spring, dt / 1000.f, .28f, 0);
-    lv_obj_invalidate(roll->label);
+    roll_invalidate(roll);
     return true;
 }
 
@@ -128,6 +182,7 @@ static void roll_draw(kit_roll_t *roll, lv_layer_t *layer)
 static void roll_event(lv_event_t *event)
 {
     kit_roll_t *roll = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(roll))) return;
     lv_event_code_t code = lv_event_get_code(event);
     if (code == LV_EVENT_DELETE) {
         orb_kit_motion_cancel(roll->label, roll, false);
@@ -225,8 +280,13 @@ static bool roll_prepare(kit_roll_t *roll, const char *before, const char *after
             if (lv_text_encoded_next(before, &old_at) != lv_text_encoded_next(after, &new_at) ||
                 old_at - old_start != new_at - new_start) return false;
             int32_t x = roll_x(after, new_start, font, &attributes, origin);
+            int32_t old_x = roll_x(before, old_start, font, &attributes,
+                roll_origin(roll->label, before, font, &attributes));
             size_t bytes = new_at - new_start;
-            if (!bytes || !roll_append(roll, after + new_start, bytes, x, after + new_start, bytes, x)) return false;
+            if (!bytes || !roll_append(roll, before + old_start, bytes, old_x, after + new_start, bytes, x)) return false;
+            /* Punctuation snaps to its new lane just as before. Its previous
+             * ink still needs erasing across a 9:59 -> 10:00 boundary. */
+            roll->glyphs[roll->count - 1].changed = false;
         }
     }
     return true;
@@ -253,16 +313,32 @@ void orb_kit_value_set_rolling(lv_obj_t *label, const char *text, const char *re
     bool fits = strlen(previous) < sizeof(before);
     if (fits) memcpy(before, previous, strlen(previous) + 1);
     orb_kit_value_roll_finish(label);
+    kit_value_t *value = orb_kit_value_find(label);
+    const lv_font_t *font = lv_obj_get_style_text_font(label, 0);
+    /* Only an already-reserved, unfitted CLIP lane can replace the setter's
+     * whole-label damage. Reconfiguration/allocation keeps its normal path. */
+    bool narrow = fits && value && value->text == lv_label_get_text(label) &&
+        value->text_capacity > strlen(text) && !value->fit &&
+        value->measured_font == font &&
+        value->measured_spacing == lv_obj_get_style_text_letter_space(label, 0) &&
+        value->measured_max_width == lv_obj_get_style_max_width(label, 0) &&
+        (!reserve_template || (value->reservation && !strcmp(value->reservation, reserve_template))) &&
+        lv_label_get_long_mode(label) == LV_LABEL_LONG_MODE_CLIP &&
+        roll_prepare(roll, before, text);
+    lv_display_t *display = lv_obj_get_display(label);
+    if (narrow) lv_display_enable_invalidation(display, false);
     orb_kit_value_set(label, text, reserve_template);
+    if (narrow) lv_display_enable_invalidation(display, true);
     roll->seen = true;
     roll->changed_at = lv_tick_get();
+    if (narrow) roll_invalidate(roll);
     if (!eligible || !fits || !orb_kit_motion_allowed(label) ||
-        !roll_prepare(roll, before, lv_label_get_text(label))) return;
+        (!narrow && !roll_prepare(roll, before, lv_label_get_text(label)))) return;
     roll->opacity = lv_obj_get_style_text_opa(label, 0);
     roll->active = true;
     orb_delight_spring_reset(&roll->spring, 0);
     orb_delight_spring_target(&roll->spring, 1);
-    lv_obj_set_style_text_opa(label, LV_OPA_TRANSP, 0);
+    roll_opacity(roll, LV_OPA_TRANSP);
     orb_kit_motion_start(label, roll, roll_frame, roll);
 }
 

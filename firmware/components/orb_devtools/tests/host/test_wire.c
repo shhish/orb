@@ -68,6 +68,8 @@ int main(void)
     command("devtools.bench", "{\"stream\":7,\"args\":[60000]}", "bench 60000");
     command("devtools.bench_open", "{\"stream\":7,\"args\":[\"apps\"]}", "bench_open apps");
     command("devtools.bench_nav", "{\"stream\":7,\"args\":[\"back\"]}", "bench_open back");
+    command("devtools.bench_launch", "{\"stream\":7,\"args\":[\"marble\"]}", "bench_launch marble");
+    command("devtools.bench_launch", "{\"stream\":7,\"args\":[\"orbit\"]}", "bench_launch orbit");
     command("devtools.bench_scroll", "{\"stream\":7,\"args\":[\"favourites\",1000]}", "bench_scroll favourites 1000");
     command("devtools.bench_game", "{\"stream\":7,\"args\":[\"ring-snake\",1000]}", "bench_game ring-snake 1000");
     command("devtools.bench_game", "{\"stream\":7,\"args\":[\"beads\",6000]}", "bench_game beads 6000");
@@ -95,6 +97,9 @@ int main(void)
     command("devtools.bench_open", "{\"stream\":7,\"args\":[\"apps;reboot\"]}", NULL);
     command("devtools.bench_scroll", "{\"stream\":7,\"args\":[\"dot\",1000]}", NULL);
     command("devtools.bench_game", "{\"stream\":7,\"args\":[\"unknown\",1000]}", NULL);
+    command("devtools.bench_launch", "{\"stream\":7,\"args\":[\"unknown\"]}", NULL);
+    command("devtools.bench_launch", "{\"stream\":7,\"args\":[]}", NULL);
+    command("devtools.bench_launch", "{\"stream\":7,\"args\":[\"marble\",1000]}", NULL);
     command("devtools.press", "{\"stream\":7,\"args\":[\"pwr;reboot\",\"short\"]}", NULL);
     command("devtools.press", "{\"stream\":7,\"args\":[\"pwr\",\"confirm\"]}", NULL);
     command("devtools.press", "{\"stream\":7,\"args\":[\"pwr\",1]}", NULL);

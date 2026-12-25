@@ -1,4 +1,5 @@
 #include "orb_settings_host.h"
+#include "orb_screen_build.h"
 #include "orb_app_settings_registry.h"
 #include "orb_app_weather_registry.h"
 #include "orb_app_settings.h"
@@ -36,10 +37,11 @@ struct orb_settings_host {
     orb_settings_host_changed_t changed;
     orb_settings_host_accept_t accept;
     void *context;
-    unsigned char projection[SETTINGS_MODEL_CAPACITY];
-    size_t projection_size;
+    unsigned char projection[SETTINGS_MODEL_CAPACITY], stage_projection[SETTINGS_MODEL_CAPACITY];
+    size_t projection_size, stage_projection_size;
     orb_screen_model_t model_view;
     uint64_t revision, hub_pref_operation;
+    bool defer_structure, deferred, staging;
     uint32_t hub_pref_key;
     lv_obj_t *provisional;
     bool preview, has_pending, prepared_fresh, snapshotting;
@@ -129,10 +131,12 @@ static bool project(void *context, orb_screen_id_t id, orb_screen_update_t *upda
 {
     orb_settings_host_t *host = context;
     (void)id;
-    host->model_view = (orb_screen_model_t){host->projection, host->projection_size};
+    host->model_view = host->staging ?
+        (orb_screen_model_t){host->stage_projection, host->stage_projection_size} :
+        (orb_screen_model_t){host->projection, host->projection_size};
     *update = (orb_screen_update_t){.revisions.device = host->revision,
         .revisions.model = host->revision, .revisions.settings = host->revision,
-        .model = &host->model_view};
+        .model = &host->model_view, .defer_structure = host->defer_structure};
     return true;
 }
 
@@ -359,7 +363,7 @@ static bool stage_chrome(orb_settings_host_t *host)
     return true;
 }
 
-bool orb_settings_host_stage(orb_settings_host_t *host, lv_obj_t *parent,
+static bool stage(orb_settings_host_t *host, lv_obj_t *parent,
     orb_screen_id_t screen, const orb_screen_model_t *model)
 {
     if (!host || !parent || !model || (!model->data && model->size) ||
@@ -369,13 +373,26 @@ bool orb_settings_host_stage(orb_settings_host_t *host, lv_obj_t *parent,
     orb_screen_args_t args = previous && previous->id == screen ? previous->args : (orb_screen_args_t){0};
     if (host->has_pending && host->pending.value.navigate.screen == screen)
         args = host->pending.value.navigate.args;
-    if (model->size) memcpy(host->projection, model->data, model->size);
-    host->projection_size = model->size;
-    host->revision++;
     orb_screen_instance_t *candidate = orb_router_staged(&host->router);
-    if (candidate && host->router.staged_route.id == screen && args_equal(&host->router.staged_route.args, &args)) {
+    bool continuing = candidate && host->router.staged_route.id == screen &&
+        args_equal(&host->router.staged_route.args, &args);
+    /* A recipe is a pure enumeration of one projection. A newer publication
+     * restarts only the covered candidate; the complete source stays live. */
+    if (continuing && (model->size != host->stage_projection_size ||
+        (model->size && memcmp(host->stage_projection, model->data, model->size)))) {
+        cancel_canvas(host);
+        continuing = false;
+    }
+    if (!continuing) {
+        if (model->size) memcpy(host->stage_projection, model->data, model->size);
+        host->stage_projection_size = model->size;
+        host->revision++;
+    }
+    if (continuing) {
+        int result = orb_router_resume_staged(&host->router);
+        if (!result) return true;
         orb_screen_update_t update = {0};
-        if (project(host, screen, &update) && orb_screen_update(candidate, &update) && stage_chrome(host)) return true;
+        if (result > 0 && project(host, screen, &update) && orb_screen_update(candidate, &update) && stage_chrome(host)) return true;
         orb_settings_host_cancel_staged(host);
         return false;
     }
@@ -402,6 +419,43 @@ bool orb_settings_host_stage(orb_settings_host_t *host, lv_obj_t *parent,
     return true;
 }
 
+void orb_settings_host_budgeted(orb_settings_host_t *host, bool deferred)
+{
+    if (host) host->deferred = deferred;
+}
+
+bool orb_settings_host_stage(orb_settings_host_t *host, lv_obj_t *parent,
+    orb_screen_id_t screen, const orb_screen_model_t *model)
+{
+    if (!host) return false;
+    bool scoped = host->deferred && !orb_build_active();
+    if (scoped) orb_build_slice_begin();
+    /* The visible source may receive B3 updates while a neighbour is staged.
+     * Its projection must never replace the candidate's construction epoch. */
+    host->staging = true;
+    bool ready = stage(host, parent, screen, model);
+    host->staging = false;
+    if (scoped) orb_build_end();
+    return ready;
+}
+
+int orb_settings_host_resume_staged(orb_settings_host_t *host)
+{
+    if (!host || !orb_router_staged(&host->router)) return -1;
+    host->staging = true;
+    int result = orb_router_resume_staged(&host->router);
+    host->staging = false;
+    if (result > 0 && !stage_chrome(host)) return -1;
+    return result;
+}
+
+bool orb_settings_host_ready(orb_settings_host_t *host, orb_screen_id_t screen)
+{
+    if (!orb_settings_host_surface(screen)) return true;
+    const orb_screen_descriptor_t *current = orb_screen_descriptor(orb_settings_host_current(host));
+    return current && current->id == screen && !orb_router_staged(&host->router);
+}
+
 bool orb_settings_host_commit_staged(orb_settings_host_t *host, lv_obj_t *parent)
 {
     if (!host || !parent || host->snapshotting || !orb_router_staged(&host->router)) return false;
@@ -414,6 +468,8 @@ bool orb_settings_host_commit_staged(orb_settings_host_t *host, lv_obj_t *parent
     if (had_source && host->has_pending && host->pending.value.navigate.screen == source.id)
         remembered_source.args = host->pending.value.navigate.args;
     if (!orb_router_commit_staged(&host->router, parent)) return false;
+    memcpy(host->projection, host->stage_projection, host->stage_projection_size);
+    host->projection_size = host->stage_projection_size;
     if (had_source) {
         orb_route_entry_t *previous = saved_route(host, source.id);
         /* A local Back/entry may be queued when another outer route commits.
@@ -471,7 +527,7 @@ bool orb_settings_host_detach_page(orb_settings_host_t *host, lv_obj_t *page)
 
 lv_obj_t *orb_settings_host_snapshot_begin(orb_settings_host_t *host)
 {
-    if (!host || host->snapshotting || !host->provisional || !orb_router_staged(&host->router)) return NULL;
+    if (!host || host->snapshotting || !host->provisional || !orb_router_staged(&host->router) || !host->router.staged_ready) return NULL;
     orb_screen_instance_t *candidate = host->router.staged;
     lv_obj_t *root = orb_screen_root(candidate);
     lv_obj_t *title = orb_screen_page_title(candidate);
@@ -518,8 +574,10 @@ bool orb_settings_host_stage_sources(orb_settings_host_t *host, lv_obj_t *parent
     memcpy(projection.sources, model->prefs.sources, sizeof(projection.sources));
     snprintf(projection.error, sizeof(projection.error), "%s", model->prefs_error);
     snprintf(projection.notice, sizeof(projection.notice), "%s", notice);
-    return orb_settings_host_stage(host, parent, ORB_SETTINGS_SOURCES_SCREEN_ID,
-        &(orb_screen_model_t){&projection, sizeof(projection)});
+    return parent ? orb_settings_host_stage(host, parent, ORB_SETTINGS_SOURCES_SCREEN_ID,
+        &(orb_screen_model_t){&projection, sizeof(projection)}) :
+        orb_settings_host_update(host, ORB_SETTINGS_SOURCES_SCREEN_ID,
+            &(orb_screen_model_t){&projection, sizeof(projection)});
 }
 
 bool orb_settings_host_update(orb_settings_host_t *host, orb_screen_id_t screen, const orb_screen_model_t *model)
@@ -602,4 +660,16 @@ void orb_settings_host_sound_crown(orb_settings_host_t *host, int32_t value)
     if (orb_app_settings_sound_page(current) == ORB_SETTINGS_SOUND_VOLUME_PAGE)
         (void)orb_app_settings_sound_set_volume(current, value, ORB_INPUT_CROWN, true);
     else (void)orb_app_settings_sound_set_hour(current, value, ORB_INPUT_CROWN, true);
+}
+
+void orb_settings_host_defer_structure(orb_settings_host_t *host, bool defer)
+{
+    if (host) host->defer_structure = defer;
+}
+
+bool orb_settings_host_surface(orb_shell_surface_t surface)
+{
+    return surface == ORB_SHELL_SETTINGS || surface == ORB_SHELL_ABOUT || surface == ORB_SHELL_ACCESSIBILITY ||
+        surface == ORB_SHELL_UNITS || surface == ORB_SHELL_TEMPERATURE || surface == ORB_SHELL_SESSION_SETTINGS ||
+        surface == ORB_SHELL_BATTERY || surface == ORB_SHELL_DISPLAY || surface == ORB_SHELL_SOUND || surface == ORB_SHELL_WEATHER;
 }

@@ -6,6 +6,7 @@
  * only; nothing here owns service state. */
 #include "orb_time_view.h"
 #include "orb_time.h"
+#include "orb_screen_build.h"
 #include "orb_rim.h"
 #include "orb_ui.h"
 #include "orb_kit.h"
@@ -60,9 +61,14 @@ struct orb_time_view {
     bool reminder_detail, due_view;
     orb_time_page_t page;
     orb_time_snapshot_t model;
+    orb_reminder_t build_reminders[ORB_TIME_REMINDERS_MAX];
+    unsigned build_reminder_count;
     orb_rim_drag_t drag;
     struct orb_time_view *peer;
-    lv_timer_t *settle;
+    lv_timer_t *settle, *build_timer;
+    lv_obj_t *build_source;
+    orb_build_plan_t admission, *build_plan;
+    bool build_pending, budgeted, build_peer_source;
     orb_time_commands_t commands;
     float position, offset, velocity, target, drag_base, settle_from;
     int saved_scroll[4], sheet_scroll[4];
@@ -125,3 +131,13 @@ void tv_build_alert(orb_time_view_t *v);
 void tv_build_reminder(orb_time_view_t *v, const orb_reminder_t *reminder);
 void tv_alert_update(orb_time_view_t *v);
 void tv_reminder_snooze_failed(orb_time_view_t *v);
+
+void tv_digits_build_step(orb_time_view_t *, lv_obj_t *, int);
+
+void tv_peer_delete(orb_time_view_t *);
+void tv_lap_scroll(lv_event_t *);
+void tv_laps(orb_time_view_t *);
+void tv_build_content(orb_time_view_t *);
+void tv_admission_cancel(orb_time_view_t *);
+
+bool tv_reminder_get(const orb_time_view_t *, unsigned, orb_reminder_t *);

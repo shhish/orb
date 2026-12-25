@@ -9,6 +9,7 @@
 #include "orb_ui.h"
 #include "orb_kit.h"
 #include "orb_sound.h"
+#include "sim_admission.h"
 #include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +77,10 @@ void parity_advance(unsigned ms)
         lv_timer_handler();
     }
     lv_refr_now(parity_display);
+}
+void parity_wait_ready(void)
+{
+    parity_check(sim_admission_wait(parity_shell, parity_advance), "admission did not complete");
 }
 static void read_pointer(lv_indev_t *input, lv_indev_data_t *out) { (void)input; *out=s_input; }
 static void action(orb_shell_action_t value, void *context)
@@ -246,6 +251,7 @@ static int node_compare(const void *a,const void *b)
     if(x->state!=y->state)return x->state<y->state?-1:1;
     return (x->value>y->value)-(x->value<y->value);
 }
+
 static void capture(const char *frame)
 {
     char path[4096]; snprintf(path,sizeof(path),"%s/%s.png",s_output,frame);
@@ -552,6 +558,6 @@ int main(int argc,char **argv)
     s_scenario->setup(s_id);
     if(settling) { settle_check(argv[3]);return 0; }
     if(s_transition[0])transitions();
-    else { parity_advance(0);capture("settled");parity_advance(1600);capture("late-1600"); }
+    else { parity_advance(0);parity_wait_ready();capture("settled");parity_advance(1600);capture("late-1600"); }
     return 0;
 }

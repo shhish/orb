@@ -38,3 +38,10 @@ bool orb_stack_screen_has_metrics(orb_screen_instance_t *instance);
  * reset-line threshold; it never deletes a live reader while input unwinds. */
 bool orb_stack_screen_refresh(orb_screen_instance_t *instance, orb_stack_refresh_t refresh);
 void orb_stack_prepare_launch(orb_screen_instance_t *instance, unsigned action);
+
+bool orb_stack_screen_update(orb_screen_instance_t *instance);
+
+uint64_t orb_stack_entry_key(const orb_model_snapshot_t *, const orb_stack_entry_t *, unsigned);
+uint32_t orb_stack_entries_signature(const orb_stack_read_t *read);
+unsigned orb_stack_restore_entry(const orb_stack_read_t *read, orb_stack_entry_t previous);
+orb_stack_entry_t orb_stack_selected_entry(const orb_stack_read_t *read);

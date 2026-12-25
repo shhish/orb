@@ -22,7 +22,8 @@ def manager(tmp_path):
     config = tmp_path / "synthetic-claude"
     root = tmp_path / "synthetic-codex"
     config.mkdir()
-    root.mkdir()
+    folder = root / datetime.now(UTC).strftime("%Y/%m/%d")
+    folder.mkdir(parents=True)
     store = StateStore()
     value = AgentManager(
         store=store,
@@ -31,7 +32,7 @@ def manager(tmp_path):
             "codex": CodexAdapter(store, sessions_root=root),
         },
     )
-    return value, config, root
+    return value, config, folder
 
 
 def session(identity, provider="codex", state="working"):

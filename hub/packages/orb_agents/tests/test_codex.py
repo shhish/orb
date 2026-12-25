@@ -6,9 +6,11 @@ import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
+from orb_agents import codex
 from orb_agents.codex import MAX_LINE, CodexAdapter, RolloutObserver, _status
 from orb_agents.models import (
     AgentError,
@@ -266,10 +268,38 @@ def meta(sid="external", source="vscode", originator="Codex Desktop", timestamp=
     )
 
 
+def rollout_path(root, name):
+    folder = root / datetime.now(UTC).strftime("%Y/%m/%d")
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / name
+
+
+def resumed_rollout(root, identity):
+    old_date = datetime.now(UTC) - timedelta(days=20)
+    folder = root / old_date.strftime("%Y/%m/%d")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"rollout-{identity}.jsonl"
+    path.write_text(meta(identity))
+    return path
+
+
+@pytest.fixture
+def scanned_folders(monkeypatch):
+    visited = []
+    scandir = os.scandir
+
+    def count_scandir(path):
+        visited.append(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", count_scandir)
+    return visited
+
+
 @pytest.mark.parametrize("title", ["Thread title", "project", "Codex"])
 def test_rollout_named_title_wins_over_first_prompt(tmp_path, title):
     store = StateStore()
-    (tmp_path / "rollout-title.jsonl").write_text(
+    rollout_path(tmp_path, "rollout-title.jsonl").write_text(
         record("session_meta", {"id": "named", "cwd": "/tmp/project", "title": title})
         + record("event_msg", {"type": "user_message", "message": "First prompt"})
     )
@@ -282,7 +312,7 @@ def test_rollout_named_title_wins_over_first_prompt(tmp_path, title):
 @pytest.mark.parametrize("title", [None, "", "  ", {"text": "not a title"}, 123])
 def test_rollout_without_title_never_uses_folder_or_provider(tmp_path, title):
     store = StateStore()
-    (tmp_path / "rollout-title.jsonl").write_text(
+    rollout_path(tmp_path, "rollout-title.jsonl").write_text(
         record("session_meta", {"id": "unknown", "cwd": "/tmp/project", "title": title})
     )
     RolloutObserver(store, tmp_path).scan()
@@ -308,7 +338,7 @@ def test_rollout_first_prompt_title_is_redacted_bounded_and_stable(tmp_path, kin
                 {"type": "input_image", "text": "image body must not appear"},
             ],
         }
-    path = tmp_path / "rollout-title.jsonl"
+    path = rollout_path(tmp_path, "rollout-title.jsonl")
     path.write_text(meta() + record(kind, first))
     observer.scan()
     title = store.get("codex:external").title
@@ -334,7 +364,7 @@ def test_rollout_first_prompt_title_is_redacted_bounded_and_stable(tmp_path, kin
 @pytest.mark.parametrize("message", [None, {}, 123, "   "])
 def test_rollout_does_not_stringify_non_prompt_content(tmp_path, message):
     store = StateStore()
-    (tmp_path / "rollout-title.jsonl").write_text(
+    rollout_path(tmp_path, "rollout-title.jsonl").write_text(
         meta()
         + record("event_msg", {"type": "user_message", "message": message})
         + record(
@@ -353,7 +383,7 @@ def test_rollout_does_not_stringify_non_prompt_content(tmp_path, message):
 def test_rollout_late_thread_title_replaces_prompt_without_resetting_state(tmp_path):
     store = StateStore()
     observer = RolloutObserver(store, tmp_path)
-    path = tmp_path / "rollout-title.jsonl"
+    path = rollout_path(tmp_path, "rollout-title.jsonl")
     path.write_text(
         meta()
         + record("event_msg", {"type": "user_message", "message": "First prompt"})
@@ -383,7 +413,7 @@ async def test_rollout_rotation_preserves_title_for_same_session_id(
 ):
     store = StateStore()
     observer = RolloutObserver(store, tmp_path)
-    path = tmp_path / "rollout-title.jsonl"
+    path = rollout_path(tmp_path, "rollout-title.jsonl")
     title = "Named thread" if source == "name" else "First prompt"
     metadata = {"id": "external", "cwd": "/tmp/project"}
     if source == "name":
@@ -441,7 +471,7 @@ async def test_owned_first_prompt_title_redacts_before_truncating(adapter, tmp_p
 )
 def test_rollout_bootstrap_user_context_does_not_become_title(tmp_path, context):
     store = StateStore()
-    (tmp_path / "rollout-title.jsonl").write_text(
+    rollout_path(tmp_path, "rollout-title.jsonl").write_text(
         meta()
         + record(
             "response_item",
@@ -474,7 +504,7 @@ async def test_owned_thread_title_takes_priority_over_prompt(
 def test_rollout_incremental_partial_rotation_and_no_contents(tmp_path):
     store = StateStore()
     observer = RolloutObserver(store, tmp_path)
-    path = tmp_path / "rollout-one.jsonl"
+    path = rollout_path(tmp_path, "rollout-one.jsonl")
     path.write_text(
         meta()
         + record("event_msg", {"type": "task_started"})
@@ -516,7 +546,7 @@ def test_rollout_incremental_partial_rotation_and_no_contents(tmp_path):
 async def test_initial_rollout_hydration_does_not_replay_completion(tmp_path):
     store = StateStore()
     observer = RolloutObserver(store, tmp_path)
-    path = tmp_path / "rollout-one.jsonl"
+    path = rollout_path(tmp_path, "rollout-one.jsonl")
     path.write_text(
         meta()
         + record("event_msg", {"type": "task_complete", "last_agent_message": "done"})
@@ -544,7 +574,7 @@ def test_stale_working_rollout_reports_uncertainty(tmp_path):
     store = StateStore()
     observer = RolloutObserver(store, tmp_path)
     old = datetime.now(UTC) - timedelta(minutes=20)
-    (tmp_path / "rollout-stale.jsonl").write_text(
+    rollout_path(tmp_path, "rollout-stale.jsonl").write_text(
         meta(timestamp=old) + record("event_msg", {"type": "task_started"}, old)
     )
     observer.scan()
@@ -557,7 +587,7 @@ def test_stale_working_rollout_reports_uncertainty(tmp_path):
 def test_malformed_and_oversized_lines_are_skipped(tmp_path):
     store = StateStore()
     observer = RolloutObserver(store, tmp_path)
-    path = tmp_path / "rollout-one.jsonl"
+    path = rollout_path(tmp_path, "rollout-one.jsonl")
     path.write_text("not json\n" + "x" * (MAX_LINE + 20) + "\n" + meta())
     observer.scan()
     assert store.get("codex:external")
@@ -575,26 +605,167 @@ def test_owned_rollouts_do_not_overwrite_live_session(tmp_path):
             state="needs_approval",
         )
     )
-    (tmp_path / "rollout-one.jsonl").write_text(meta())
+    rollout_path(tmp_path, "rollout-one.jsonl").write_text(meta())
     RolloutObserver(store, tmp_path).scan({live.id})
     assert store.get(live.id) == live
 
 
 def test_old_files_and_symlinks_are_ignored(tmp_path):
     store = StateStore()
-    path = tmp_path / "rollout-old.jsonl"
+    path = rollout_path(tmp_path, "rollout-old.jsonl")
     path.write_text(meta())
     os.utime(path, (1, 1))
-    (tmp_path / "rollout-link.jsonl").symlink_to(path)
+    rollout_path(tmp_path, "rollout-link.jsonl").symlink_to(path)
     RolloutObserver(store, tmp_path).scan()
     assert store.sessions() == []
+
+
+def test_rollout_scan_visits_local_utc_and_cursor_folders(
+    tmp_path, monkeypatch, scanned_folders
+):
+    wall = datetime(2026, 12, 6, 2, tzinfo=UTC)
+    local = ZoneInfo("America/New_York")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(wall.timestamp(), tz)
+
+        def astimezone(self, tz=None):
+            return super().astimezone(tz or local)
+
+    def rollout(day, identity):
+        folder = tmp_path / f"2026/12/{day:02}"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"rollout-{identity}.jsonl"
+        path.write_text(meta(identity, timestamp=wall))
+        os.utime(path, (wall.timestamp(), wall.timestamp()))
+        return path
+
+    aged = rollout(4, "aged")
+    removed = rollout(4, "removed")
+    retained = rollout(4, "retained")
+    rollout(5, "overlap")
+    rollout(6, "utc")
+    ignored = rollout(1, "ignored")
+    os.utime(ignored, (1, 1))
+
+    monkeypatch.setattr(codex, "datetime", Clock)
+    store = StateStore()
+    observer = RolloutObserver(store, tmp_path, clock=lambda: 0)
+    observer.scan()
+    scanned_folders.clear()
+    os.utime(ignored, (wall.timestamp(), wall.timestamp()))
+    observer.scan()
+    assert set(scanned_folders) == {
+        aged.parent,
+        tmp_path / "2026/12/05",
+        tmp_path / "2026/12/06",
+    }
+    assert {session.id for session in store.sessions()} == {
+        "codex:aged",
+        "codex:removed",
+        "codex:retained",
+        "codex:overlap",
+        "codex:utc",
+    }
+
+    scanned_folders.clear()
+    wall += timedelta(days=1, seconds=1)
+    removed.unlink()
+    os.utime(retained, (wall.timestamp(), wall.timestamp()))
+    observer.scan()
+    assert aged.parent in scanned_folders
+    assert ignored.parent not in scanned_folders
+    assert store.get("codex:aged").state == "done"
+    assert store.get("codex:removed").state == "done"
+    assert store.get("codex:retained").state == "idle"
+    retained.unlink()
+    observer.scan()
+    assert store.get("codex:retained").state == "done"
+    scanned_folders.clear()
+    observer.scan()
+    assert aged.parent not in scanned_folders
+
+
+def test_cold_scan_discovers_a_resumed_rollout_in_an_old_folder(tmp_path):
+    root = tmp_path / "sessions"
+    resumed = resumed_rollout(root, "resumed")
+    outside = resumed_rollout(tmp_path / "outside", "outside")
+    (root / "linked").symlink_to(outside.parent, target_is_directory=True)
+    store = StateStore()
+    observer = RolloutObserver(store, root)
+
+    assert observer.scan() == (resumed,)
+    assert store.get("codex:resumed").state == "idle"
+    assert store.get("codex:outside") is None
+
+
+def test_full_scan_is_rate_limited_even_without_cursors(tmp_path, scanned_folders):
+    ticks = 0.0
+    store = StateStore()
+    observer = RolloutObserver(store, tmp_path, clock=lambda: ticks)
+    observer.scan()
+    assert scanned_folders.count(tmp_path) == 1
+    resumed_rollout(tmp_path, "resumed")
+
+    for ticks, expected in ((1, 1), (299.999, 1), (300, 2), (599.999, 2), (600, 3)):
+        observer.scan()
+        assert scanned_folders.count(tmp_path) == expected
+        assert (store.get("codex:resumed") is not None) == (ticks >= 300)
+
+
+def test_an_old_folder_stops_being_tailed_after_its_last_rollout_ages_out(
+    tmp_path, scanned_folders
+):
+    first = resumed_rollout(tmp_path, "first")
+    second = resumed_rollout(tmp_path, "second")
+    store = StateStore()
+    observer = RolloutObserver(store, tmp_path, clock=lambda: 0)
+    observer.scan()
+
+    for path, identity in ((first, "codex:first"), (second, "codex:second")):
+        scanned_folders.clear()
+        os.utime(path, (1, 1))
+        observer.scan()
+        assert path.parent in scanned_folders
+        assert store.get(identity).state == "done"
+
+    scanned_folders.clear()
+    assert observer.scan() == ()
+    assert first.parent not in scanned_folders
+
+
+async def test_transcript_sources_reuse_the_last_refresh(tmp_path, monkeypatch):
+    folder = tmp_path / datetime.now(UTC).strftime("%Y/%m/%d")
+    folder.mkdir(parents=True)
+    path = folder / "rollout-time-external.jsonl"
+    path.write_text(meta())
+    store = StateStore()
+    adapter = CodexAdapter(store, sessions_root=tmp_path)
+    await adapter.refresh()
+
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("transcript sources should use the published scan")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", unexpected_scan)
+        [source] = adapter.transcript_sources(store.sessions())
+        assert (source.path, source.session_id) == (path, "codex:external")
+
+    path.unlink()
+    await adapter.refresh()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", unexpected_scan)
+        assert adapter.transcript_sources(store.sessions()) == []
+    await adapter.close()
 
 
 @pytest.mark.parametrize("mode", ["expired", "missing"])
 def test_previously_observed_files_become_explicitly_stale(tmp_path, mode):
     store = StateStore()
     observer = RolloutObserver(store, tmp_path)
-    path = tmp_path / "rollout-one.jsonl"
+    path = rollout_path(tmp_path, "rollout-one.jsonl")
     path.write_text(meta())
     observer.scan()
     if mode == "expired":
@@ -609,7 +780,7 @@ def test_previously_observed_files_become_explicitly_stale(tmp_path, mode):
 
 async def test_multiscan_hydration_never_replays_old_completions(tmp_path):
     store = StateStore()
-    path = tmp_path / "rollout-one.jsonl"
+    path = rollout_path(tmp_path, "rollout-one.jsonl")
     path.write_text(meta() + record("event_msg", {"type": "task_complete"}))
     observer = RolloutObserver(store, tmp_path, bytes_per_scan=1)
     observer.scan()
@@ -726,7 +897,7 @@ async def test_protocol_failure_kills_uncooperative_child_without_explicit_close
 )
 def test_rollout_completion_does_not_override_later_record(tmp_path, last_event, state):
     store = StateStore()
-    path = tmp_path / "rollout-one.jsonl"
+    path = rollout_path(tmp_path, "rollout-one.jsonl")
     path.write_text(meta())
     observer = RolloutObserver(store, tmp_path)
     observer.scan()

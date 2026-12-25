@@ -37,6 +37,8 @@ typedef void *TaskHandle_t;
 typedef void *esp_timer_handle_t;
 static unsigned s_tick_ms, s_next, s_now, s_requested, s_max_latency;
 static unsigned s_commands, s_delays, s_precise, s_pipeline_lock, s_deadline, s_work;
+static void orb_watchdog_awake(bool awake) { (void)awake; }
+static void orb_watchdog_progress(void) {}
 static bool s_held, s_notified, s_fail_timer, s_panel_on = true;
 static void *s_power_timer;
 static atomic_bool s_external_wake, s_service_wake;
@@ -55,7 +57,7 @@ static void (*s_sleep_poll_callback)(void) = calm_poll;
 static void lv_timer_ready(void *timer) { (void)timer; }
 static struct { bool active; uint64_t refresh_us; } s_cadence;
 static orb_display_phase_clock_t s_phase_clock;
-static void cadence_timer(void (*callback)(void *), bool entering) { (void)callback; (void)entering; }
+static void observe_timer(void (*callback)(void *), bool entering) { (void)callback; (void)entering; }
 static void lv_timer_set_observer_cb(void (*observer)(void (*)(void *), bool)) { (void)observer; }
 static int64_t esp_timer_get_time(void) { return s_now; }
 static int64_t cadence_loop_begin(void) { return 0; }
@@ -113,7 +115,7 @@ static void vTaskDelay(TickType_t ticks) {
     fixture += helper + "\n" + service
     fixture += r"""
 static unsigned ulTaskNotifyTake(int clear, unsigned timeout) {
-    assert(clear == pdTRUE && timeout == portMAX_DELAY && !s_held);
+    assert(clear == pdTRUE && (timeout == portMAX_DELAY || timeout == pdMS_TO_TICKS(100)) && !s_held);
     s_precise++;
     if (s_sleep_eligible && !s_panel_on) {
         assert(!s_deadline);

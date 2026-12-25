@@ -22,8 +22,11 @@ def main():
 #include "orb_idle_policy.h"
 #define CONFIG_ORB_DEVTOOLS 0
 #define ESP_OK 0
+#define ESP_ERR_NOT_FINISHED 5
+typedef int esp_err_t;
+typedef enum { ORB_MOTION_WARMING, ORB_MOTION_VALID, ORB_MOTION_TRANSIENT_FAULT, ORB_MOTION_UNAVAILABLE } orb_motion_status_t;
 typedef struct { float x, y, z; } orb_accel_t;
-typedef struct { orb_accel_t gravity; int64_t at_us; orb_senses_result_t senses; bool motion; uint32_t next_poll_ms; } orb_input_motion_t;
+typedef struct { orb_accel_t gravity; int64_t at_us; orb_senses_result_t senses; bool motion; orb_motion_status_t status; uint32_t next_poll_ms; } orb_input_motion_t;
 typedef struct {
     int64_t now_us, motion_sample_us;
     float accel_x, accel_y, accel_z, gyro_x, gyro_y, gyro_z;
@@ -31,7 +34,9 @@ typedef struct {
 } orb_app_input_t;
 static uint32_t s_mode_generation = 1;
 static int64_t s_now;
-static bool s_valid = true, s_screen;
+static bool s_valid = true, s_screen, s_pending;
+static int s_error = -1;
+static void orb_games_motion_pending(bool pending) { s_pending = pending; }
 static orb_motion_sample_t s_sample = {.az = 1, .gx = 20, .gy = 20, .gz = 20};
 static orb_app_input_t s_input;
 typedef void orb_shell_t;
@@ -52,7 +57,7 @@ static void orb_shell_power_imu_sleep(orb_shell_t *shell, float x, float y, floa
 static void orb_display_wake(void) { assert(s_locked); }
 static int orb_board_motion_configure(bool gyro, bool taps) { (void)gyro; (void)taps; return 0; }
 static uint32_t orb_board_motion_generation(void) { return s_mode_generation; }
-static int orb_board_motion(orb_motion_sample_t *out) { *out = s_sample; return s_valid ? 0 : -1; }
+static int orb_board_motion(orb_motion_sample_t *out) { *out = s_sample; return s_valid ? 0 : s_error; }
 static int64_t esp_timer_get_time(void) { return s_now; }
 static bool orb_display_touch_pressed(void) { s_touch_reads++; return false; }
 static void orb_shell_apps_service(void) { s_app_calls++; }
@@ -89,8 +94,17 @@ int main(void) {
     assert(!result.senses.detents && !result.senses.double_tap);
     s_valid = false; result = sample(active);
     assert(!result.motion && !s_input.motion_valid && !s_input.gyro_valid);
+    assert(result.status == ORB_MOTION_TRANSIENT_FAULT && s_pending);
+    s_error = ESP_ERR_NOT_FINISHED;
+    for (unsigned i = 0; i < 10; i++) {
+        result = sample(active);
+        assert(result.status == ORB_MOTION_WARMING && s_pending);
+    }
+    for (unsigned i = 0; i < 20; i++) result = sample(active);
+    assert(result.status == ORB_MOTION_UNAVAILABLE && !s_pending);
     s_valid = true;
     for (unsigned i = 0; i < 100; i++) sample(active);
+    assert(!s_pending);
     assert(s_input.gyro_valid && s_senses.bias_z == 20);
     unsigned app_calls = s_app_calls, touch_reads = s_touch_reads, imu_samples = s_imu_samples;
     orb_senses_t before = s_senses;

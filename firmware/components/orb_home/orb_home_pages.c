@@ -2,6 +2,7 @@
  * is content rows (never glass), uses the one Home vocabulary, and empties
  * into the shared state composition (HIG §§1/2/4/7/8). */
 #include "orb_home_view_private.h"
+#include "orb_home_profile.h"
 #include "orb_kit_pages.h"
 #include "orb_input.h"
 #include "orb_sound.h"
@@ -43,12 +44,13 @@ static lv_obj_t *page_row(orb_home_view_t *v, lv_obj_t *list, const orb_kit_row_
 }
 
 /* A status lane under the rim title, never over the first row. */
-static void status_lane(orb_home_view_t *v, const char *text, bool error)
+static lv_obj_t *status_lane(orb_home_view_t *v, const char *text, bool error)
 {
     lv_obj_t *o = orb_home_ui_text(v->current.page, text, ORB_TEXT_FOOTNOTE2, false,
         233, 70, 300, 1, error ? ORB_RED : SECONDARY);
     lv_label_set_long_mode(o, LV_LABEL_LONG_MODE_DOTS);
     orb_home_ui_wait(o, text, &v->wait);
+    return o;
 }
 
 void orb_home_pages_scenes_event(lv_event_t *e)
@@ -86,6 +88,16 @@ static bool scene_failed(const orb_home_view_t *v, const orb_home_scene_t *scene
         !strcmp(v->model->error_id, scene->id);
 }
 
+static lv_obj_t *scene_row(orb_home_view_t *v, lv_obj_t *list, unsigned i, bool error)
+{
+    lv_obj_t *row = page_row(v, list, &(orb_kit_row_config_t){.title = v->model->scenes[i].name,
+        .glyph = error ? ORB_ICON_WARNING_FILL : ORB_ICON_SPARKLE, .accent = error ? ORB_RED : ORB_KIT_HOME},
+        scene_event, i);
+    if (!orb_home_ui_ready(v->model) || v->model->scene_pending || v->model->room_off_pending)
+        lv_obj_add_state(row, LV_STATE_DISABLED);
+    return row;
+}
+
 void orb_home_pages_scenes(orb_home_view_t *v)
 {
     unsigned count = 0;
@@ -99,11 +111,8 @@ void orb_home_pages_scenes(orb_home_view_t *v)
         if (scene->contains_unlock) continue;
         bool error = scene_failed(v, scene);
         failed |= error;
-        lv_obj_t *row = page_row(v, list, &(orb_kit_row_config_t){.title = scene->name,
-            .glyph = error ? ORB_ICON_WARNING_FILL : ORB_ICON_SPARKLE, .accent = error ? ORB_RED : ORB_KIT_HOME},
-            scene_event, i);
-        if (!orb_home_ui_ready(v->model) || v->model->scene_pending || v->model->room_off_pending)
-            lv_obj_add_state(row, LV_STATE_DISABLED);
+        if (error) v->current.scene_errors |= UINT32_C(1) << i;
+        (void)scene_row(v, list, i, error);
         count++;
     }
     orb_home_ui_list_finish(list, v->scene_scroll);
@@ -117,7 +126,69 @@ void orb_home_pages_scenes(orb_home_view_t *v)
     else if (v->model->scene_pending) snprintf(status, sizeof(status), "Running\u2026");
     else if (failed) snprintf(status, sizeof(status), ORB_ICON_WARNING_FILL " %s", busy ? "Home is busy" : "Couldn’t run");
     else if (v->scene_feedback_at) snprintf(status, sizeof(status), "Requested");
-    status_lane(v, status, failed);
+    v->current.room_status = status_lane(v, status, failed);
+    orb_home_ui_check(v->current.page, &v->current.outcome, !strcmp(status, "Requested"),
+        v->outcome_changed, 122, 65);
+    v->outcome_changed = false;
+}
+
+/* Receipt values do not replace the scene names, scroll geometry or sources.
+ * A changed error glyph replaces only its own row. */
+void orb_home_pages_scenes_refresh(orb_home_view_t *v)
+{
+    if (!v->current.scene_list || !v->current.room_status) return;
+    lv_obj_remove_state(v->current.room_list, LV_STATE_PRESSED | LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY | LV_STATE_HOVERED);
+    bool failed = false, disabled = !orb_home_ui_ready(v->model) ||
+        v->model->scene_pending || v->model->room_off_pending;
+    for (unsigned child = 0; child < lv_obj_get_child_count(v->current.room_list); child++) {
+        lv_obj_t *row = lv_obj_get_child(v->current.room_list, child);
+        if (lv_obj_is_floating(row)) continue;
+        unsigned i = (unsigned)(uintptr_t)lv_obj_get_user_data(row);
+        if (i >= v->model->scene_count) continue;
+        orb_kit_press_cancel(row);
+        lv_obj_remove_state(row, LV_STATE_PRESSED | LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY | LV_STATE_HOVERED);
+        bool error = scene_failed(v, &v->model->scenes[i]);
+        failed |= error;
+        uint32_t bit = UINT32_C(1) << i;
+        if (error != !!(v->current.scene_errors & bit)) {
+            /* The immutable leading glyph changed shape. Replace only its
+             * row with the canonical builder; all other sources stay alive. */
+            int32_t index = lv_obj_get_index(row), y = lv_obj_get_style_y(row, 0);
+            lv_obj_t *replacement = scene_row(v, v->current.room_list, i, error);
+            if (!replacement) continue;
+            lv_obj_move_to_index(replacement, index);
+            lv_obj_delete(row); row = replacement;
+            lv_obj_set_y(row, y);
+            orb_home_profile_layout(v->current.room_list);
+            orb_round_list_update(v->current.room_list);
+            (void)orb_round_list_prepare_row(v->current.room_list, row);
+            v->current.scene_errors ^= bit;
+        }
+        if (disabled != lv_obj_has_state(row, LV_STATE_DISABLED)) {
+            if (disabled) { orb_kit_press_cancel(row); lv_obj_add_state(row, LV_STATE_DISABLED); }
+            else lv_obj_remove_state(row, LV_STATE_DISABLED);
+        }
+    }
+    char status[64]; orb_home_ui_stale_header(v, status, sizeof(status));
+    if (status[0]) failed = false;
+    else if (v->model->scene_pending) snprintf(status, sizeof(status), "Running…");
+    else if (failed) snprintf(status, sizeof(status), ORB_ICON_WARNING_FILL " %s",
+        !strcmp(v->model->error, "Home is busy") ? "Home is busy" : "Couldn’t run");
+    else if (v->scene_feedback_at) snprintf(status, sizeof(status), "Requested");
+    lv_obj_t *label = v->current.room_status;
+    bool changed = strcmp(lv_label_get_text(label), status) != 0;
+    bool done = !strcmp(status, "Requested");
+    if (!changed && !v->outcome_changed && done == (v->current.outcome != NULL)) {
+        orb_home_ui_wait(label, status, &v->wait);
+        return;
+    }
+    if (changed) lv_label_set_text(label, status);
+    orb_kit_breathe(label, false); /* Retire the old wait before changing its base ink. */
+    lv_color_t colour = failed ? ORB_RED : SECONDARY;
+    if (!lv_color_eq(lv_obj_get_style_text_color(label, 0), colour)) lv_obj_set_style_text_color(label, colour, 0);
+    lv_opa_t opacity = failed ? LV_OPA_COVER : ORB_KIT_SECONDARY_OPA;
+    if (lv_obj_get_style_text_opa(label, 0) != opacity) lv_obj_set_style_text_opa(label, opacity, 0);
+    orb_home_ui_wait(label, status, &v->wait);
     orb_home_ui_check(v->current.page, &v->current.outcome, !strcmp(status, "Requested"),
         v->outcome_changed, 122, 65);
     v->outcome_changed = false;

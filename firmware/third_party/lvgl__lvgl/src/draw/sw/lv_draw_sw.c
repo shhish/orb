@@ -1,3 +1,4 @@
+#include "../../../include/lvgl/core/lv_refr_profile.h"
 /**
  * @file lv_draw_sw.c
  *
@@ -421,6 +422,7 @@ static int32_t wait_for_finish(lv_draw_unit_t * draw_unit)
 #endif
 static void execute_drawing(lv_draw_task_t * t)
 {
+    uint64_t refr_started = lv_refr_profile_start();
 #if defined(CONFIG_ORB_DISPLAY_DRAW_PROFILE) && CONFIG_ORB_DISPLAY_DRAW_PROFILE
     uint64_t profile_started = lv_draw_sw_profile_time_us();
 #endif
@@ -481,6 +483,7 @@ static void execute_drawing(lv_draw_task_t * t)
     }
 
 
+    lv_refr_profile_task(t, refr_started);
     LV_PROFILER_DRAW_END;
 #if defined(CONFIG_ORB_DISPLAY_DRAW_PROFILE) && CONFIG_ORB_DISPLAY_DRAW_PROFILE
     lv_draw_sw_profile_record(t, (uint32_t)(lv_draw_sw_profile_time_us() - profile_started));

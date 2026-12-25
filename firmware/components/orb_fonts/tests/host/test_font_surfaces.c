@@ -24,6 +24,7 @@ static unsigned notice_count(lv_obj_t *root)
 
 static void choose_text(const char *value)
 {
+    parity_wait_ready();
     lv_obj_t *label = find_text(parity_root(), value);
     parity_check(label != NULL, value);
     lv_obj_scroll_to_view_recursive(label, LV_ANIM_OFF);
@@ -37,24 +38,24 @@ static void notice_lifetime(void)
     font_surfaces_switch(0, false);
     parity_navigate(ORB_SHELL_ACCESSIBILITY); parity_advance(720);
     choose_text("Text size");
-    choose_text("Larger"); font_surfaces_complete(true); parity_advance(64);
+    choose_text("Larger"); font_surfaces_complete(true); parity_advance(64); parity_wait_ready();
     assert(notice_count(parity_root()) == 1 && orb_fonts_content_size() == ORB_CONTENT_SIZE_DEFAULT);
     choose_text("Default"); /* successful no-op clears the previous failure */
     assert(!orb_fonts_pending() && notice_count(parity_root()) == 0);
-    choose_text("Larger"); font_surfaces_complete(true); parity_advance(64);
+    choose_text("Larger"); font_surfaces_complete(true); parity_advance(64); parity_wait_ready();
     assert(notice_count(parity_root()) == 1);
     orb_shell_back(parity_shell); parity_advance(400);
     choose_text("Reduce motion"); /* unrelated successful setting clears the notice */
     assert(notice_count(parity_root()) == 0);
     choose_text("Text size");
-    choose_text("Larger"); font_surfaces_complete(true); parity_advance(64);
+    choose_text("Larger"); font_surfaces_complete(true); parity_advance(64); parity_wait_ready();
     assert(notice_count(parity_root()) == 1);
     choose_text("Larger"); choose_text("Default");
-    font_surfaces_complete(false); parity_advance(64);
+    font_surfaces_complete(false); parity_advance(64); parity_wait_ready();
     assert(notice_count(parity_root()) == 0 && orb_fonts_content_size() == ORB_CONTENT_SIZE_DEFAULT);
     choose_text("Larger");
     orb_shell_back(parity_shell); parity_advance(400); /* leave detail before completion */
-    font_surfaces_complete(true); parity_advance(64);
+    font_surfaces_complete(true); parity_advance(64); parity_wait_ready();
     assert(notice_count(parity_root()) == 0);
     choose_text("Text size");
     choose_text("Larger");
@@ -62,12 +63,12 @@ static void notice_lifetime(void)
     parity_navigate(ORB_SHELL_ACCESSIBILITY); parity_advance(400);
     if (find_text(parity_root(), "Larger")) { orb_shell_back(parity_shell); parity_advance(400); }
     choose_text("Reduce motion"); /* must not reattach an abandoned font request */
-    font_surfaces_complete(true); parity_advance(64);
+    font_surfaces_complete(true); parity_advance(64); parity_wait_ready();
     assert(notice_count(parity_root()) == 0);
     if (!find_text(parity_root(), "Larger")) choose_text("Text size");
-    choose_text("Larger"); font_surfaces_complete(true); parity_advance(64);
+    choose_text("Larger"); font_surfaces_complete(true); parity_advance(64); parity_wait_ready();
     assert(notice_count(parity_root()) == 1);
-    choose_text("Larger"); font_surfaces_complete(false); parity_advance(64);
+    choose_text("Larger"); font_surfaces_complete(false); parity_advance(64); parity_wait_ready();
     assert(notice_count(parity_root()) == 0 && orb_fonts_content_size() == ORB_CONTENT_SIZE_LARGER);
     puts("font notices: once, no-op/coalesced success, local/outer leave and retry success passed");
 }

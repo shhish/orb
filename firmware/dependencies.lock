@@ -50,7 +50,7 @@ dependencies:
       require: private
       version: '>=4.4.2'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.2.1
   espressif/esp_websocket_client:
@@ -134,30 +134,16 @@ dependencies:
       path: third_party/lvgl__lvgl
       type: local
     version: 9.6.0~1
-  waveshare/esp_lcd_touch_cst9217:
-    component_hash: f755f8e3ae61df23413256a6a447e367a4b844538229c183ff0e89dbbdc15319
-    dependencies:
-    - name: espressif/esp_lcd_touch
-      registry_url: https://components.espressif.com
-      require: public
-      version: ^1.1.0
-    - name: idf
-      require: private
-      version: '>=4.4.2'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 2.0.0
 direct_dependencies:
 - espressif/cjson
 - espressif/esp_codec_dev
 - espressif/esp_lcd_co5300
+- espressif/esp_lcd_touch
 - espressif/esp_websocket_client
 - espressif/mdns
 - espressif/network_provisioning
 - joltwallet/littlefs
 - lvgl/lvgl
-- waveshare/esp_lcd_touch_cst9217
-manifest_hash: 358404007dc4f834d7ae61bb6088427379711e527068a2a33ff77d1250e987ab
+manifest_hash: 41263afc70e4e3d081e198f840dea9a34d8411a89bd6f474d4d6f5535d5be980
 target: esp32s3
 version: 3.0.0

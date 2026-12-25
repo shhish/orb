@@ -1,3 +1,4 @@
+#include "orb_screen_build.h"
 /* HIG §§1/3/4/8: power telemetry is ordinary content, with the existing
  * inset ring and measured labels. This descriptor owns no power service. */
 #include "charging_screen.h"
@@ -47,27 +48,36 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     /* The inert wrapper keeps shell gesture ownership and adds no ink. */
     lv_obj_set_clickable(root, false);
     lv_obj_set_event_bubble(root, true);
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context,
-        ORB_SHELL_CHARGING, &projection) && projection.model && projection.model->data &&
-        projection.model->size == sizeof(state->model))
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
-    state->view.ring = orb_kit_ring_create(root, 213, 12,
-        colour(ORB_DELIGHT_GRAY, state->model.contrast));
-    /* The title remains neutral even when the charging state changes colour. */
-    state->title = orb_kit_rim_title_inset_create(root, "Battery", ORB_LABEL);
-    state->view.icon = orb_kit_page_label(root, ORB_ICON_LIGHTNING_FILL,
-        ORB_TEXT_TITLE3, true, 233, 143, 96, 1, ORB_LABEL);
-    state->view.number = orb_kit_page_label(root, "—",
-        ORB_TEXT_LARGE_TITLE, true, 233, 201, 280, 1, ORB_LABEL);
-    /* The PMU supplies no completion estimate; preserve the original caption. */
-    state->view.caption = orb_kit_page_label(root, "",
-        ORB_TEXT_FOOTNOTE2, false, 233, 288, 330, 1, ORB_KIT_SECONDARY);
-    if (!state->view.ring || !state->title || !state->view.icon ||
-        !state->view.number || !state->view.caption) return false;
-    apply(state);
-    state->initial_update = true;
+    if (orb_screen_build_first(instance)) {
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context,
+            ORB_SHELL_CHARGING, &projection) && projection.model && projection.model->data &&
+            projection.model->size == sizeof(state->model))
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+    }
+    unsigned chunk = 0;
+    ORB_SCREEN_BUILD(instance, chunk, 1) {
+        state->view.ring = orb_kit_ring_create(root, 213, 12,
+            colour(ORB_DELIGHT_GRAY, state->model.contrast));
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 6) {
+        /* The title remains neutral even when the charging state changes colour. */
+        state->title = orb_kit_rim_title_inset_create(root, "Battery", ORB_LABEL);
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 3) {
+        state->view.icon = orb_kit_page_label(root, ORB_ICON_LIGHTNING_FILL,
+            ORB_TEXT_TITLE3, true, 233, 143, 96, 1, ORB_LABEL);
+        state->view.number = orb_kit_page_label(root, "—",
+            ORB_TEXT_LARGE_TITLE, true, 233, 201, 280, 1, ORB_LABEL);
+        /* The PMU supplies no completion estimate; preserve the original caption. */
+        state->view.caption = orb_kit_page_label(root, "",
+            ORB_TEXT_FOOTNOTE2, false, 233, 288, 330, 1, ORB_KIT_SECONDARY);
+        if (!state->view.ring || !state->title || !state->view.icon ||
+            !state->view.number || !state->view.caption) return false;
+        apply(state);
+        state->initial_update = true;
+    }
     orb_screen_page_bind(instance, NULL, state->title);
     return true;
 }

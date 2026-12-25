@@ -91,6 +91,13 @@ LV_ATTRIBUTE_TIMER_HANDLER uint32_t lv_timer_handler(void)
     lv_timer_t * next;
     lv_timer_t * timer_active;
     lv_ll_t * timer_head = timer_ll_p;
+    /* ORB PATCH: a timer runs at most once per handler pass. Upstream restarts
+     * the list whenever a callback creates or deletes a timer; a callback that
+     * does so and outlasts its own period is due again at every restart, so
+     * the pass never ends and refresh/input starve (seen on the board: the UI
+     * held the LVGL lock for 4 s while warm navigation captures repeated). */
+    static uint32_t pass;
+    if(++pass == 0) pass = 1;
     do {
         state_p->timer_deleted             = false;
         state_p->timer_created             = false;
@@ -101,6 +108,11 @@ LV_ATTRIBUTE_TIMER_HANDLER uint32_t lv_timer_handler(void)
              *So get next element until the current is surely valid*/
             next = lv_ll_get_next(timer_head, timer_active);
 
+            if(timer_active->pass == pass) {
+                timer_active = next;
+                continue;
+            }
+            timer_active->pass = pass;
             if(lv_timer_exec(timer_active)) {
                 /*If a timer was created or deleted then this or the next item might be corrupted*/
                 if(state_p->timer_created || state_p->timer_deleted) {
@@ -182,6 +194,7 @@ lv_timer_t * lv_timer_create(lv_timer_cb_t timer_xcb, uint32_t period, void * us
     new_timer->last_run = lv_tick_get();
     new_timer->user_data = user_data;
     new_timer->auto_delete = true;
+    new_timer->pass = 0;
 #if LV_USE_EXT_DATA
     new_timer->ext_data.free_cb = NULL;
     new_timer->ext_data.data = NULL;

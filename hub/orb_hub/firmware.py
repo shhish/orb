@@ -202,12 +202,18 @@ def make_offer(manifest: dict | None, fw: str, failed: dict | None, base_url: st
 
     install follows the channel (dev: now, stable: idle), except that a version this device already failed to
     install (it rolled back, or the download or check failed) is offered with "ask": installing it again on
-    its own would just loop.
+    its own would just loop. The failure belongs to the build that failed: a rebuilt image that reuses
+    the version number is a different image and installs normally. A record without a build (from before
+    builds were recorded) still holds back every build of its version.
     """
     if manifest is None or not is_newer(manifest, fw):
         return {"available": False}
     install = INSTALL_POLICY[manifest["channel"]]
-    if failed and failed.get("version") == manifest["version"]:
+    if (
+        failed
+        and failed.get("version") == manifest["version"]
+        and failed.get("build", manifest["build"]) == manifest["build"]
+    ):
         install = "ask"
     return {
         **({"kind": "assets"} if manifest.get("kind") == "assets" else {}),

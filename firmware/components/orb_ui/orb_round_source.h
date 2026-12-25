@@ -98,3 +98,11 @@ void orb_round_text_dots_release(lv_draw_buf_t *dots);
 #define ORB_ROUND_IDLE_MS 50u
 void orb_round_idle_watch(lv_obj_t *obj);
 bool orb_round_idle(void);
+
+uint32_t orb_round_source_hash(lv_obj_t *obj, const lv_area_t *origin, uint32_t hash, bool root);
+bool orb_round_source_trailing(lv_obj_t *child, int width, int x, int child_width);
+
+/* Caller has retired draw leases and released its pose accounting. */
+void orb_round_source_release_payload(round_chord_row_t *row);
+
+void orb_round_text_reclaim(lv_event_t *, lv_draw_buf_t *);

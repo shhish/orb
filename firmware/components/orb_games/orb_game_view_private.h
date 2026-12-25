@@ -37,7 +37,7 @@ struct orb_game_view {
     lv_obj_t *root, *canvas, *title, *detail, *best, *hud_title;
     lv_obj_t *close, *settings, *primary, *finish, *garden;
     lv_obj_t *controls_track, *settings_list, *settings_label, *settings_icon, *art, *stage_dots, *timer_ring;
-    lv_obj_t *arrows[4], *score_hit, *score_clip, *score, *old_score;
+    lv_obj_t *score_hit, *score_clip, *score, *old_score;
     lv_obj_t *big_score, *done, *replay, *bonus, *hud_time, *life[3];
     orb_game_kind_t kind;
     orb_game_view_action_cb_t callback;
@@ -59,6 +59,10 @@ struct orb_game_view {
     uint32_t score_value, best_value, scene_at, roll_at;
     uint8_t lives;
     game_scene_t scene;
+    unsigned scenes_ready;
+    uint32_t hud_score;
+    uint8_t hud_stage;
+    bool hud_dirty;
     bool first, save_error, controls, repaint_chrome;
     orb_content_size_t content_size;
     bool bold, reduced, opaque;
@@ -103,3 +107,8 @@ void game_action_content(orb_game_view_t *v, lv_obj_t **slot, const char *captio
 void game_sprite_disc(lv_layer_t *layer, int x, int y, int radius, uint32_t colour,
                       uint8_t opacity, int border);
 void game_sprite_draw(lv_layer_t *layer, const orb_game_sprite_t *sprite);
+
+lv_obj_t *game_plain(lv_obj_t *parent);
+lv_obj_t *game_text(lv_obj_t *parent, const char *value, int x, int y, int width, orb_text_style_t style);
+void game_clicked(lv_event_t *event);
+void game_scene_prepare(orb_game_view_t *v, game_scene_t scene);

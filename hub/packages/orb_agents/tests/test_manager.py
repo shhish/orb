@@ -84,3 +84,73 @@ async def test_polling_shutdown_cancels_inflight_refresh():
         assert manager.health["claude"] == "Discovery unavailable (TimeoutError)"
     assert manager._poll_task.done()
     assert slow.closed
+
+
+async def test_polling_switches_deadlines_and_refreshes_on_attachment(monkeypatch):
+    loop = asyncio.get_running_loop()
+    deadlines = asyncio.Queue()
+    refreshed = asyncio.Queue()
+    timeout_at = asyncio.timeout_at
+
+    def record_deadline(when):
+        deadlines.put_nowait(when - loop.time())
+        return timeout_at(when)
+
+    class RecordingAdapter(FakeAdapter):
+        async def refresh(self):
+            refreshed.put_nowait(None)
+
+    monkeypatch.setattr(asyncio, "timeout_at", record_deadline)
+    store = StateStore()
+    async with AgentManager(
+        store=store, adapters={"claude": RecordingAdapter(store)}
+    ) as agents:
+        async with asyncio.timeout(3):
+            await refreshed.get()
+            idle_delay = await deadlines.get()
+            assert idle_delay == pytest.approx(10.0, abs=0.2)
+
+            # One-shot control connections can open and close before polling
+            # resumes. They must not postpone the outstanding idle deadline.
+            agents.set_poll_active(True)
+            agents.set_poll_active(False)
+            assert await deadlines.get() <= idle_delay
+            assert refreshed.empty()
+
+            agents.set_poll_active(True)
+            await refreshed.get()
+            assert await deadlines.get() == pytest.approx(2.0, abs=0.2)
+            agents.set_poll_active(False)
+            assert await deadlines.get() == pytest.approx(10.0, abs=0.2)
+            assert refreshed.empty()
+
+
+async def test_a_burst_of_hooks_spawns_discovery_once_then_once_more(monkeypatch):
+    """About 20 sessions fire hooks on every prompt: coalesce, defer, never drop."""
+    monkeypatch.setattr("orb_agents.claude.HOOK_RECONCILE_FLOOR", 0.3)
+
+    class Counting(FakeAdapter):
+        refreshes = 0
+        invalidated = []
+
+        def invalidate_discovery(self, session_id):
+            self.invalidated.append(session_id)
+
+        async def refresh(self):
+            type(self).refreshes += 1
+            await asyncio.sleep(0)
+
+    store = StateStore()
+    adapter = Counting(store)
+    manager = AgentManager(
+        store=store, adapters={"claude": adapter}, poll_interval=3600
+    )
+    for index in range(10):
+        manager.wake_claude_discovery(f"s{index}")
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.1)
+    assert Counting.refreshes == 1  # the first hook reconciles at once
+    await asyncio.sleep(0.4)
+    assert Counting.refreshes == 2  # the rest coalesce into one deferred pass
+    assert len(Counting.invalidated) == 10
+    await manager.close()

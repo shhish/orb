@@ -1,5 +1,6 @@
 #include "orb_notifications_host.h"
 #include "orb_page.h"
+#include "orb_build.h"
 #include "orb_shell.h"
 
 _Static_assert((int)ORB_APP_NOTIFICATIONS_LIST == (int)ORB_SHELL_NOTIFICATIONS, "compatible Notifications route");
@@ -63,19 +64,28 @@ orb_notifications_page_t orb_notifications_host_compose(orb_notifications_host_t
     orb_app_host_t **slot = &host->screens[detail];
     if (!*slot) *slot = orb_app_host_create(host->preview, &(orb_app_host_config_t){
         .descriptor = detail ? orb_app_notifications_detail_descriptor : orb_app_notifications_list_descriptor,
-        .name = "Notifications",
+        .name = "Notifications", .model_bytes = sizeof(orb_app_notifications_model_t),
         .forget_on_detach = true, .command = command, .context = config->context,
         .allow_synthetic = allow_synthetic, .rim_finish = rim_finish});
-    /* Admit the empty framework instance before touching shared scaffold.
-     * A failed stage/commit leaves every original title/navigation node valid
-     * for the direct composer, including a refused LVGL parent allocation. */
-    if (!orb_app_host_attach(*slot, config->page))
+    orb_app_notifications_model_t model = {.view = host->view, .config = *config};
+    /* Staging keeps the old list alive until the detail's text and rows are
+     * ready. Committing an empty instance would destroy that held source. */
+    if (!orb_app_host_set_model(*slot, &model, sizeof(model)))
         return detail ? orb_notifications_view_detail(host->view, config) : orb_notifications_view_list(host->view, config);
-    orb_notifications_page_t page = orb_app_notifications_compose(orb_app_host_current(*slot), host->view, config);
+    if (!orb_app_host_attach(*slot, config->page)) {
+        if (orb_build_deferred()) return (orb_notifications_page_t){0};
+        return detail ? orb_notifications_view_detail(host->view, config) : orb_notifications_view_list(host->view, config);
+    }
+    orb_notifications_page_t page = orb_app_notifications_page(orb_app_host_current(*slot));
     if (page.title) lv_obj_set_parent(page.title, config->page);
     return page;
 }
 
 bool orb_notifications_host_tick(orb_notifications_host_t *host,
     const orb_notification_history_t *history, bool detail, uint32_t now)
-{ return host && orb_notifications_view_tick(host->view, history, detail, now); }
+{
+    if (!host || host->detail != detail) return false;
+    orb_screen_instance_t *current = orb_notifications_host_current(host);
+    return current && orb_notifications_view_owns_page(host->view, orb_screen_root(current)) &&
+        orb_notifications_view_tick(host->view, history, detail, now);
+}

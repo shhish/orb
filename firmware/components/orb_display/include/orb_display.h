@@ -135,6 +135,10 @@ void orb_display_account_cold_prepare(uint64_t elapsed_us);
 
 /* UI-thread only: finish queued bands before a quiet-fixture sample starts. */
 bool orb_display_drain(void);
+/* The LVGL callback the UI task is running now (0 when idle) and when it began. */
+uintptr_t orb_display_ui_callback(int64_t *since_us);
+/* UI-task timer observer feed for the attribution above. */
+void orb_display_attribute(uintptr_t callback, bool entering, int64_t now);
 
 /* UI-thread only, outside a display refresh: drain DMA and borrow its existing
  * internal arena for cold snapshot bands, then copy completed RGB565 rows to

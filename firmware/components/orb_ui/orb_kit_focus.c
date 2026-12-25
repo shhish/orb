@@ -105,6 +105,7 @@ static void focus_draw(lv_layer_t *layer, lv_area_t area, lv_opa_t opacity)
 static void focus_parent_event(lv_event_t *event)
 {
     kit_focus_group_t *group = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(group))) return;
     if (lv_event_get_code(event) == LV_EVENT_DELETE) {
         for (kit_focus_member_t *member = group->members; member; member = member->next) member->group = NULL;
         orb_kit_motion_cancel(group->parent, group, false);
@@ -164,6 +165,8 @@ static void focus_member_detach(kit_focus_member_t *member)
 static void focus_member_event(lv_event_t *event)
 {
     kit_focus_member_t *member = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(member))) return;
+    if (lv_event_get_code(event) != LV_EVENT_DELETE) return;
     focus_member_detach(member);
     lv_free(member);
 }
@@ -193,7 +196,7 @@ static kit_focus_member_t *focus_member(lv_obj_t *obj, bool create)
     kit_focus_member_t *member = lv_malloc_zeroed(sizeof(*member));
     if (!member) return NULL;
     *member = (kit_focus_member_t){.obj = obj, .group = group, .next = group->members};
-    if (!lv_obj_add_event_cb(obj, focus_member_event, LV_EVENT_DELETE, member)) { lv_free(member); return NULL; }
+    if (!lv_obj_add_event_cb(obj, focus_member_event, LV_EVENT_ALL, member)) { lv_free(member); return NULL; }
     group->members = member;
     /* All mutable style slots are admitted at construction. Focus transfer
      * and its animation can then change them without allocating LVGL payload. */

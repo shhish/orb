@@ -1,5 +1,7 @@
 # Building, flashing and developing Orb
 
+This is about the first version, in `firmware/`. What runs on Orb now is in `os/`, and [os/README.md](../os/README.md) covers it. A new board still starts here, because this is what joins Wi-Fi and pairs with the hub.
+
 Everything you need to build the firmware, run the simulator, flash a board and work on the hub. The [README](../README.md) is the tour; this is the workshop.
 
 ## Quick start
@@ -81,6 +83,28 @@ saved or overridden configuration enables `CONFIG_ORB_DEVTOOLS`. If that guard
 fires, remove only `firmware/build-stable/sdkconfig` and repeat the stable
 command. `orb-hub release` signs and publishes the supplied image; it does not
 build it or change its configuration when `--channel stable` is selected.
+
+## Panic recovery policy
+
+Normal dev and stable images disable `CONFIG_ESP_DEBUG_OCDAWARE` and enable
+`CONFIG_ESP_TASK_WDT_PANIC`. CMake fails if the effective saved configuration
+contradicts either setting or the focused defaults policy drifts. This checkout
+had no tracked saved `firmware/sdkconfig`; its seed now carries the same policy.
+Kconfig expands the seed on the lead's next configure.
+
+For a deliberate JTAG session only, use `scripts/idf.sh --jtag-debug build`.
+This explicitly opts into `sdkconfig.debug.defaults` in isolated `build-jtag/`;
+USB/debugger-attached panics may halt there. Never distribute that image.
+Stable rejects this opt-in. Remove only the isolated debug sdkconfig to reset
+old debug choices. Returning to `scripts/idf.sh build` selects normal recovery.
+The supervisor watches awake UI progress and outermost LVGL lock holds at 4 s,
+and display fences at 3 s. Sleep disables UI progress monitoring and removes
+UI's TWDT subscription; lock and transport monitoring remain active. A lost
+completion preserves hardware-owned buffers until panic/reboot. The panic-entry capture uses the IDF 6.1 architecture-to-common handler
+via the linker's `--wrap=esp_panic_handler`; its IRAM/RTC placement and interception
+need checking in the device ELF. The lead must
+exercise these paths with USB attached and OpenOCD stopped, then inspect the
+retained coredump and hub receipt before accepting a release.
 
 ## Simulator
 

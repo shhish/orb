@@ -2,11 +2,12 @@ import asyncio
 import json
 import secrets
 from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from orb_agents.hooks import HookServer
-from orb_agents.models import AgentError, Session
+from orb_agents.models import AgentError, Decision, Session
 from orb_agents.store import StateStore
 
 
@@ -278,14 +279,33 @@ async def test_shutdown_cancels_pending_permission():
 
 
 @pytest.mark.asyncio
-async def test_permission_expires_with_deny():
+async def test_unanswered_permission_leaves_claudes_own_prompt_open():
     store = StateStore()
     server = HookServer(store, secrets.token_urlsafe(32), approval_timeout=0.01)
+    call = {"tool_name": "Write", "tool_input": {}}
+    data = await server.handle(payload("PermissionRequest", **call))
+    # No decision at all: neither an allow nor a deny the owner never gave.
+    assert data == {}
+    assert not store.pending_approvals()
+    session = store.get("claude:test-session")
+    assert session.state == "needs_approval"
+    assert session.waiting_for == "Permission in Claude"
+    await server.handle(payload("PostToolUse", **call))
+    assert store.get("claude:test-session").state == "working"
+
+
+@pytest.mark.asyncio
+async def test_closed_store_gives_no_decision():
+    store = StateStore()
+    server = HookServer(store, secrets.token_urlsafe(32))
+    store.update(Session("claude:test-session", "claude", "cli", "", "/tmp"))
+    store.request_approval = AsyncMock(
+        return_value=Decision("deny", "Agent service is closed", "closed")
+    )
     data = await server.handle(
         payload("PermissionRequest", tool_name="Write", tool_input={})
     )
-    assert data["hookSpecificOutput"]["decision"]["behavior"] == "deny"
-    assert not store.pending_approvals()
+    assert data == {}
 
 
 @pytest.mark.asyncio

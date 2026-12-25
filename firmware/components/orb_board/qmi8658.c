@@ -222,7 +222,9 @@ esp_err_t qmi8658_motion(orb_motion_sample_t *out)
 {
     uint8_t raw[12];
     ESP_RETURN_ON_FALSE(s_dev && out, ESP_ERR_INVALID_STATE, TAG, "not initialised/argument");
-    if (s_mode == ORB_IMU_MODE_UNKNOWN || esp_timer_get_time() < s_ready_us) return ESP_ERR_NOT_FINISHED;
+    /* An unknown profile is a real failure, not an unbounded warm-up. */
+    if (s_mode == ORB_IMU_MODE_UNKNOWN) return ESP_ERR_INVALID_STATE;
+    if (esp_timer_get_time() < s_ready_us) return ESP_ERR_NOT_FINISHED;
     bool gyro_on = s_mode == ORB_IMU_MODE_ACTIVE_224;
     ESP_RETURN_ON_ERROR(rd(REG_AX_L, raw, gyro_on ? sizeof(raw) : 6), TAG, "read motion");
     float accel[3], gyro[3] = {0}, a[3], g[3];

@@ -23,6 +23,7 @@ extern orb_shell_snapshot_t parity_status;
 extern uint32_t parity_now;
 void parity_check(bool ok, const char *why);
 void parity_advance(unsigned ms);
+void parity_wait_ready(void);
 void parity_shell_create(bool fixture);
 void parity_navigate(orb_shell_surface_t surface);
 bool parity_tap_text(const char *text); /* exact visible text, never child indices */

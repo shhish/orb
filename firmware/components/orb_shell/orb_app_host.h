@@ -48,6 +48,8 @@ const void *orb_app_host_model(const orb_app_host_t *host, size_t *size);
 /* Creates the screen as the page's last child, then restores saved context. */
 bool orb_app_host_attach(orb_app_host_t *host, lv_obj_t *page);
 /* Saves and closes the screen when it lives under page; never refuses. */
+/* Context backing replaced/freed when closing the current single route. */
+size_t orb_app_host_close_reclaim_bytes(const orb_app_host_t *host);
 void orb_app_host_detach_page(orb_app_host_t *host, lv_obj_t *page);
 orb_screen_instance_t *orb_app_host_current(orb_app_host_t *host);
 /* A changed environment projection, and the screen's time-driven poll. */
@@ -67,3 +69,11 @@ bool orb_app_host_twist(orb_app_host_t *host, int detents, bool *changed);
  * so preview/benchmark copies never alias or replay the source. */
 bool orb_app_host_clone(orb_app_host_t **destination, orb_app_host_t *source, bool preview);
 bool orb_app_host_restore(orb_app_host_t **destination, orb_app_host_t **saved);
+
+/* Self-paced, atomic top-layer admission; parent/source stays visible until
+ * completion. Host destruction cancels its timer and owns the wrapper. */
+bool orb_app_host_attach_async(orb_app_host_t *host, lv_obj_t *parent);
+bool orb_app_host_admission_failed(const orb_app_host_t *host);
+
+/* Move the complete presentation, including an asynchronous staging cover. */
+void orb_app_host_foreground(orb_app_host_t *host);

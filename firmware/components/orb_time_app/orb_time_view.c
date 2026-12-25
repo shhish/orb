@@ -12,8 +12,9 @@
 static const orb_rim_config_t s_rim = {.start_angle = 270, .sweep_angle = 360};
 static void action(lv_event_t *event);
 static orb_time_view_t *create(lv_obj_t *parent, bool preview, const orb_time_commands_t *commands);
+static orb_time_view_t *create_base(lv_obj_t *, bool, const orb_time_commands_t *, bool);
 static void scroll_chrome(orb_time_view_t *v);
-static void peer_delete(orb_time_view_t *v);
+void tv_peer_delete(orb_time_view_t *v);
 
 typedef struct {
     const char *primary, *secondary, *caption, *secondary_glyph;
@@ -296,6 +297,7 @@ static void page_action(orb_time_view_t *v, int a, int64_t now)
 static void action(lv_event_t *event)
 {
     orb_time_view_t *v = lv_event_get_user_data(event);
+    if (v->build_pending) return;
     if (v->paging || v->drag.active || v->preview) return;
     tv_remember(v);
     int a = (int)(intptr_t)lv_obj_get_user_data(lv_event_get_target_obj(event));
@@ -399,72 +401,17 @@ static void scroll_chrome(orb_time_view_t *v)
     orb_scroll_edge_follow(v->list, 32, hidden ? 24 : 0);
 }
 
-static void lap_scroll(lv_event_t *event)
+void tv_lap_scroll(lv_event_t *event)
 {
     orb_time_view_t *v = lv_event_get_user_data(event);
     if (lv_event_get_target_obj(event) != v->list) return;
     scroll_chrome(v);
 }
 
-/* The newest split labels the Laps capsule; only a new lap touches it. */
-static void laps_label(orb_time_view_t *v)
-{
-    if (!v->laps_link) return;
-    lv_obj_set_hidden(v->laps_link, v->model.lap_count == 0);
-    if (!v->model.lap_count) return;
-    char split[32], label[48], reserve[48];
-    tv_stopwatch_text(split, sizeof(split), v->model.laps_us[v->model.lap_count - 1]);
-    snprintf(label, sizeof(label), "Lap %u · %s", v->model.lap_total, split);
-    /* Reserve this label's own digit shape: the capsule keeps its width
-     * between laps and widens only when a split gains a digit. */
-    snprintf(reserve, sizeof(reserve), "%s", label);
-    for (char *c = reserve; *c; ++c) if (*c >= '0' && *c <= '9') *c = '8';
-    orb_kit_button_set_value(v->laps_link, label, reserve);
-}
-
-static void laps(orb_time_view_t *v)
-{
-    if (v->lap_total == v->model.lap_total) return;
-    v->lap_total = v->model.lap_total;
-    laps_label(v);
-    for (unsigned i = lv_obj_get_child_count(v->list); i > 0; --i) {
-        lv_obj_t *child = lv_obj_get_child(v->list, (int)i - 1);
-        if (child != v->summary) lv_obj_delete(child);
-    }
-    unsigned count = v->model.lap_count, fastest = 0, slowest = 0;
-    for (unsigned i = 1; i < count; ++i) {
-        if (v->model.laps_us[i] < v->model.laps_us[fastest]) fastest = i;
-        if (v->model.laps_us[i] > v->model.laps_us[slowest]) slowest = i;
-    }
-    for (unsigned i = 0; i < count; ++i) {
-        unsigned index = count - i - 1;
-        char name[24], split[40];
-        snprintf(name, sizeof(name), "Lap %u", v->model.lap_total - i);
-        tv_stopwatch_text(split, sizeof(split), v->model.laps_us[index]);
-        const char *glyph = ORB_ICON_FLAG;
-        if (count > 1 && fastest != slowest && index == fastest) glyph = ORB_ICON_ARROW_UP;
-        else if (count > 1 && fastest != slowest && index == slowest) glyph = ORB_ICON_ARROW_DOWN;
-        lv_obj_t *row = orb_kit_row_create(v->list, &(orb_kit_row_config_t){
-            .title = name, .subtitle = split, .glyph = glyph,
-            .accent = count > 1 && fastest != slowest && index == slowest ? ORB_RED : TV_ACCENT,
-        });
-        /* Only real lap rows enter the kit's viewport cache. A full-height
-         * nested container would incorrectly retain every offscreen lap. */
-        lv_obj_set_y(row, TV_LAP_ROWS + (int)i * 84);
-        orb_kit_row_set_text_role(row, ORB_KIT_ROW_TEXT_TITLE, ORB_TEXT_TABULAR);
-        orb_kit_row_set_text_role(row, ORB_KIT_ROW_TEXT_SUBTITLE, ORB_TEXT_TABULAR);
-        lv_obj_set_event_bubble(row, true);
-    }
-    /* A short list can still scroll its first row up under the header. */
-    int rows_bottom = TV_LAP_ROWS + (int)count * 84 - 12;
-    lv_obj_set_style_pad_bottom(v->list, count ? LV_MAX(0, TV_LAP_ANCHOR + (LAP_VIEW_BOTTOM - LAP_VIEW_TOP) - rows_bottom) : 0, 0);
-    if (v->contrast) tv_contrast_apply(v->list);
-    orb_kit_list_apply(v->list);
-}
 
 void tv_remember(orb_time_view_t *v)
 {
-    if (v->preview) return;
+    if (v->preview || v->build_pending) return;
     if (v->sheet) {
         if (v->list) v->sheet_scroll[v->sheet] = lv_obj_get_scroll_y(v->list);
     } else if (v->reminder_detail || v->due_view) {
@@ -515,7 +462,7 @@ static void stopwatch_state(orb_time_view_t *v, page_state_t *s)
      * sweeps each elapsed minute, replacing the tick marker that crossed the
      * title. A paused stopwatch's ring stops with the service snapshot. */
     ring_value(v, (float)(v->model.stopwatch_elapsed_us / 1000 % 60000) / 60000.f);
-    laps(v);
+    if (v->lap_total != v->model.lap_total) tv_laps(v);
 }
 
 static void alarm_state(orb_time_view_t *v, page_state_t *s)
@@ -616,142 +563,6 @@ void tv_update(orb_time_view_t *v)
     page_update(v);
 }
 
-void tv_build_navigation(orb_time_view_t *v)
-{
-    v->navigation = orb_kit_page_dots_create(v->content, 4);
-    orb_kit_page_dots_set_active(v->navigation, (unsigned)v->page, TV_ACCENT);
-    /* The kit paints position; a single nonpainted segmented target supplies
-     * the touch alternative without hand-built dot geometry. */
-    tv_hit(v->navigation, 233, 419, 208, 46, PAGE_NAV, v);
-}
-
-lv_obj_t *tv_sheet_list(orb_time_view_t *v)
-{
-    lv_obj_t *list = tv_plain(v->content);
-    lv_obj_set_size(list, 466, 252); lv_obj_set_pos(list, 0, 140);
-    lv_obj_set_scrollable(list, true); lv_obj_set_clickable(list, true);
-    lv_obj_set_scroll_dir(list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
-    orb_scroll_edge_follow(list, 24, 24);
-    orb_kit_scroll_arc_attach(list);
-    return list;
-}
-
-static void build_stopwatch(orb_time_view_t *v)
-{
-    v->elapsed = tv_text(v->content, "00:00.00", 233, TV_STATUS_Y, 300, ORB_TEXT_HEADLINE,
-        ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR);
-    orb_kit_value_set(v->elapsed, "00:00.00", "88:88:88.88");
-    lv_obj_set_hidden(v->elapsed, true);
-    v->list = tv_sheet_list(v);
-    lv_obj_set_height(v->list, LAP_VIEW_BOTTOM - LAP_VIEW_TOP);
-    lv_obj_add_event_cb(v->list, lap_scroll, LV_EVENT_SCROLL, v);
-    v->summary = tv_plain(v->list); lv_obj_set_size(v->summary, 466, LAP_VIEW_BOTTOM - LAP_VIEW_TOP);
-    lv_obj_set_floating(v->summary, true); lv_obj_set_pos(v->summary, 0, 0);
-    /* Review finding 21: the newest split is a centred capsule in the
-     * caption's slot, 26 px clear of the controls, that opens the laps. */
-    v->laps_link = tv_capsule(v, v->summary, "Laps", false, LAPS_MORE);
-    tv_semantic(v->laps_link, "Laps");
-    lv_obj_update_layout(v->laps_link);
-    lv_obj_align(v->laps_link, LV_ALIGN_TOP_MID, 0, TV_SLOT_Y - LAP_VIEW_TOP - lv_obj_get_height(v->laps_link) / 2);
-    lv_obj_set_hidden(v->laps_link, true);
-}
-
-static void build_alarm(orb_time_view_t *v)
-{
-    v->secondary = tv_capsule(v, v->content, "Options", false, FINISH);
-    lv_obj_align(v->secondary, LV_ALIGN_TOP_MID, 0, TV_ALARM_ACTION_TOP);
-    v->switch_btn = orb_kit_switch_create(v->content, v->model.alarm_enabled, TV_ACCENT);
-    lv_obj_align(v->switch_btn, LV_ALIGN_TOP_MID, 0, 356);
-    tv_bind(v, v->switch_btn, ALARM_TOGGLE);
-    v->sw_sem = tv_text(v->switch_btn, "Set", 40, 23, 1, ORB_TEXT_FOOTNOTE2, 0);
-    lv_obj_set_style_opa(v->sw_sem, 0, 0); lv_obj_set_size(v->sw_sem, 1, 1);
-}
-
-static void build_page(orb_time_view_t *v)
-{
-    static const char *const names[] = {"Timer", "Stopwatch", "Alarm"};
-    if (v->page != ORB_TIME_PAGE_ALARM) {
-        v->ring = orb_kit_ring_create(v->content, TIMER_RING_RADIUS, TIMER_RING_WIDTH, TV_ACCENT);
-        v->ring_percent = -1;
-        v->timer_sampled = false;
-    }
-    if (v->page == ORB_TIME_PAGE_TIMER) {
-        /* Input and display are separate kit objects; the shell remains the
-         * sole crown recognizer, so an invisible slider never owns a touch. */
-        v->knob = orb_kit_rim_slider_create(v->content, TIMER_RING_RADIUS, TIMER_RING_WIDTH,
-            TV_ACCENT, 0, 1000, 0, NULL, NULL);
-        orb_kit_rim_slider_set_angles(v->knob, 270, 360);
-        lv_obj_set_clickable(v->knob, false); lv_obj_set_hidden(v->knob, true);
-    }
-    v->title = tv_rim_title(v, names[v->page]);
-    if (v->page == ORB_TIME_PAGE_STOPWATCH) build_stopwatch(v);
-    lv_obj_t *parent = v->summary ? v->summary : v->content;
-    tv_digits_show(v, parent, v->summary ? TV_STOPWATCH_HERO_Y - LAP_VIEW_TOP : TV_HERO_Y);
-    if (v->laps_link) lv_obj_move_to_index(v->laps_link, -1);
-    v->detail = tv_text(parent, "", 233, TV_CAPTION_Y, 330, ORB_TEXT_FOOTNOTE2, 0);
-    if (v->page == ORB_TIME_PAGE_ALARM)
-        orb_kit_value_set(v->detail, "", v->size == ORB_CONTENT_SIZE_AX3 ? "Custom days · Off" :
-            "Custom days · in 188 h 88 min");
-    tv_colour(v, v->detail, TV_SECONDARY);
-    if (v->page == ORB_TIME_PAGE_ALARM) build_alarm(v);
-    if (v->page != ORB_TIME_PAGE_STOPWATCH) {
-        v->status = tv_status(v, "Couldn’t save");
-        v->hint = tv_capsule(v, v->content, "Retry", false, SAVE_RETRY);
-        lv_obj_update_layout(v->hint);
-        lv_obj_align(v->hint, LV_ALIGN_TOP_MID, 0, v->page == ORB_TIME_PAGE_ALARM ? TV_ALARM_ACTION_TOP :
-            TV_SLOT_Y - lv_obj_get_height(v->hint) / 2);
-        lv_obj_set_hidden(v->status, true); lv_obj_set_hidden(v->hint, true);
-    }
-    tv_build_navigation(v);
-    v->position = 0; v->detent = -1;
-    tv_update(v);
-    if (v->page == ORB_TIME_PAGE_TIMER && v->ring) {
-        orb_kit_ring_set_presenter(v->ring, tv_digits_project, v);
-        if (v->arrival) orb_kit_ring_set_arrival(v->ring, v->ring_percent);
-    }
-    if (v->list) lv_obj_scroll_to_y(v->list, v->saved_scroll[v->page], LV_ANIM_OFF);
-    if (v->ring) lv_obj_move_to_index(v->ring, -1);
-    lv_obj_move_to_index(v->title, -1);
-    lv_obj_move_to_index(v->navigation, -1);
-}
-
-static void build_content(orb_time_view_t *v)
-{
-    /* A rebuild preempts any page gesture. An old preview/settle must never
-     * outlive an alert or accessibility rebuild and cover the new content. */
-    if (v->settle) lv_timer_pause(v->settle);
-    peer_delete(v); v->paging = v->pressed = v->system_rotary = false;
-    v->offset = v->velocity = v->drag_base = 0;
-    if (v->content) lv_obj_delete(v->content);
-    v->content = tv_plain(v->root); lv_obj_set_size(v->content, 466, 466);
-    v->primary = v->secondary = v->list = v->summary = v->laps_link = v->elapsed = v->digits = NULL;
-    v->suffix = v->ampm = v->switch_btn = v->hint = v->sw_sem = v->status = v->detail = NULL;
-    v->rem_time = v->rem_title = v->rem_snooze = v->rem_done = NULL;
-    v->repeat_label = v->snooze_label = v->format_label = NULL;
-    v->navigation = v->knob = v->ring = NULL;
-    v->primary_name[0] = v->secondary_name[0] = 0;
-    v->ringing_view = v->page == ORB_TIME_PAGE_ALARM && v->model.alarm_ringing;
-    v->alert = tv_alert_state(v);
-    v->lap_total = UINT32_MAX; v->ring_hidden = false; v->drag.active = false;
-    v->editing = v->error_shown = false;
-    v->size = orb_fonts_content_size(); v->bold = orb_fonts_bold_text();
-    v->opaque = orb_ui_reduce_transparency(); v->reduced = orb_ui_reduce_motion();
-    v->canvas = tv_plain(v->content); lv_obj_set_size(v->canvas, 466, 466);
-
-    if (v->sheet) { tv_build_sheet(v); tv_update(v); return; }
-    if (v->page == ORB_TIME_PAGE_REMINDER && !v->reminder_detail && !v->due_view) { tv_build_reminders(v); return; }
-    if (v->page == ORB_TIME_PAGE_REMINDER) {
-        orb_reminder_t selected;
-        if (!tv_reminder_selected(v, &selected)) {
-            v->reminder_detail = v->due_view = v->alert = false; tv_build_reminders(v); return;
-        }
-        tv_build_reminder(v, &selected);
-        return;
-    }
-    if (v->alert) { tv_build_alert(v); return; }
-    build_page(v);
-}
 
 void tv_contrast_apply(lv_obj_t *obj)
 {
@@ -771,13 +582,8 @@ void tv_contrast_apply(lv_obj_t *obj)
         tv_contrast_apply(lv_obj_get_child(obj, i));
 }
 
-void tv_build(orb_time_view_t *v)
-{
-    build_content(v);
-    if (v->contrast) tv_contrast_apply(v->content);
-}
 
-static void peer_delete(orb_time_view_t *v)
+void tv_peer_delete(orb_time_view_t *v)
 {
     if (v->peer) orb_time_view_destroy(v->peer);
     v->peer = NULL;
@@ -786,6 +592,13 @@ static void peer_delete(orb_time_view_t *v)
 static void page_offset(orb_time_view_t *v, float offset)
 {
     v->offset = offset;
+    /* Keep the complete source stationary until its neighbour can be painted. */
+    if (v->peer && v->peer->build_pending) {
+        lv_obj_set_x(v->content, 0); lv_obj_set_style_opa(v->content, 255, 0);
+        lv_obj_set_hidden(v->peer->root, true);
+        return;
+    }
+    if (v->peer) lv_obj_set_hidden(v->peer->root, false);
     if (v->reduced) {
         lv_obj_set_style_opa(v->content, (int)(255 * (1 - LV_MIN(1.f, fabsf(offset) / 494))), 0);
         if (v->peer) lv_obj_set_style_opa(v->peer->root, (int)(255 * LV_MIN(1.f, fabsf(offset) / 494)), 0);
@@ -801,6 +614,7 @@ static void settle_tick(lv_timer_t *timer)
     uint32_t now = lv_tick_get();
     float remaining = LV_MIN(.064f, (now - v->last_tick) / 1000.f);
     if (!v->paging) { lv_timer_pause(timer); return; }
+    if (v->peer && v->peer->build_pending) { v->last_tick = v->started = now; return; }
     if (v->reduced) {
         float progress = LV_MIN(1.f, (now - v->started) / 150.f);
         v->offset = v->settle_from + (v->target - v->settle_from) * progress;
@@ -819,7 +633,9 @@ static void settle_tick(lv_timer_t *timer)
         bool commit = v->target != 0;
         orb_time_page_t page = v->peer ? v->peer->page : v->page;
         lv_timer_pause(timer);
-        peer_delete(v); v->paging = false;
+        if (commit && v->budgeted) v->build_peer_source = true;
+        else tv_peer_delete(v);
+        v->paging = false;
         v->offset = v->velocity = 0;
         if (commit) { v->page = page; v->field = v->saved_field[page]; tv_build(v); }
         else { lv_obj_set_x(v->content, 0); lv_obj_set_style_opa(v->content, 255, 0); }
@@ -874,7 +690,9 @@ static void pointer_move(orb_time_view_t *v, lv_point_t p)
             int destination = (int)v->page + v->direction;
             v->paging = true;
             if (destination >= 0 && destination <= ORB_TIME_PAGE_REMINDER) {
-                v->peer = create(v->root, true, NULL);
+                if (v->budgeted) orb_build_slice_begin();
+                v->peer = create_base(v->root, true, NULL, v->budgeted);
+                if (v->budgeted) orb_build_end();
                 if (v->peer) {
                     v->peer->page = (orb_time_page_t)destination;
                     v->peer->field = destination == ORB_TIME_PAGE_TIMER ? 1 : 0;
@@ -891,6 +709,7 @@ static void pointer_move(orb_time_view_t *v, lv_point_t p)
 static void pointer(lv_event_t *event)
 {
     orb_time_view_t *v = lv_event_get_user_data(event);
+    if (v->build_pending) return;
     lv_event_code_t code = lv_event_get_code(event);
     lv_indev_t *input = lv_indev_active();
     /* Alerts are modal: no page swipe until their own action ends them. */
@@ -927,15 +746,18 @@ static void deleted(lv_event_t *event)
 {
     orb_time_view_t *v = lv_event_get_user_data(event);
     if (v->settle) lv_timer_delete(v->settle);
+    tv_admission_cancel(v);
     orb_memory_free(v);
 }
 
-static orb_time_view_t *create(lv_obj_t *parent, bool preview, const orb_time_commands_t *commands)
+static orb_time_view_t *create_base(lv_obj_t *parent, bool preview, const orb_time_commands_t *commands, bool deferred)
 {
     orb_time_view_t *v = orb_memory_calloc(ORB_MEMORY_WORKSPACE, 1, sizeof(*v));
     if (!v) return NULL;
+    v->budgeted = deferred && orb_build_active();
     v->preview = preview; v->field = 1; v->saved_field[ORB_TIME_PAGE_TIMER] = 1; v->commands = commands ? *commands : (orb_time_commands_t){0};
     v->root = tv_plain(parent); lv_obj_set_size(v->root, 466, 466);
+    lv_obj_set_hidden(v->root, preview && deferred);
     lv_obj_set_style_bg_color(v->root, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(v->root, LV_OPA_COVER, 0);
     lv_obj_set_clickable(v->root, true);
@@ -951,9 +773,26 @@ static orb_time_view_t *create(lv_obj_t *parent, bool preview, const orb_time_co
     if (v->model.alarm_ringing) v->page = ORB_TIME_PAGE_ALARM;
     else if (v->model.reminder_due) { v->page = ORB_TIME_PAGE_REMINDER; v->due_view = true; }
     v->arrival = !preview;
-    tv_build(v);
-    v->arrival = false;
+    if (!deferred) { tv_build(v); v->arrival = false; }
     return v;
+}
+
+static orb_time_view_t *create(lv_obj_t *parent, bool preview, const orb_time_commands_t *commands)
+{ return create_base(parent, preview, commands, false); }
+orb_time_view_t *orb_time_view_create_scaffold(lv_obj_t *parent, const orb_time_commands_t *commands)
+{ return create_base(parent, false, commands, true); }
+bool orb_time_view_build_step(orb_time_view_t *v, orb_screen_instance_t *instance, unsigned *chunk)
+{
+    v->build_plan = orb_screen_build_plan(instance);
+    tv_build_content(v);
+    bool pending = v->build_plan && v->build_plan->yielded;
+    v->build_plan = NULL;
+    if (pending) return true;
+    ORB_SCREEN_BUILD(instance, *chunk, 1) {
+        if (v->contrast) tv_contrast_apply(v->content);
+        v->arrival = false;
+    }
+    return true;
 }
 
 orb_time_view_t *orb_time_view_create(lv_obj_t *parent, const orb_time_commands_t *commands) { return create(parent, false, commands); }
@@ -965,7 +804,7 @@ void orb_time_view_select(orb_time_view_t *v, orb_time_page_t page)
     if (v->model.alarm_ringing) page = ORB_TIME_PAGE_ALARM;
     tv_remember(v);
     if (v->settle) lv_timer_pause(v->settle);
-    peer_delete(v); v->paging = false;
+    tv_peer_delete(v); v->paging = false;
     v->page = page; v->field = v->saved_field[page];
     v->sheet = 0; v->reminder_detail = false; v->due_view = page == ORB_TIME_PAGE_REMINDER && v->model.reminder_due;
     orb_time_snapshot(orb_time_now_us(), &v->model);
@@ -1007,6 +846,8 @@ void orb_time_view_restore(orb_time_view_t *v, const orb_time_view_context_t *co
     /* Alerts keep their service-owned priority and ringing latch. Restoring
      * navigation is never a Stop, Snooze or Save. */
     if (v->model.alarm_ringing || v->model.reminder_due) return;
+    bool reuse_timer = !v->build_pending && v->page == ORB_TIME_PAGE_TIMER && context->page == ORB_TIME_PAGE_TIMER &&
+        !v->sheet && !context->sheet && !v->alert && !v->reminder_detail && !context->reminder_detail;
     memcpy(v->saved_scroll, context->scroll, sizeof(v->saved_scroll));
     memcpy(v->sheet_scroll, context->sheet_scroll, sizeof(v->sheet_scroll));
     memcpy(v->saved_field, context->fields, sizeof(v->saved_field));
@@ -1014,8 +855,12 @@ void orb_time_view_restore(orb_time_view_t *v, const orb_time_view_context_t *co
     v->reminder_id = context->reminder_id; v->reminder_detail = context->reminder_detail;
     v->reminder_scroll = context->detail_scroll;
     v->due_view = false;
-    tv_build(v);
-    if (v->reminder_detail && v->list) lv_obj_scroll_to_y(v->list, context->detail_scroll, LV_ANIM_OFF);
+    /* A restored ordinary Timer already has the admitted geometry. Rebuilding
+     * it here would undo the sliced create with a second synchronous build. */
+    if (reuse_timer) { tv_update(v); orb_kit_arrival_complete(v->content, false); }
+    else tv_build(v);
+    if (!v->build_pending && v->reminder_detail && v->list)
+        lv_obj_scroll_to_y(v->list, context->detail_scroll, LV_ANIM_OFF);
 }
 
 size_t orb_time_view_state_size(void) { return sizeof(orb_time_view_t); }
@@ -1030,7 +875,7 @@ lv_obj_t *orb_time_view_scroll(const orb_time_view_t *v) { return v ? v->list : 
 
 bool orb_time_view_rotary(orb_time_view_t *v, orb_time_rotary_t *owner)
 {
-    if (!v || !owner) return false;
+    if (!v || !owner || v->build_pending) return false;
     orb_time_snapshot(orb_time_now_us(), &v->model);
     v->rotary_field = v->field;
     v->rotary_scroll = v->list && (v->sheet != 2 || !option_visible(v));
@@ -1105,7 +950,7 @@ void orb_time_view_rotary_finish(orb_time_view_t *v)
 
 void orb_time_view_poll(orb_time_view_t *v)
 {
-    if (!v) return;
+    if (!v || v->build_pending) return;
     orb_time_snapshot(orb_time_now_us(), &v->model);
     if (v->model.alarm_ringing) {
         tv_remember(v);
@@ -1132,7 +977,9 @@ void orb_time_view_poll(orb_time_view_t *v)
     if (v->ringing_view != (v->page == ORB_TIME_PAGE_ALARM && v->model.alarm_ringing) ||
         v->size != orb_fonts_content_size() || v->bold != orb_fonts_bold_text() ||
         v->opaque != orb_ui_reduce_transparency() || v->reduced != orb_ui_reduce_motion()) { tv_remember(v); tv_build(v); }
-    else tv_update(v);
+    else if (v->budgeted && v->page == ORB_TIME_PAGE_STOPWATCH && !v->sheet && v->lap_total != v->model.lap_total) {
+        tv_remember(v); tv_build(v);
+    } else tv_update(v);
     if (v->peer) orb_time_view_poll(v->peer);
 }
 

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "orb_kit.h"
+#include "orb_glass_cache.h"
 #include "orb_memory.h"
 #include "orb_model.h"
 #include "orb_time.h"
@@ -45,7 +46,11 @@ static size_t retained(void)
 {
     lv_mem_monitor_t monitor;
     lv_mem_monitor(&monitor);
-    return monitor.total_size;
+    /* Shared geometry may now survive both fixtures in the smaller compact
+     * cache. This receipt measures Time's tree/rows, not global mask residency. */
+    orb_glass_build_stats_t masks;
+    orb_glass_build_stats(&masks);
+    return monitor.total_size - masks.bytes;
 }
 static void settle(void)
 {

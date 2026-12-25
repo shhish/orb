@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import logging
 import time
 from functools import partial
 from pathlib import Path
@@ -21,6 +22,8 @@ from orb_hub.session_wire import (
     check_wire,
     encoded,
 )
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "COALESCE_SECONDS",
@@ -235,13 +238,33 @@ class SessionHub:
     async def _run(self):
         while True:
             await asyncio.sleep(COALESCE_SECONDS)
-            await self._expire()
-            if self._manage_units and self.store.clock() - self._units_refreshed >= 60:
-                await self.refresh_units()
-            for subscriber in self.delivery.subscribers.values():
-                self.delivery.refresh(subscriber)
-                self.delivery.refresh_usage(subscriber)
-                self.delivery.refresh_weather(subscriber)
+            try:
+                await self._expire()
+                if self._manage_units and self.store.clock() - self._units_refreshed >= 60:
+                    await self.refresh_units()
+                for subscriber in list(self.delivery.subscribers.values()):
+                    try:
+                        self.delivery.refresh(subscriber)
+                        self.delivery.refresh_usage(subscriber)
+                        self.delivery.refresh_weather(subscriber)
+                    except LinkError as error:
+                        log.warning(
+                            "session delivery wire limit for %s (%s): %s",
+                            subscriber.link.device_id,
+                            error.code,
+                            error.msg,
+                        )
+                    except Exception as error:
+                        log.warning(
+                            "session delivery error for %s (%s)",
+                            subscriber.link.device_id,
+                            type(error).__name__,
+                            exc_info=error,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log.warning("sessions worker iteration error (%s)", type(error).__name__, exc_info=error)
 
     async def show_card(self, value, *, device_id=None, answer_handler=None, source=None):
         return await self.supervisor.spawn(
@@ -283,6 +306,10 @@ class SessionHub:
 
     def list_sessions(self, *args, **kwargs):
         return self.store.list_sessions(*args, **kwargs)
+
+    def message_targets(self, device_id):
+        focus, remainder, _ = self.store.selection(device_id)
+        return [session for session in (*focus, *remainder) if session["can_message"]]
 
     def check_source(self, *args, **kwargs):
         return self.store.check_source(*args, **kwargs)
@@ -327,6 +354,31 @@ class SessionHub:
         subscriber = self.delivery.subscribers.get(link)
         if subscriber is not None:
             self.delivery.sync_cards(subscriber, replay=True)
+
+    def publish_assistant_job(self, device_id, params):
+        for subscriber in self.delivery.subscribers.values():
+            link = subscriber.link
+            if link.device_id == device_id and "room" in link.caps:
+                self.delivery.enqueue(subscriber, "assistant.job", params)
+
+    def refresh_interest(self, link, entered, *, waking=False):
+        """Replay current provider values through the ordered delivery worker."""
+        subscriber = self.delivery.subscribers.get(link)
+        if subscriber is None:
+            return
+        if waking:
+            subscriber.prefs = None
+            self.delivery.refresh_prefs(subscriber)
+        if "agents" in entered and link.interest.wants("agents"):
+            self.delivery.refresh(subscriber, force=True)
+        if "usage" in entered and link.interest.wants("usage"):
+            subscriber.usage = None
+            subscriber.usage_replay = True
+            subscriber.usage_sent = float("-inf")
+            self.delivery.refresh_usage(subscriber)
+        if "weather" in entered and link.interest.wants("weather"):
+            subscriber.weather = None
+            self.delivery.refresh_weather(subscriber)
 
     def delivery_allowed(self, *args, **kwargs):
         return self.delivery.delivery_allowed(*args, **kwargs)

@@ -10,4 +10,14 @@ config ORB_OPEN_LATENCY_FIXES
         same-source bench_open control with lazy fonts and full-page construction.
         Navigation accounting remains available in both cases.
 
+config ORB_ADMISSION_PROFILE
+    bool "Profile screen admission units and slices"
+    default n
+    help
+        Log INFO admit_prof records for every admission unit/slice taking over
+        8 ms, with surface, stable unit name, microseconds and gross LVGL object
+        creations. Emit one summary per settled, interrupted or destroyed open.
+        Diagnostic only: inclusive nested timings can include profiler logging;
+        summary totals count only outer slices. No model text or identifiers.
+
 endmenu

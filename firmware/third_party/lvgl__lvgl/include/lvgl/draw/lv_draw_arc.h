@@ -98,6 +98,18 @@ void lv_draw_arc_get_area(int32_t x, int32_t y, uint16_t radius,  lv_value_preci
                           lv_value_precise_t end_angle,
                           int32_t w, bool rounded, lv_area_t * area);
 
+/**
+ * Normalise an angle in degrees into [0, 360).
+ * @param angle     angle in degrees
+ * @return          normalised angle in [0, 360)
+ */
+static inline lv_value_precise_t lv_arc_normalise_angle(lv_value_precise_t angle)
+{
+    while(angle < 0.0f) angle += 360.0f;
+    while(angle >= 360.0f) angle -= 360.0f;
+    return angle;
+}
+
 /**********************
  *      MACROS
  **********************/

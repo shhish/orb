@@ -126,6 +126,10 @@ typedef struct {
     bool ellipsised;
 } orb_kit_rim_text_info_t;
 lv_obj_t *orb_kit_rim_title_create(lv_obj_t *parent, const char *text, lv_color_t colour);
+/* Covered admission only: same geometry and pixels, with one raster half
+ * attempted per prepare_step(). Finish preparation before exposing the tree. */
+lv_obj_t *orb_kit_rim_title_create_lazy(lv_obj_t *parent, const char *text, lv_color_t colour);
+bool orb_kit_rim_prepare_step(lv_obj_t *obj);
 lv_obj_t *orb_kit_rim_title_inset_create(lv_obj_t *parent, const char *text, lv_color_t colour);
 /* Use on a title (including a two-colour title) when adding/removing a full
  * rim ring. Rebuilds the cached text while idle; never call from draw/scroll. */
@@ -137,6 +141,7 @@ lv_obj_t *orb_kit_rim_title_two_colour_create(lv_obj_t *parent, const char *text
                                              lv_color_t colour, const char *suffix);
 lv_obj_t *orb_kit_rim_date_create(lv_obj_t *parent, const char *weekday, const char *day);
 lv_obj_t *orb_kit_rim_caption_create(lv_obj_t *parent, const char *text);
+lv_obj_t *orb_kit_rim_caption_create_lazy(lv_obj_t *parent, const char *text);
 /* Apps uses Caption 2 emphasized white; hints default to secondary Footnote 2.
  * Styling rebuilds the prepared caption while idle, retaining radius 212. */
 bool orb_kit_rim_caption_set_style(lv_obj_t *obj, orb_text_style_t style,
@@ -211,7 +216,12 @@ typedef struct {
     lv_color_t accent;
     bool show_switch;
     bool checked;
+    /* Initial immutable geometry and live lanes for prepared/lazy builders. */
+    bool full_title, live_accent;
+    const char *live_subtitle, *live_value;
+    bool deferred; /* Shared page admission attaches switch/live lanes later. */
 } orb_kit_row_config_t;
+void orb_kit_row_populate_switch(lv_obj_t *row, bool checked);
 lv_obj_t *orb_kit_row_create(lv_obj_t *list, const orb_kit_row_config_t *config);
 void orb_kit_row_set_value(lv_obj_t *row, const char *value);
 void orb_kit_row_set_live_value(lv_obj_t *row, const char *value, const char *reserve_template);
@@ -267,6 +277,8 @@ int32_t orb_kit_reader_whole_lines(lv_obj_t *reader, int32_t available);
  * display's next refresh after its content or requested height changes, its
  * height becomes orb_kit_reader_whole_lines() of the height the caller set.
  * orb_kit_detail_page() readers do this already; other readers opt in. */
+/* Refit an already registered reader when a covered candidate becomes live. */
+bool orb_kit_reader_invalidate(lv_obj_t *reader);
 void orb_kit_reader_snap(lv_obj_t *reader);
 
 /* Glossary §1.3: the text, or its longest prefix of whole code points that
@@ -303,3 +315,5 @@ void orb_kit_rim_text_set_opa(lv_obj_t *obj, lv_opa_t opacity);
 
 #include "orb_kit_controls_motion.h"
 #include "orb_kit_effects.h"
+
+bool orb_kit_list_apply_deferred(lv_obj_t *list);

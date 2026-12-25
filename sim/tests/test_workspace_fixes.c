@@ -1,3 +1,4 @@
+#include "sim_admission.h"
 /* Behavior regressions use the production workspace and isolated model data. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@ static void advance(unsigned ms)
     }
     lv_refr_now(s_display);
 }
+static void ready(void) { CHECK(sim_admission_wait(s_shell, advance)); }
 static lv_obj_t *find(lv_obj_t *root, const char *text)
 {
     if (!lv_obj_is_visible(root)) return NULL;
@@ -96,7 +98,7 @@ static void receipts(void)
         orb_shell_select_card(s_shell, card.id); advance(1200);
         tap_text(close ? "Allow" : "Deny");
         orb_answer_t answer; CHECK(orb_model_peek_answer(&answer));
-        CHECK(orb_model_complete_answer(card.id, &answer, true, NULL)); advance(200);
+        CHECK(orb_model_complete_answer(card.id, &answer, true, NULL)); advance(200); ready();
         CHECK(orb_shell_surface(s_shell) == ORB_SHELL_CARD);
         CHECK(find(orb_shell_root(s_shell), "Delivered"));
         advance(2000); /* More than the former 600 ms reward departure. */

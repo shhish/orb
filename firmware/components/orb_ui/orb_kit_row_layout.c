@@ -1,4 +1,7 @@
+#include "orb_home_profile.h"
 #include "orb_kit_row.h"
+#include "orb_kit_row_lazy.h"
+#include "orb_ui_private.h"
 
 #include <string.h>
 
@@ -50,14 +53,43 @@ static void row_ink(lv_obj_t *label, int32_t *top, int32_t *height)
 /* A row has immutable lanes. Measuring before setting DOTS matters: LVGL
  * temporarily replaces the label's tail with dots, so first restore its
  * semantic text through a CLIP refresh rather than measuring a previous fit. */
+/* Layout revisits the same semantic lanes while fitting a title and admitting
+ * its live reservation. Keep their metrics by font revision, including shared
+ * reservations across rows. PSRAM only; allocation failure measures normally. */
+typedef struct {
+    uint32_t revision;
+    const lv_font_t *font;
+    int32_t spacing, width;
+    char text[128];
+} row_metric_t;
+
 static int32_t row_text_width(lv_obj_t *label, orb_text_style_t style, orb_text_variant_t variant)
 {
     const lv_font_t *font = orb_font_variant(style, variant);
-    lv_text_attributes_t attributes = {
-        .letter_space = orb_text_style_info(style)->letter_space,
-        .text_flags = LV_TEXT_FLAG_EXPAND,
-    };
-    return lv_text_get_width(lv_label_get_text(label), strlen(lv_label_get_text(label)), font, &attributes);
+    const char *text = lv_label_get_text(label);
+    int32_t spacing = orb_text_style_info(style)->letter_space;
+    static row_metric_t *s_metrics;
+    static unsigned s_next;
+    if (!s_metrics) {
+        s_metrics = orb_ui_alloc(16 * sizeof(*s_metrics));
+        if (s_metrics) memset(s_metrics, 0, 16 * sizeof(*s_metrics));
+    }
+    uint32_t revision = orb_fonts_revision();
+    if (s_metrics)
+        for (unsigned i = 0; i < 16; i++) {
+            const row_metric_t *metric = &s_metrics[i];
+            if (metric->font == font && metric->revision == revision && metric->spacing == spacing &&
+                !strcmp(metric->text, text)) return metric->width;
+        }
+    lv_text_attributes_t attributes = {.letter_space = spacing, .text_flags = LV_TEXT_FLAG_EXPAND};
+    size_t length = strlen(text);
+    int32_t width = lv_text_get_width(text, length, font, &attributes);
+    if (s_metrics && length < sizeof(s_metrics[0].text)) {
+        row_metric_t *metric = &s_metrics[s_next++ % 16];
+        *metric = (row_metric_t){.font = font, .revision = revision, .spacing = spacing, .width = width};
+        memcpy(metric->text, text, length + 1);
+    }
+    return width;
 }
 
 static unsigned row_text_lines(lv_obj_t *label, orb_text_style_t style, orb_text_variant_t variant,
@@ -75,7 +107,7 @@ static void row_restore_text(lv_obj_t *label)
 {
     if (!label) return;
     lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_CLIP);
-    lv_obj_update_layout(label);
+    orb_home_profile_layout(label);
 }
 
 /* Headline is Semibold in its regular variant (Bold with Bold Text). Smaller
@@ -96,7 +128,7 @@ static void row_set_lines(lv_obj_t *label, int32_t width, orb_text_style_t style
                     ((int32_t)lines - 1) * orb_text_line_space(style, variant));
     lv_label_set_max_lines(label, (int32_t)lines);
     lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_update_layout(label);
+    orb_home_profile_layout(label);
 }
 
 static void row_fit_line(lv_obj_t *label, int32_t width, orb_text_style_t first,
@@ -254,6 +286,7 @@ static void row_layout_ax(lv_obj_t *row, kit_row_t *state, int32_t width)
 
 void orb_kit_row_layout(lv_obj_t *row, kit_row_t *state)
 {
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_TEXT);
     int32_t width = ROW_SOURCE_W - ROW_TEXT_X - 16;
     bool ax = orb_fonts_content_size() == ORB_CONTENT_SIZE_AX3;
     row_restore_text(state->title);
@@ -290,3 +323,79 @@ void orb_kit_row_layout(lv_obj_t *row, kit_row_t *state)
     else row_layout_default(row, state, width);
 }
 
+/* Geometry-only preparation uses the production fitter, including glyph ink,
+ * full-title stepping and AX value stacking. No disc, mask, icon decode,
+ * press feedback, observer, floating live lane or chord source is built. */
+static int32_t measure_fit(lv_obj_t *row, kit_row_t *state, const orb_kit_row_config_t *config)
+{
+    orb_kit_row_layout(row, state);
+    if (config->full_title) {
+        state->full_title = state->wrap_title = true;
+        orb_kit_row_layout(row, state);
+    }
+    if (config->live_subtitle) {
+        state->live[ORB_KIT_ROW_TEXT_SUBTITLE] = state->subtitle;
+        state->subtitle_variant = ORB_TEXT_TABULAR;
+        lv_label_set_text(state->subtitle, config->live_subtitle);
+        orb_kit_row_layout(row, state);
+    }
+    if (config->live_value) {
+        state->value_variant = ORB_TEXT_TABULAR;
+        lv_label_set_text(state->value, config->live_value);
+        orb_kit_row_layout(row, state);
+    }
+    return lv_obj_get_height(row);
+}
+
+/* A construction job can reuse its own floating measuring row. Measuring
+ * every reserved slot with a new temporary subtree spent five object creates
+ * per slot before any semantic row was populated. No cache outlives its job. */
+lv_obj_t *orb_kit_row_measure_begin(lv_obj_t *list)
+{
+    lv_obj_t *row = lv_obj_create(list);
+    lv_obj_remove_style_all(row); lv_obj_set_floating(row, true);
+    lv_obj_set_size(row, ROW_SOURCE_W, ORB_KIT_ROW_H);
+    lv_obj_set_style_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_create(row);
+    for (unsigned i = 0; i < 3; i++) lv_label_create(row);
+    return row;
+}
+
+int32_t orb_kit_row_measure_cached(lv_obj_t *row, const orb_kit_row_config_t *config)
+{
+    lv_obj_set_size(row, ROW_SOURCE_W, ORB_KIT_ROW_H);
+    kit_row_t state = {.row = row, .list = lv_obj_get_parent(row),
+        .disc = lv_obj_get_child(row, 0), .title = lv_obj_get_child(row, 1),
+        .subtitle = config->subtitle ? lv_obj_get_child(row, 2) : NULL,
+        .value = config->value ? lv_obj_get_child(row, 3) : NULL};
+    lv_label_set_text(state.title, config->title ? config->title : "");
+    lv_obj_set_hidden(lv_obj_get_child(row, 2), !state.subtitle);
+    lv_obj_set_hidden(lv_obj_get_child(row, 3), !state.value);
+    if (state.subtitle) lv_label_set_text(state.subtitle, config->subtitle);
+    if (state.value) lv_label_set_text(state.value, config->value);
+    return measure_fit(row, &state, config);
+}
+
+int32_t orb_kit_row_measure(lv_obj_t *list, const orb_kit_row_config_t *config)
+{
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_GEOMETRY);
+    lv_obj_t *row = lv_obj_create(list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_floating(row, true);
+    lv_obj_set_size(row, ROW_SOURCE_W, ORB_KIT_ROW_H);
+    kit_row_t state = {.row = row, .list = list};
+    state.disc = lv_obj_create(row);
+    state.title = lv_label_create(row);
+    lv_label_set_text(state.title, config->title ? config->title : "");
+    if (config->subtitle) {
+        state.subtitle = lv_label_create(row);
+        lv_label_set_text(state.subtitle, config->subtitle);
+    }
+    if (config->value) {
+        state.value = lv_label_create(row);
+        lv_label_set_text(state.value, config->value);
+    }
+    int32_t height = measure_fit(row, &state, config);
+    lv_obj_delete(row);
+    return height;
+}

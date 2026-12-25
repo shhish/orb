@@ -33,8 +33,14 @@ static void add_bytes(size_t bytes)
         &s_peak, &previous, used, memory_order_relaxed, memory_order_relaxed)) {}
 }
 
+static size_t allocation_size(const void *pointer)
+{
+    return pointer ? ((const allocation_t *)pointer - 1)->bytes : 0;
+}
+
 void lv_mem_init(void)
 {
+    lv_mem_set_size_cb(allocation_size);
     /* CLIB has no pool lifecycle. In particular, never erase a live charge. */
 }
 

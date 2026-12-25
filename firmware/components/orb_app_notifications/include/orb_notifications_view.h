@@ -47,3 +47,7 @@ bool orb_notifications_view_tick(orb_notifications_view_t *view,
     const orb_notification_history_t *history, bool detail, uint32_t now);
 lv_color_t orb_notifications_source_colour(const orb_notification_source_t *source);
 void notification_reading_text(char *out, size_t capacity, const char *text);
+
+void orb_notifications_view_reset_page(orb_notifications_view_t *, lv_obj_t *);
+/* Age handles are usable only by the complete instance that owns them. */
+bool orb_notifications_view_owns_page(const orb_notifications_view_t *, const lv_obj_t *);

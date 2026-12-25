@@ -25,7 +25,7 @@ bool tv_reminder_selected(orb_time_view_t *v, orb_reminder_t *out)
         *out = v->model.active_reminder; v->reminder_id = out->id; return true;
     }
     for (unsigned i = 0; i < v->model.reminder_count; ++i) {
-        if (orb_time_reminder_get(i, out) && out->id == v->reminder_id) return true;
+        if (tv_reminder_get(v, i, out) && out->id == v->reminder_id) return true;
     }
     return false;
 }
@@ -50,16 +50,17 @@ static void actions(orb_time_view_t *v, const char *secondary, int secondary_com
 void tv_build_alert(orb_time_view_t *v)
 {
     bool alarm = v->page == ORB_TIME_PAGE_ALARM;
-    ring(v);
-    v->title = tv_rim_title(v, alarm ? "Alarm" : "Timer");
-    tv_digits_show(v, v->content, TV_HERO_Y);
-    v->detail = tv_text(v->content, "", 233, TV_ALARM_CAPTION_Y, 300, ORB_TEXT_FOOTNOTE2, 0);
-    tv_colour(v, v->detail, TV_SECONDARY);
-    /* Repeat restarts the same countdown, as Snooze defers the same alarm. */
-    actions(v, alarm ? "Snooze" : "Repeat", alarm ? ALARM_SNOOZE : TIMER_REPEAT, "Stop", PRIMARY);
-    tv_alert_update(v);
-    lv_obj_move_to_index(v->ring, -1);
-    lv_obj_move_to_index(v->title, -1);
+    ORB_BUILD_PART(v->build_plan) { ring(v); }
+    ORB_BUILD_PART(v->build_plan) { v->title = tv_rim_title(v, alarm ? "Alarm" : "Timer"); }
+    tv_digits_build_step(v, v->content, TV_HERO_Y);
+    if (v->build_plan && v->build_plan->yielded) return;
+    ORB_BUILD_PART(v->build_plan) {
+        v->detail = tv_text(v->content, "", 233, TV_ALARM_CAPTION_Y, 300, ORB_TEXT_FOOTNOTE2, 0);
+        tv_colour(v, v->detail, TV_SECONDARY);
+        actions(v, alarm ? "Snooze" : "Repeat", alarm ? ALARM_SNOOZE : TIMER_REPEAT, "Stop", PRIMARY);
+        tv_alert_update(v);
+        lv_obj_move_to_index(v->ring, -1); lv_obj_move_to_index(v->title, -1);
+    }
 }
 
 /* Caption, then title; centred while short, scrolling from the top once
@@ -83,26 +84,30 @@ static void reminder_layout(orb_time_view_t *v)
 
 void tv_build_reminder(orb_time_view_t *v, const orb_reminder_t *reminder)
 {
-    if (v->alert) ring(v);
-    v->title = tv_rim_title(v, "Reminders");
-    lv_obj_t *body = tv_plain(v->content);
-    lv_obj_set_size(body, 466, TV_BODY_BOTTOM - TV_BODY_TOP); lv_obj_set_pos(body, 0, TV_BODY_TOP);
-    lv_obj_set_scrollable(body, true); lv_obj_set_clickable(body, true);
-    lv_obj_set_scroll_dir(body, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
-    v->list = body;
-    /* Body lines fit the chord at the body's top edge inside the alert ring.
-     * The bell leads the caption inline, leaving three title lines. */
-    v->rem_time = tv_text(body, "", 233, 0, 280, ORB_TEXT_FOOTNOTE2, ORB_TEXT_TABULAR);
-    tv_colour(v, v->rem_time, TV_SECONDARY);
-    v->rem_title = tv_text(body, reminder->title[0] ? reminder->title : "Reminder", 233, 0, 310,
-        ORB_TEXT_HEADLINE, ORB_TEXT_EMPHASIZED);
-    orb_scroll_edge_follow(body, 12, 16); orb_kit_scroll_arc_attach(body);
-    actions(v, "In 1 hour", REMINDER_SNOOZE, "Done", REMINDER_DONE);
-    tv_alert_update(v);
-    reminder_layout(v);
-    lv_obj_scroll_to_y(body, v->reminder_scroll, LV_ANIM_OFF);
-    if (v->alert) { lv_obj_move_to_index(v->ring, -1); lv_obj_move_to_index(v->title, -1); }
+    ORB_BUILD_PART(v->build_plan) { if (v->alert) ring(v); }
+    ORB_BUILD_PART(v->build_plan) { v->title = tv_rim_title(v, "Reminders"); }
+    ORB_BUILD_PART(v->build_plan) {
+        lv_obj_t *body = tv_plain(v->content);
+        lv_obj_set_size(body, 466, TV_BODY_BOTTOM - TV_BODY_TOP); lv_obj_set_pos(body, 0, TV_BODY_TOP);
+        lv_obj_set_scrollable(body, true); lv_obj_set_clickable(body, true);
+        lv_obj_set_scroll_dir(body, LV_DIR_VER);
+        lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_OFF);
+        v->list = body;
+        /* Body lines fit the chord at the body's top edge inside the alert ring.
+         * The bell leads the caption inline, leaving three title lines. */
+        v->rem_time = tv_text(body, "", 233, 0, 280, ORB_TEXT_FOOTNOTE2, ORB_TEXT_TABULAR);
+        tv_colour(v, v->rem_time, TV_SECONDARY);
+        v->rem_title = tv_text(body, reminder->title[0] ? reminder->title : "Reminder", 233, 0, 310,
+            ORB_TEXT_HEADLINE, ORB_TEXT_EMPHASIZED);
+        orb_scroll_edge_follow(body, 12, 16); orb_kit_scroll_arc_attach(body);
+    }
+    ORB_BUILD_PART(v->build_plan) {
+        actions(v, "In 1 hour", REMINDER_SNOOZE, "Done", REMINDER_DONE);
+        tv_alert_update(v);
+        reminder_layout(v);
+        lv_obj_scroll_to_y(v->list, v->reminder_scroll, LV_ANIM_OFF);
+        if (v->alert) { lv_obj_move_to_index(v->ring, -1); lv_obj_move_to_index(v->title, -1); }
+    }
 }
 
 /* HIG §§5/8 and review finding 17: the failure is named in words beside a

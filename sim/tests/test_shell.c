@@ -1,5 +1,6 @@
 /* Public-contract regressions for the device shell. Synthetic fixtures only.
  * Drive actual LVGL pointer input: opening a menu must not invoke an action. */
+#include "sim_admission.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,8 @@ static struct { unsigned count; orb_shell_action_t last; } s_actions;
 
 static uint32_t tick(void) { return s_now; }
 static void settle_page(void);
+static void settle_entry(void);
+static void settle_admission(unsigned milliseconds);
 
 static void boot_back(void)
 {
@@ -196,6 +199,7 @@ static void dump_labels(lv_obj_t *root)
 }
 static void tap(const char *caption)
 {
+    if (!strcmp(caption, "Reply")) settle_entry();
     lv_obj_t *button = find_control(orb_shell_root(s_shell), caption);
     if (!button) {
         orb_voice_state_t state; CHECK(orb_model_get_voice(&state));
@@ -771,6 +775,7 @@ static void flat_motion_noise(void)
 
 static void drag(int x1, int y1, int x2, int y2)
 {
+    settle_entry();
     s_input.point = (lv_point_t){x1, y1};
     s_input.state = LV_INDEV_STATE_PRESSED;
     lv_indev_read(s_pointer);
@@ -784,6 +789,7 @@ static void drag(int x1, int y1, int x2, int y2)
     s_input.state = LV_INDEV_STATE_RELEASED;
     lv_indev_read(s_pointer);
     for (unsigned i = 0; i < 40; i++) settle();
+    settle_entry();
 }
 
 static void shell_navigation_and_answers(void)
@@ -1032,7 +1038,8 @@ static void lazy_screen_lifetimes(void)
 {
     orb_shell_snapshot_t m = connected();
     fresh(&m);
-    for (unsigned i = 0; i < 40; i++) settle();
+    settle_entry();
+    settle_admission(4000); /* Include the canonical idle Home cache in both inventories. */
     unsigned baseline = object_count(orb_shell_root(s_shell));
     const orb_shell_surface_t surfaces[] = {
         ORB_SHELL_STACK, ORB_SHELL_APPS, ORB_SHELL_AGENTS, ORB_SHELL_SESSION,
@@ -1044,10 +1051,11 @@ static void lazy_screen_lifetimes(void)
         for (unsigned i = 0; i < sizeof(surfaces) / sizeof(surfaces[0]); i++) {
             orb_shell_navigate(s_shell, surfaces[i]);
             for (unsigned frame = 0; frame < 40; frame++) settle();
-            header_painted();
+            settle_entry(); header_painted();
         }
         orb_shell_navigate(s_shell, ORB_SHELL_FACE);
         for (unsigned frame = 0; frame < 40; frame++) settle();
+        settle_entry();
         /* Leaving an app must release its LVGL tree, not merely hide it. */
         CHECK(object_count(orb_shell_root(s_shell)) == baseline);
     }
@@ -1233,6 +1241,7 @@ static void contrast_and_demo_truthfulness(void)
     orb_shell_navigate(s_shell, ORB_SHELL_FACE);
     m.demo = true;
     update(&m);
+    settle_page(); /* Cold Face construction now preserves the source until ready. */
     CHECK(label("10:09"));
     CHECK(!label("Connected"));
     m.demo = false;
@@ -1241,9 +1250,25 @@ static void contrast_and_demo_truthfulness(void)
     CHECK(!label("Demo"));
 }
 
+static void settle_admission(unsigned milliseconds)
+{
+    for (unsigned elapsed = 0; elapsed < milliseconds; elapsed += 20) settle();
+}
 static void settle_page(void)
 {
-    for (unsigned frame = 0; frame < 40; frame++) settle();
+    settle_admission(800);
+    CHECK(sim_admission_wait(s_shell, settle_admission));
+}
+
+static void settle_entry(void)
+{
+    CHECK(sim_admission_wait(s_shell, settle_admission));
+    orb_shell_open_metrics_t metrics;
+    orb_shell_open_metrics(s_shell, &metrics);
+    for (unsigned i = 0; i < 100 && metrics.active; i++) {
+        settle(); orb_shell_open_metrics(s_shell, &metrics);
+    }
+    CHECK(!metrics.active);
 }
 
 static orb_card_t choice_fixture(void)

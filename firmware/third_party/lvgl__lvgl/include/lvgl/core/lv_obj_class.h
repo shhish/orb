@@ -47,6 +47,11 @@ typedef void (*lv_obj_class_event_cb_t)(lv_obj_class_t * class_p, lv_event_t * e
  * GLOBAL PROTOTYPES
  **********************/
 
+/* ORB PATCH: UI-owner diagnostic counter; unsigned deltas tolerate wrap. */
+#if defined(CONFIG_ORB_ADMISSION_PROFILE) && CONFIG_ORB_ADMISSION_PROFILE
+uint32_t lv_obj_get_created_count(void);
+#endif
+
 /**
  * Create an object form a class descriptor
  * @param class_p   pointer to a class

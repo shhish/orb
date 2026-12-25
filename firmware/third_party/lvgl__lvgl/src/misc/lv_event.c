@@ -476,6 +476,7 @@ const char * lv_event_code_get_name(lv_event_code_t code)
 #endif /*LV_USE_TRANSLATION*/
 
         /* Special event flags */
+        ENUM_CASE(EVENT_GET_RECLAIM_SIZE);
         case LV_EVENT_LAST:
         case LV_EVENT_LAST_CUSTOM:
         case LV_EVENT_PREPROCESS:

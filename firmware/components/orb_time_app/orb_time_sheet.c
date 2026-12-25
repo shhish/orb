@@ -1,3 +1,4 @@
+#include "orb_screen_kit.h"
 #include "orb_time_view_internal.h"
 #include "orb_sound.h"
 
@@ -31,7 +32,7 @@ uint32_t tv_reminder_signature(const orb_time_view_t *v)
     uint32_t hash = 2166136261u ^ v->model.save_error;
     for (unsigned i = 0; i < v->model.reminder_count; ++i) {
         orb_reminder_t reminder;
-        if (!orb_time_reminder_get(i, &reminder)) break;
+        if (!tv_reminder_get(v, i, &reminder)) break;
         char when[96], row[192];
         tv_reminder_when(&reminder, v->model.clock_now, when, sizeof(when), reminder.due);
         snprintf(row, sizeof(row), "%u|%s|%s", (unsigned)reminder.id, reminder.title, when);
@@ -44,12 +45,14 @@ uint32_t tv_reminder_signature(const orb_time_view_t *v)
 static void reminder_action(lv_event_t *event)
 {
     orb_time_view_t *v = lv_event_get_user_data(event);
-    if (v->paging || v->drag.active || v->preview) return;
+    /* Match the shared action fence: an old row cannot replace the frozen
+     * model underneath a pending candidate. */
+    if (v->build_pending || v->paging || v->drag.active || v->preview) return;
     uint32_t id = (uint32_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target_obj(event));
     orb_time_snapshot(orb_time_now_us(), &v->model);
     for (unsigned i = 0; i < v->model.reminder_count; ++i) {
         orb_reminder_t reminder;
-        if (!orb_time_reminder_get(i, &reminder) || reminder.id != id) continue;
+        if (!tv_reminder_get(v, i, &reminder) || reminder.id != id) continue;
         tv_remember(v); v->reminder_id = id; v->reminder_scroll = 0;
         v->reminder_detail = true; orb_sound_play(ORB_SOUND_OPEN); tv_build(v); return;
     }
@@ -128,72 +131,97 @@ static void build_choices(orb_time_view_t *v)
         /* Review finding 19: a day is a checklist item. Off is an empty
          * circle on grey, on is a check on teal; the focus ring stays focus. */
         bool on = v->sheet == 3 && (v->model.alarm_days & (1u << i));
-        lv_obj_t *obj = row(v, v->list, &(orb_kit_row_config_t){
-            .title = label, .accent = v->sheet == 3 && !on ? ORB_KIT_GREY : TV_ACCENT,
-            .glyph = v->sheet == 1 ? (i + offset ? ORB_ICON_STOPWATCH : ORB_ICON_RECENTS) :
-                on ? ORB_ICON_CHECK : ORB_ICON_CIRCLE,
-        }, (v->sheet == 1 ? PRESET_BASE + (int)offset : DAY_BASE) + (int)i, v->sheet == 1 ? ORB_TEXT_TABULAR : 0, 0);
-        if (v->sheet == 3) lv_obj_set_state(obj, LV_STATE_CHECKED, on);
+        ORB_BUILD_PART(v->build_plan) {
+            lv_obj_t *obj = row(v, v->list, &(orb_kit_row_config_t){
+                .title = label, .accent = v->sheet == 3 && !on ? ORB_KIT_GREY : TV_ACCENT,
+                .glyph = v->sheet == 1 ? (i + offset ? ORB_ICON_STOPWATCH : ORB_ICON_RECENTS) :
+                    on ? ORB_ICON_CHECK : ORB_ICON_CIRCLE,
+            }, (v->sheet == 1 ? PRESET_BASE + (int)offset : DAY_BASE) + (int)i, v->sheet == 1 ? ORB_TEXT_TABULAR : 0, 0);
+            if (v->sheet == 3) lv_obj_set_state(obj, LV_STATE_CHECKED, on);
+        }
     }
 }
 
 void tv_build_sheet(orb_time_view_t *v)
 {
-    v->title = tv_rim_title(v, v->sheet == 1 ? "Quick timers" : v->sheet == 2 ? "Alarm options" : "Custom days");
-    lv_obj_t *close = orb_kit_disc_create(v->content, ORB_KIT_DISC_KIND_MINI,
-        ORB_KIT_NEUTRAL_GLASS, TV_ACCENT, ORB_ICON_X);
-    lv_obj_set_pos(close, 73, 73); tv_bind(v, close, SHEET_CLOSE); tv_semantic(close, "Close");
-    v->list = tv_sheet_list(v);
+    ORB_BUILD_PART(v->build_plan) { v->title = tv_rim_title(v, v->sheet == 1 ? "Quick timers" : v->sheet == 2 ? "Alarm options" : "Custom days"); }
+    ORB_BUILD_PART(v->build_plan) {
+        lv_obj_t *close = orb_kit_disc_create(v->content, ORB_KIT_DISC_KIND_MINI,
+            ORB_KIT_NEUTRAL_GLASS, TV_ACCENT, ORB_ICON_X);
+        lv_obj_set_pos(close, 73, 73); tv_bind(v, close, SHEET_CLOSE); tv_semantic(close, "Close");
+        v->list = tv_sheet_list(v);
+    }
     if (v->sheet == 2) {
         lv_obj_set_height(v->list, 184);
         /* The empty initial rails do not describe their full editing range.
          * Reserve before the first update, so 9→10 minutes stays immovable. */
-        v->repeat_label = option(v, "Repeat", ORB_ICON_REPEAT, REPEAT_EDIT, "Custom days");
-        option(v, "Custom days", ORB_ICON_CALENDAR, CUSTOM_EDIT, NULL);
-        v->snooze_label = option(v, "Snooze", ORB_ICON_ZZZ, SNOOZE_EDIT, "88 min");
-        v->format_label = option(v, "Time", ORB_ICON_CLOCK, CLOCK_FORMAT, "24-hour");
-        orb_kit_row_set_text_role(v->snooze_label, v->size == ORB_CONTENT_SIZE_AX3 ?
-            ORB_KIT_ROW_TEXT_SUBTITLE : ORB_KIT_ROW_TEXT_VALUE, ORB_TEXT_TABULAR);
-        orb_kit_row_set_text_role(v->format_label, v->size == ORB_CONTENT_SIZE_AX3 ?
-            ORB_KIT_ROW_TEXT_SUBTITLE : ORB_KIT_ROW_TEXT_VALUE, ORB_TEXT_TABULAR);
+        ORB_BUILD_PART(v->build_plan) { v->repeat_label = option(v, "Repeat", ORB_ICON_REPEAT, REPEAT_EDIT, "Custom days"); }
+        ORB_BUILD_PART(v->build_plan) { option(v, "Custom days", ORB_ICON_CALENDAR, CUSTOM_EDIT, NULL); }
+        ORB_BUILD_PART(v->build_plan) { v->snooze_label = option(v, "Snooze", ORB_ICON_ZZZ, SNOOZE_EDIT, "88 min"); }
+        ORB_BUILD_PART(v->build_plan) { v->format_label = option(v, "Time", ORB_ICON_CLOCK, CLOCK_FORMAT, "24-hour"); }
+        ORB_BUILD_PART(v->build_plan) {
+            orb_kit_row_set_text_role(v->snooze_label, v->size == ORB_CONTENT_SIZE_AX3 ?
+                ORB_KIT_ROW_TEXT_SUBTITLE : ORB_KIT_ROW_TEXT_VALUE, ORB_TEXT_TABULAR);
+            orb_kit_row_set_text_role(v->format_label, v->size == ORB_CONTENT_SIZE_AX3 ?
+                ORB_KIT_ROW_TEXT_SUBTITLE : ORB_KIT_ROW_TEXT_VALUE, ORB_TEXT_TABULAR);
+        }
     } else build_choices(v);
-    if (v->contrast) tv_contrast_apply(v->list);
-    orb_kit_list_apply(v->list);
-    lv_obj_scroll_to_y(v->list, v->sheet_scroll[v->sheet], LV_ANIM_OFF);
+    if (v->build_plan && v->build_plan->yielded) return;
+    ORB_BUILD_PART(v->build_plan) {
+        if (v->contrast) tv_contrast_apply(v->list);
+        if (v->build_plan && orb_build_active()) orb_kit_list_apply_deferred(v->list);
+        else orb_kit_list_apply(v->list);
+        lv_obj_scroll_to_y(v->list, v->sheet_scroll[v->sheet], LV_ANIM_OFF);
+    }
+    (void)orb_screen_kit_prepare(v->build_plan, v->list, NULL);
 }
 
 void tv_build_reminders(orb_time_view_t *v)
 {
-    v->listed_signature = tv_reminder_signature(v);
-    v->title = tv_rim_title(v, "Reminders");
+    ORB_BUILD_PART(v->build_plan) {
+        v->listed_signature = tv_reminder_signature(v);
+        v->title = tv_rim_title(v, "Reminders");
+    }
     if (!v->model.reminder_count) {
-        lv_obj_t *bell = tv_text(v->content, ORB_ICON_BELL, 233, 183, 100, ORB_TEXT_TITLE2, 0);
-        orb_icon_apply(bell, ORB_TEXT_TITLE2, 0, 0); tv_colour(v, bell, TV_SECONDARY);
-        tv_text(v->content, "No reminders", 233, 251, 330, ORB_TEXT_HEADLINE, ORB_TEXT_EMPHASIZED);
-        tv_colour(v, tv_text(v->content, "Hold BOOT to add", 233, 310, 330, ORB_TEXT_FOOTNOTE2, 0), TV_SECONDARY);
+        ORB_BUILD_PART(v->build_plan) {
+            lv_obj_t *bell = tv_text(v->content, ORB_ICON_BELL, 233, 183, 100, ORB_TEXT_TITLE2, 0);
+            orb_icon_apply(bell, ORB_TEXT_TITLE2, 0, 0); tv_colour(v, bell, TV_SECONDARY);
+            tv_text(v->content, "No reminders", 233, 251, 330, ORB_TEXT_HEADLINE, ORB_TEXT_EMPHASIZED);
+            tv_colour(v, tv_text(v->content, "Hold BOOT to add", 233, 310, 330, ORB_TEXT_FOOTNOTE2, 0), TV_SECONDARY);
+        }
     } else {
-        v->list = tv_sheet_list(v);
-        if (v->model.save_error) lv_obj_set_height(v->list, 184);
+        ORB_BUILD_PART(v->build_plan) {
+            v->list = tv_sheet_list(v);
+            if (v->model.save_error) lv_obj_set_height(v->list, 184);
+        }
         for (unsigned i = 0; i < v->model.reminder_count; ++i) {
-            orb_reminder_t reminder; if (!orb_time_reminder_get(i, &reminder)) break;
+            orb_reminder_t reminder; if (!tv_reminder_get(v, i, &reminder)) break;
             char line[96]; tv_reminder_when(&reminder, v->model.clock_now, line, sizeof(line), reminder.due);
             /* Review finding 17: a due entry is filled and says "Due". */
-            lv_obj_t *obj = row(v, v->list, &(orb_kit_row_config_t){
-                .title = reminder.title, .subtitle = line, .accent = TV_ACCENT,
-                .glyph = reminder.due ? ORB_ICON_BELL_FILL : ORB_ICON_BELL,
-            }, -1, 0, ORB_TEXT_TABULAR);
-            lv_obj_set_user_data(obj, (void *)(uintptr_t)reminder.id);
-            lv_obj_set_event_bubble(obj, true);
-            lv_obj_add_event_cb(obj, reminder_action, LV_EVENT_CLICKED, v);
+            ORB_BUILD_PART(v->build_plan) {
+                lv_obj_t *obj = row(v, v->list, &(orb_kit_row_config_t){
+                    .title = reminder.title, .subtitle = line, .accent = TV_ACCENT,
+                    .glyph = reminder.due ? ORB_ICON_BELL_FILL : ORB_ICON_BELL,
+                }, -1, 0, ORB_TEXT_TABULAR);
+                lv_obj_set_user_data(obj, (void *)(uintptr_t)reminder.id);
+                lv_obj_set_event_bubble(obj, true);
+                lv_obj_add_event_cb(obj, reminder_action, LV_EVENT_CLICKED, v);
+            }
         }
-        if (v->contrast) tv_contrast_apply(v->list);
-        orb_kit_list_apply(v->list);
+        ORB_BUILD_PART(v->build_plan) {
+            if (v->contrast) tv_contrast_apply(v->list);
+            if (v->build_plan && orb_build_active()) orb_kit_list_apply_deferred(v->list);
+            else orb_kit_list_apply(v->list);
+        }
+        if (!orb_screen_kit_prepare(v->build_plan, v->list, NULL)) return;
     }
-    if (v->model.save_error) {
-        v->status = tv_status(v, "Couldn’t save");
-        v->hint = tv_capsule(v, v->content, "Retry", false, SAVE_RETRY);
-        orb_kit_place_bottom_arc(v->hint);
+    ORB_BUILD_PART(v->build_plan) {
+        if (v->model.save_error) {
+            v->status = tv_status(v, "Couldn’t save");
+            v->hint = tv_capsule(v, v->content, "Retry", false, SAVE_RETRY);
+            orb_kit_place_bottom_arc(v->hint);
+        }
+        if (v->list) lv_obj_scroll_to_y(v->list, v->saved_scroll[v->page], LV_ANIM_OFF);
+        tv_build_navigation(v);
     }
-    if (v->list) lv_obj_scroll_to_y(v->list, v->saved_scroll[v->page], LV_ANIM_OFF);
-    tv_build_navigation(v);
 }

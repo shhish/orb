@@ -213,7 +213,7 @@ static void arrival_title_lane(void)
     CHECK(s_workspace->heading && !lv_obj_is_hidden(s_workspace->heading));
     orb_card_t card = {.id = "title-lane-arrival", .kind = ORB_CARD_MESSAGE,
         .title = "Build complete", .body = "Ready to review"};
-    CHECK(orb_model_upsert_card(&card)); advance(64);
+    CHECK(orb_model_upsert_card(&card)); advance(320); /* Covered Stack finishes before its arrival lane. */
     CHECK(s_workspace->notification);
     CHECK(s_workspace->heading && lv_obj_is_hidden(s_workspace->heading));
     advance(2100);

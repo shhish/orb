@@ -87,24 +87,26 @@ int main(void)
         orb_nav_transition_kind_t kind;
         orb_nav_direction_t direction;
         bool reduce_motion;
+        float progress;
     } cases[] = {
-        {"slide-left", ORB_NAV_TRANSITION_SLIDE, ORB_NAV_DIRECTION_LEFT, false},
-        {"slide-right", ORB_NAV_TRANSITION_SLIDE, ORB_NAV_DIRECTION_RIGHT, false},
-        {"stack-up", ORB_NAV_TRANSITION_SHEET, ORB_NAV_DIRECTION_UP, false},
-        {"shade-down", ORB_NAV_TRANSITION_SHEET, ORB_NAV_DIRECTION_DOWN, false},
-        {"back", ORB_NAV_TRANSITION_BACK, ORB_NAV_DIRECTION_RIGHT, false},
-        {"iris", ORB_NAV_TRANSITION_IRIS, ORB_NAV_DIRECTION_LEFT, false},
-        {"fade-rm", ORB_NAV_TRANSITION_BACK, ORB_NAV_DIRECTION_RIGHT, true},
+        {"slide-left", ORB_NAV_TRANSITION_SLIDE, ORB_NAV_DIRECTION_LEFT, false, .5f},
+        {"slide-right", ORB_NAV_TRANSITION_SLIDE, ORB_NAV_DIRECTION_RIGHT, false, .5f},
+        {"stack-up", ORB_NAV_TRANSITION_SHEET, ORB_NAV_DIRECTION_UP, false, .5f},
+        {"shade-down", ORB_NAV_TRANSITION_SHEET, ORB_NAV_DIRECTION_DOWN, false, .5f},
+        {"back", ORB_NAV_TRANSITION_BACK, ORB_NAV_DIRECTION_RIGHT, false, .5f},
+        {"iris", ORB_NAV_TRANSITION_IRIS, ORB_NAV_DIRECTION_LEFT, false, .5f},
+        {"iris-mostly-dim", ORB_NAV_TRANSITION_IRIS, ORB_NAV_DIRECTION_LEFT, false, .001f},
+        {"fade-rm", ORB_NAV_TRANSITION_BACK, ORB_NAV_DIRECTION_RIGHT, true, .5f},
     };
     const orb_nav_token_rect_t token = {197, 197, 72, 72};
     uint16_t output[SIDE * ROWS] __attribute__((aligned(16)));
     printf("{\"source_bytes\":%zu,\"band_pixels\":%u,\"scenes\":%u,\"iterations\":%u,\"cases\":[",
-        (size_t)SCENES * SIDE * SIDE * 2 * ORB_NAV_SNAPSHOT_SLOTS, SIDE * ROWS, SCENES, ITERATIONS);
+        (size_t)SCENES * SIDE * SIDE * 2 * ORB_NAV_PLANES, SIDE * ROWS, SCENES, ITERATIONS);
     for (unsigned sample = 0; sample < sizeof(cases) / sizeof(cases[0]); sample++) {
         for (unsigned scene = 0; scene < SCENES; scene++) {
             assert(orb_nav_compositor_begin(scenes[scene], cases[sample].kind, 0, 1,
                 cases[sample].direction, &token, false, cases[sample].reduce_motion));
-            orb_nav_compositor_drag(scenes[scene], .5f);
+            orb_nav_compositor_drag(scenes[scene], cases[sample].progress);
         }
         double times[REPEATS];
         for (unsigned repeat = 0; repeat < REPEATS; repeat++) {
@@ -119,13 +121,27 @@ int main(void)
             times[repeat] = (seconds() - start) * 1000000. / ITERATIONS;
         }
         qsort(times, REPEATS, sizeof(times[0]), compare);
+        double frame_times[REPEATS];
+        for (unsigned repeat = 0; repeat < REPEATS; repeat++) {
+            double start = seconds();
+            for (unsigned iteration = 0; iteration < ITERATIONS; iteration++) {
+                orb_nav_compositor_t *c = scenes[iteration % SCENES];
+                for (int y = 0; y < SIDE; y += ROWS) {
+                    int rows = SIDE - y < ROWS ? SIDE - y : ROWS;
+                    assert(orb_nav_compositor_render_band(c, 0, y, SIDE, rows, output, SIDE * 2, true));
+                    s_checksum += output[(iteration * 139) % (SIDE * rows)];
+                }
+            }
+            frame_times[repeat] = (seconds() - start) * 1000000. / ITERATIONS;
+        }
+        qsort(frame_times, REPEATS, sizeof(frame_times[0]), compare);
         s_tiny_calls = s_span_calls = 0;
         assert(orb_nav_compositor_render_band(scenes[0], 0, 168, SIDE, ROWS,
             output, SIDE * 2, true));
         printf("%s{\"name\":\"%s\",\"median_us\":%.3f,\"min_us\":%.3f,\"max_us\":%.3f,"
-            "\"tiny_memcpy_calls\":%" PRIu64 ",\"span_calls\":%" PRIu64 "}",
+            "\"frame_median_us\":%.3f,\"tiny_memcpy_calls\":%" PRIu64 ",\"span_calls\":%" PRIu64 "}",
             sample ? "," : "", cases[sample].name, times[REPEATS / 2], times[0], times[REPEATS - 1],
-            s_tiny_calls, s_span_calls);
+            frame_times[REPEATS / 2], s_tiny_calls, s_span_calls);
     }
     printf("],\"reverse_prefix_admission\":[");
     reverse_prefix_benchmark(scenes, "dense");

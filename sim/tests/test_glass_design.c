@@ -172,6 +172,9 @@ static void check_tint_opacity(lv_obj_t *screen, bool opaque)
     lv_obj_t *regular = box(screen, 197, 197, CONTROL, CONTROL);
     orb_glass_apply(tinted, ORB_GLASS_TINTED, ORB_YELLOW);
     orb_glass_apply(regular, ORB_GLASS_REGULAR, ORB_GRAY);
+    /* Boot only warms the Face disc. Admit this fixture's visible controls
+     * before checking their settled tint rather than the pending fallback. */
+    for (unsigned i = 0; i < 10; i++) { s_now += 16; lv_timer_handler(); }
     require(lv_obj_get_style_bg_opa(tinted, 0) == LV_OPA_70, "default tinted opacity changed");
     require(!orb_glass_set_tint_opacity(screen, LV_OPA_90), "plain object accepted tint opacity");
     require(!orb_glass_set_tint_opacity(regular, LV_OPA_90), "regular glass accepted tint opacity");

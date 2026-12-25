@@ -1,3 +1,4 @@
+#include "orb_screen_build.h"
 #include "orb_voice_host.h"
 #include "orb_app_voice_registry.h"
 
@@ -71,7 +72,7 @@ orb_voice_host_t *orb_voice_host_create(bool preview, const orb_voice_host_confi
     }
     orb_screen_host_init(&host->host, &(orb_screen_host_config_t){
         .nav = &host->nav, .project = project, .intent = intent, .context = host,
-        .preview = preview, .defer_rim = true, .allow_synthetic = allow_synthetic,
+        .preview = preview, .defer_rim = true, .hold_staged_source = true, .allow_synthetic = allow_synthetic,
         .synthetic_refused = synthetic_refused});
     return host;
 }
@@ -121,11 +122,12 @@ bool orb_voice_host_attach(orb_voice_host_t *host, lv_obj_t *page, orb_screen_id
     }
     host->revision++;
     host->environment.revision++;
-    /* Stage is synchronous and covered: failure releases only the candidate,
-     * leaving the current instance and its opaque return contexts untouched. */
-    bool attached = orb_router_stage(&host->router, &host->registry, &host->host,
-        page, screen, &(orb_screen_args_t){0}, true) &&
-        orb_router_commit_staged(&host->router, page);
+    bool staged = host->router.staged != NULL;
+    if (!staged) staged = orb_router_stage(&host->router, &host->registry, &host->host,
+        page, screen, &(orb_screen_args_t){0}, true);
+    int ready = staged ? orb_router_resume_staged(&host->router) : -1;
+    if (!ready) { orb_build_defer(); release_projection(host); return false; }
+    bool attached = ready > 0 && orb_router_commit_staged(&host->router, page);
     if (!attached) orb_router_cancel_staged(&host->router);
     release_projection(host);
     return attached;
@@ -133,7 +135,11 @@ bool orb_voice_host_attach(orb_voice_host_t *host, lv_obj_t *page, orb_screen_id
 
 bool orb_voice_host_detach_page(orb_voice_host_t *host, lv_obj_t *page)
 {
-    if (!host || !orb_voice_host_current(host)) return true;
+    if (!host) return true;
+    if (orb_screen_alive(host->router.staged))
+        for (lv_obj_t *ancestor = orb_screen_root(host->router.staged); ancestor; ancestor = lv_obj_get_parent(ancestor))
+            if (ancestor == page) { orb_router_cancel_staged(&host->router); release_projection(host); break; }
+    if (!orb_voice_host_current(host)) return true;
     for (lv_obj_t *ancestor = orb_screen_root(host->router.current); ancestor; ancestor = lv_obj_get_parent(ancestor))
         if (ancestor == page) return detach(host);
     return true;
@@ -144,4 +150,16 @@ void orb_voice_host_meter(orb_voice_host_t *host)
     if (!host) return;
     orb_app_voice_meter(orb_voice_host_current(host));
     release_projection(host);
+}
+
+bool orb_voice_host_refresh(orb_voice_host_t *host)
+{
+    orb_screen_instance_t *current = orb_voice_host_current(host);
+    if (!current) return false;
+    host->revision++;
+    orb_screen_update_t value = {0};
+    bool retained = project(host, ORB_APP_VOICE_SCREEN, &value) && orb_screen_update(current, &value) &&
+        orb_app_voice_refreshable(current);
+    release_projection(host);
+    return retained;
 }

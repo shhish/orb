@@ -1,0 +1,121 @@
+# Board: ESP32-S3R8 (8MB octal PSRAM) + 32MB GigaDevice quad flash, USB-Serial/JTAG only
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_FREERTOS_HZ=1000
+
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+# Code and constants run from PSRAM, so flash writes (OTA) don't stall the UI
+CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
+CONFIG_SPIRAM_RODATA=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+
+# Retain the latest crash in flash; reserve an independent panic stack.
+# IDF 6.1 selects ELF format and SHA-256 integrity with this option.
+# Full hash in boot/panic logs and the coredump application identity note.
+CONFIG_APP_RETRIEVE_LEN_ELF_SHA=64
+
+# app_main runs boot (littlefs stat, Wi-Fi, link) and the input loop on this stack. IDF's
+# 3.5 KB default overflowed silently into the heap once app_main's frame reached 1.4 KB;
+# boot logs the high-water mark.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Orbit/Snake and system discs exceed the upstream four-radius cache. Board
+# profiling found 18 ms/frame in Orbit BORDER tasks; retain warm AA radii.
+# Draw threads use under 2 KB of stack drawing the demo: 4 KB leaves margin, 8 KB (default) wastes internal RAM
+# orb_nav admits settled RGB565 screen snapshots before pixel-only transitions.
+# S3 SIMD fills and copies (components/orb_lv_simd)
+
+# Integrated provisioning and network memory budget.
+# Bluetooth LE, only for Wi-Fi provisioning
+# Internal RAM: Bluetooth
+# Internal RAM: Wi-Fi, lwIP, mbedTLS (Espressif's "memory saving" rank for S3 with PSRAM)
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Internal RAM: mDNS
+
+# RSA signed updates without burning Secure Boot eFuses. USB flashing signs too.
+
+# Keep generic UI/blur allocations out of BLE and DMA internal memory.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
+
+# LittleFS caches and VFS metadata are small; the generic allocator would put
+# them in internal RAM. Fail the optional app-storage mount on PSRAM exhaustion
+# rather than competing with networking and the display's DMA buffers.
+
+# Full speed during transfers, 80 MHz idle; runtime policy permits battery Sleep only.
+# Preserve the 24 KiB internal-heap target. CPU retention alone needs 8.58 KiB
+# on S3, plus cache tags; optional IRAM acceleration buys microseconds per wake.
+# CONFIG_ESP_PHY_MAC_BB_PD is not set
+# Retain module flash/PSRAM leakage protection. Board pins explicitly retain
+# their active configuration so reset, PA and I2C do not float during sleep.
+CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND=y
+CONFIG_ESP_SLEEP_FLASH_LEAKAGE_WORKAROUND=y
+CONFIG_ESP_SLEEP_PSRAM_LEAKAGE_WORKAROUND=y
+CONFIG_ESP_SLEEP_MSPI_NEED_ALL_IO_PU=y
+# Exact backdrop/result reuse, bounded to 192 KiB of PSRAM by main.
+# Direct PSRAM DMA underflowed on this board at both 80 and 40 MHz; retain fallback.
+
+# Wave 2 A/B experiments: keep the accepted configuration until board evidence.
+# Pass 3 board A/B: live admission regresses lists/games. Keep per-band scan avoidance.
+
+# Normal images must reboot even with a USB-JTAG host attached.
+# CONFIG_ESP_DEBUG_OCDAWARE is not set
+CONFIG_ESP_TASK_WDT_PANIC=y
+
+# Same partition table as the product, so flashing the bench leaves NVS intact.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../firmware/partitions.csv"
+CONFIG_ESP_TASK_WDT_INIT=n
+
+# Wi-Fi in PSRAM where it can be: internal RAM is for the display bands.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_RX_BA_WIN=12
+# CONFIG_ESP_WIFI_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_RX_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_SOFTAP_SUPPORT is not set
+# CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT is not set
+
+# The AES engine needs internal DMA buffers that a busy display cannot spare;
+# the link's traffic is small, so encrypt in software.
+# CONFIG_MBEDTLS_HARDWARE_AES is not set
+# Keep a reserve that only DMA and internal allocations may take.
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+
+# Updates: the new image must say hello within 60 s or the old one returns, and
+# only images signed with the release key are accepted (no Secure Boot fuses).
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+# CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES is not set
+
+# Battery: light sleep while dark (os/power). Awake, the clock stays at 240 MHz.
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
+# Powering the CPU down too saves 0.65 mA but holds up to 17 KB of internal
+# memory, which the next TLS handshake needs. It had never found that much.
+# CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP is not set
+# Keep flash and PSRAM quiet and the board's pins as they are while asleep.
+CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND=y
+CONFIG_ESP_SLEEP_FLASH_LEAKAGE_WORKAROUND=y
+CONFIG_ESP_SLEEP_PSRAM_LEAKAGE_WORKAROUND=y
+CONFIG_ESP_SLEEP_MSPI_NEED_ALL_IO_PU=y
+
+# Back from rest quickly: ask for the last address again, without probing it first.
+CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
+CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y

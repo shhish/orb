@@ -192,9 +192,6 @@ static void audio_submitted(uint32_t submit_at_us, float envelope)
 static void sound_task(void *ctx)
 {
     (void)ctx;
-    if (!orb_sound_pcm_init()) {
-        ESP_LOGW("sound", "signed sampled palette unavailable; speech remains available");
-    }
     atomic_store(&s_asset_bytes, (unsigned)orb_sound_pcm_bytes());
     atomic_store(&s_started, 2);
     unsigned applied_volume = UINT_MAX;
@@ -293,6 +290,11 @@ bool orb_sound_init(void)
     int expected = 0;
     if (!atomic_compare_exchange_strong(&s_started, &expected, 1)) return expected > 0;
 #ifdef ESP_PLATFORM
+    /* The worker has a PSRAM stack. Finish its once-only flash read on the
+     * internal-stack startup caller; playback consumes only the resident copy. */
+    if (!orb_sound_pcm_init()) {
+        ESP_LOGW("sound", "signed sampled palette unavailable; speech remains available");
+    }
     if (xTaskCreatePinnedToCoreWithCaps(sound_task, "orb_sound", 6144, NULL, 5, &s_task, 0,
                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         atomic_store(&s_started, 0); return false;

@@ -3,10 +3,10 @@
 PY ?= /tmp/orb-w2-tests/bin/python
 HUBPATH := hub:hub/packages/orb_agents/src:hub/packages/orb_mcp/src
 
-.PHONY: help sim sim-test emu fw-build hub-test agents-test mcp-test py-test lint host-tests all-tests
+.PHONY: help sim sim-test emu fw-build speechd hub-test agents-test mcp-test py-test lint host-tests all-tests
 EMU_ARGS ?=
 help:
-	@echo "make sim | sim-test | fw-build | hub-test | agents-test | mcp-test | py-test | lint | host-tests | all-tests"
+	@echo "make sim | sim-test | fw-build | speechd | hub-test | agents-test | mcp-test | py-test | lint | host-tests | all-tests"
 	@echo "make host-test C=<component>   # firmware/components/<component>/tests/host"
 	@echo "make emu [EMU_ARGS='--scale 2']   # interactive firmware shell"
 
@@ -24,6 +24,9 @@ emu:
 
 fw-build:
 	scripts/idf.sh build
+
+speechd:
+	$(MAKE) -C hub/native/orb-speechd
 
 hub-test:
 	PYTHONPATH=$(HUBPATH) $(PY) -m pytest -c hub/pyproject.toml hub/tests -q

@@ -31,7 +31,7 @@ prelude = r"""
 #include "cJSON.h"
 static unsigned radio_tx_messages;
 static size_t radio_tx_bytes;
-static void link_radio_tx(size_t bytes) {radio_tx_messages++;radio_tx_bytes+=bytes;}
+static void link_radio_tx_text(const char *text,size_t bytes) {(void)text;radio_tx_messages++;radio_tx_bytes+=bytes;}
 typedef int esp_err_t;
 #define ESP_OK 0
 #define ESP_ERR_INVALID_ARG 1
@@ -177,6 +177,9 @@ static void test_requests(void) {
     p=params(); n=deleted;
     CHECK(orb_link_request("device.ping",p,0,NULL,NULL)==ESP_ERR_NO_MEM);
     CHECK(deleted==n+1 && last_deleted==p && queued==32);
+    p=params(); n=deleted;
+    CHECK(orb_link_notify("state.report",p)==ESP_ERR_NO_MEM);
+    CHECK(deleted==n+1 && last_deleted==p && queued==32 && !s_end);
     clear_queue();
 }
 static void test_developer_deadlines(void) {

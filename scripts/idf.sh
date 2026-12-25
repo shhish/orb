@@ -15,6 +15,7 @@ cd "$(dirname "$0")/../firmware"
 idf_args=()
 orb_channel=dev
 orb_jobs=4
+orb_jtag_debug=OFF
 while (($#)); do
     case "$1" in
         -j|--jobs)
@@ -29,6 +30,11 @@ while (($#)); do
         -j*|--jobs=*)
             orb_jobs="${1#-j}"
             orb_jobs="${orb_jobs#--jobs=}"
+            shift
+            continue
+            ;;
+        --jtag-debug)
+            orb_jtag_debug=ON
             shift
             continue
             ;;
@@ -78,6 +84,17 @@ if [[ "$orb_channel" == stable ]]; then
         "${idf_args[@]}")
 fi
 
+if [[ "$orb_jtag_debug" == ON ]]; then
+    if [[ "$orb_channel" == stable ]]; then
+        echo "--jtag-debug cannot be used with --channel stable" >&2
+        exit 2
+    fi
+    idf_args=(-B build-jtag
+        -D "SDKCONFIG=$PWD/build-jtag/sdkconfig"
+        -D "SDKCONFIG_DEFAULTS=$PWD/sdkconfig.defaults;$PWD/sdkconfig.debug.defaults"
+        "${idf_args[@]}")
+fi
+
 # Dev builds share one compile cache across worktrees. Stable builds compile fresh.
 if [[ "$orb_channel" == dev ]]; then
     export IDF_CCACHE_ENABLE=1
@@ -90,4 +107,4 @@ fi
 
 orb_revision="$(git -c maintenance.auto=false rev-parse --short=7 HEAD 2>/dev/null || true)"
 orb_version="${ORB_PROJECT_VER:-0.3.0-${orb_revision:-unknown}}"
-exec idf.py -D "ORB_BUILD_VERSION=$orb_version" -D "ORB_BUILD_CHANNEL=$orb_channel" "${idf_args[@]}"
+exec idf.py -D "ORB_JTAG_DEBUG=$orb_jtag_debug" -D "ORB_BUILD_VERSION=$orb_version" -D "ORB_BUILD_CHANNEL=$orb_channel" "${idf_args[@]}"

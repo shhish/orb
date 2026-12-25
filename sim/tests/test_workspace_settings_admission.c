@@ -100,7 +100,9 @@ static lv_obj_t *row_list(lv_obj_t *object)
 static void set_scroll(lv_obj_t *list, int32_t value)
 {
     lv_obj_scroll_to_y(list, value, LV_ANIM_OFF);
-    advance(800);
+    /* Finish temporary warm owners before reserving all remaining admission
+     * memory. Cancelling one during navigation legitimately frees its budget. */
+    advance(1600);
 }
 
 static size_t reserve_remaining(void)

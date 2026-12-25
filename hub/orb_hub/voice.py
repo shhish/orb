@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sys
+import time
 from array import array
 from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from orb_hub.envelope import LinkError
 from orb_hub.lifecycle import LifecycleSupervisor
+from orb_hub.native_speech import NativeSpeechError
 
 SAMPLE_RATE = 16_000
 MAX_SECONDS = 60
@@ -36,6 +38,40 @@ logger = logging.getLogger(__name__)
 
 Emit = Callable[[str, dict], Awaitable[None]]
 Transcriber = Callable[[bytes], str | Awaitable[str]]
+
+
+@dataclass
+class AssistantTiming:
+    ended: float
+    transcript: float | None = None
+    routed: float | None = None
+    first_text: float | None = None
+    first_audio: float | None = None
+    final_text: float | None = None
+    stt: str = "whisper"
+    tts: str = "none"
+
+    def stages(self):
+        def elapsed(start, finish):
+            return None if start is None or finish is None else (finish - start) * 1000
+
+        return {
+            "end_to_transcript_ms": elapsed(self.ended, self.transcript),
+            "transcript_to_route_ms": elapsed(self.transcript, self.routed),
+            "transcript_to_first_text_ms": elapsed(self.transcript, self.first_text),
+            "transcript_to_final_text_ms": elapsed(self.transcript, self.final_text),
+            "transcript_to_first_audio_ms": elapsed(self.transcript, self.first_audio),
+            "total_ms": elapsed(self.ended, time.monotonic()),
+        }
+
+    def log(self, route: str, outcome: str) -> None:
+        stages = " ".join(f"{key}={'-' if value is None else f'{value:.1f}'}" for key, value in self.stages().items())
+        logger.info(
+            "Assistant latency route=%s outcome=%s stt=%s tts=%s %s", route, outcome, self.stt, self.tts, stages
+        )
+
+
+AssistantTranscript = Callable[[int, str, AssistantTiming], None]
 
 
 def _prepare_pcm(pcm: bytes) -> bytes:
@@ -162,9 +198,14 @@ class Recording:
     duration_s: float = 0
     text: str = ""
     cancelled: bool = False
+    error_code: str | None = None
     released: bool = False
     timer: asyncio.Task | None = None
     task: asyncio.Task | None = None
+    on_transcript: AssistantTranscript | None = None
+    timing: AssistantTiming | None = None
+    native_audio: asyncio.Queue | None = None
+    native_task: asyncio.Task | None = None
 
 
 class VoiceService:
@@ -172,11 +213,13 @@ class VoiceService:
         self,
         transcriber: Transcriber | None = None,
         *,
+        native=None,
         capture_timeout: float = MAX_SECONDS,
         transcription_timeout: float = 120.0,
     ):
         self.supervisor = LifecycleSupervisor("voice")
         self.transcriber = transcriber if transcriber is not None else CachedWhisper()
+        self.native = native
         self.capture_timeout = min(capture_timeout, MAX_SECONDS)
         self.transcription_timeout = transcription_timeout
         self._records: dict[Hashable, Recording] = {}
@@ -195,6 +238,14 @@ class VoiceService:
     def available(self) -> bool:
         """Negotiation readiness; checking it never imports MLX or loads weights."""
         return not self._closed and self.ready
+
+    @property
+    def assistant_available(self) -> bool:
+        return self.available or (not self._closed and self.native is not None and self.native.available)
+
+    def warm_assistant(self) -> None:
+        if self.native:
+            self.native.warm()
 
     @property
     def active_count(self) -> int:
@@ -222,18 +273,23 @@ class VoiceService:
         if self._records.get(record.owner) is record:
             self._records.pop(record.owner)
         record.samples.clear()
+        self._cancel_native(record)
         if record.timer and record.timer is not asyncio.current_task():
             record.timer.cancel()
         record.timer = None
 
-    async def begin(self, owner: Hashable, params: dict, emit: Emit) -> dict:
+    async def begin(
+        self, owner: Hashable, params: dict, emit: Emit, *, on_transcript: AssistantTranscript | None = None
+    ) -> dict:
         stream = self._stream(params, {"stream", "target"})
         target = params["target"]
         if not isinstance(target, str) or not target or len(target.encode()) > 48:
             raise LinkError("bad_request", "target must contain 1 to 48 UTF-8 bytes")
+        if target == "assistant" and on_transcript is None:
+            raise LinkError("unsupported", "Assistant capability was not negotiated")
         if self._closed:
             raise LinkError("unsupported", "Voice service is stopped")
-        if not self.ready:
+        if not (self.assistant_available if target == "assistant" else self.available):
             raise LinkError("unsupported", "Local voice runtime or cached model is unavailable")
         used = self._used.get(owner)
         if used is not None and used[stream >> 3] & (1 << (stream & 7)):
@@ -242,11 +298,40 @@ class VoiceService:
             raise LinkError("busy", "Voice recording capacity is full")
         used = self._used.setdefault(owner, bytearray(8192))
         used[stream >> 3] |= 1 << (stream & 7)
-        record = Recording(owner, stream, target, emit)
+        record = Recording(owner, stream, target, emit, on_transcript=on_transcript if target == "assistant" else None)
         self._records[owner] = record
         self._admitted += 1
         record.timer = self.supervisor.spawn(self._capture_deadline(record), name="orb-voice-capture")
+        if target == "assistant" and self.native:
+            if self.native.available:
+                record.native_audio = asyncio.Queue(maxsize=256)
+                record.native_task = self.supervisor.spawn(
+                    self.native.transcribe(self._capture_frames(record.native_audio)),
+                    name="orb-voice-speechd",
+                    expected_errors=(NativeSpeechError,),
+                )
+            else:
+                self.native.log_fallback()
         return {}
+
+    @staticmethod
+    async def _capture_frames(queue):
+        while (frame := await queue.get()) is not None:
+            yield frame
+
+    @staticmethod
+    def _cancel_native(record):
+        if record.native_task and not record.native_task.done():
+            record.native_task.cancel()
+        record.native_audio = None
+
+    def _forward_native(self, record, frame):
+        if record.native_audio is not None and not record.native_task.done():
+            try:
+                record.native_audio.put_nowait(frame)
+            except asyncio.QueueFull:
+                # Keep the original PCM for Whisper if the helper falls behind.
+                self._cancel_native(record)
 
     async def _capture_deadline(self, record: Recording) -> None:
         await asyncio.sleep(self.capture_timeout)
@@ -256,6 +341,9 @@ class VoiceService:
     async def _error(self, record: Recording, code: str, msg: str) -> None:
         was_cancelled = record.cancelled
         record.cancelled = True
+        if not was_cancelled:
+            record.error_code = code
+        self._cancel_native(record)
         # Native calls cannot be interrupted. Keep their admission until they return.
         if record.task is None:
             self._release(record)
@@ -290,6 +378,7 @@ class VoiceService:
             await self._error(record, "too_large", "Voice recording exceeds 60 seconds")
             return
         record.samples.extend(payload)
+        self._forward_native(record, payload)
         record.next_sequence += 1
 
     async def end(self, owner: Hashable, params: dict) -> dict:
@@ -305,15 +394,19 @@ class VoiceService:
             record.timer = None
         record.duration_s = len(record.samples) / (SAMPLE_RATE * 2)
         record.state = "transcribing"
+        if record.on_transcript:
+            record.timing = AssistantTiming(time.monotonic())
+        self._forward_native(record, None)
         record.task = self.supervisor.spawn(self._transcribe(record), name="orb-voice-transcribe")
         self._jobs.add(record.task)
         record.task.add_done_callback(self._jobs.discard)
         return {}
 
-    async def _invoke(self, pcm: bytes) -> str:
+    async def _invoke(self, pcm: bytes, *, prepared: bool = False) -> str:
         # Energy analysis stays off the event loop and inside native job lifetime
         # accounting, just like transcription (including timeout/cancellation).
-        pcm = await asyncio.to_thread(_prepare_pcm, pcm)
+        if not prepared:
+            pcm = await asyncio.to_thread(_prepare_pcm, pcm)
         if not pcm:
             return ""
         if inspect.iscoroutinefunction(self.transcriber) or inspect.iscoroutinefunction(self.transcriber.__call__):
@@ -323,43 +416,73 @@ class VoiceService:
             return await result
         return result
 
-    async def _transcribe(self, record: Recording) -> None:
-        try:
+    async def _recognize(self, record: Recording) -> str | None:
+        pcm = bytes(record.samples)
+        record.samples.clear()
+        prepared = False
+        if record.native_task:
+            # The helper is already finalizing while we apply the same gate.
+            pcm = await asyncio.to_thread(_prepare_pcm, pcm)
+            if not pcm:
+                return ""
+            prepared = True
+            (result,) = await asyncio.gather(record.native_task, return_exceptions=True)
+            if isinstance(result, str):
+                record.timing.stt = "native"
+                return result
+            if not record.cancelled:
+                self.native.log_fallback()
+        if not record.cancelled:
             async with self._serial:
                 if record.cancelled:
-                    return
-                pcm = bytes(record.samples)
-                record.samples.clear()
-                native = self.supervisor.spawn(self._invoke(pcm), name="orb-voice-native")
+                    return None
+                if not self.ready:
+                    raise LinkError("unsupported", "Local voice runtime or cached model is unavailable")
+                whisper = self.supervisor.spawn(self._invoke(pcm, prepared=prepared), name="orb-voice-native")
                 try:
-                    text = await asyncio.wait_for(asyncio.shield(native), self.transcription_timeout)
+                    return await asyncio.wait_for(asyncio.shield(whisper), self.transcription_timeout)
                 except TimeoutError:
                     await self._error(record, "timeout", "Voice transcription timed out")
-                    # Do not free serialization/admission while a native thread still runs.
-                    await asyncio.gather(native, return_exceptions=True)
-                    return
-                if record.cancelled or self._closed:
-                    return
-                if not isinstance(text, str):
-                    raise TypeError("invalid transcriber result")
-                text = text.strip()
-                if not text:
-                    await self._error(record, "no_speech", "No speech was recognized. Please try speaking again.")
-                    return
-                if len(text.encode()) > MAX_TEXT_BYTES:
-                    await self._error(record, "too_large", "Transcript exceeds 280 UTF-8 bytes")
-                    return
-                record.text = text
-                record.state = "result"
-                await record.emit("voice.result", {"stream": record.stream, "text": text})
+                    # Do not free serialization/admission while MLX still runs.
+                    await asyncio.gather(whisper, return_exceptions=True)
+        return None
+
+    async def _transcribe(self, record: Recording) -> None:
+        handed_off = False
+        try:
+            text = await self._recognize(record)
+            if record.cancelled or self._closed:
+                return
+            if not isinstance(text, str):
+                raise TypeError("invalid transcriber result")
+            text = text.strip()
+            if not text:
+                await self._error(record, "no_speech", "No speech was recognized. Please try speaking again.")
+                return
+            if len(text.encode()) > MAX_TEXT_BYTES:
+                await self._error(record, "too_large", "Transcript exceeds 280 UTF-8 bytes")
+                return
+            record.text = text
+            record.state = "result"
+            if record.timing:
+                record.timing.transcript = time.monotonic()
+            await record.emit("voice.result", {"stream": record.stream, "text": text})
+            if record.on_transcript and record.timing and not record.cancelled and not self._closed:
+                # Assistant results are written before routing and do not
+                # occupy a recording slot during Home writes or playback.
+                self._release(record)
+                record.on_transcript(record.stream, text, record.timing)
+                handed_off = True
         except LinkError as exc:
             await self._error(record, exc.code, "Local voice transcription is unavailable")
         except Exception:  # noqa: BLE001 - suppress all provider errors without exposing private audio/text.
             # Provider exception strings may contain text, paths or credentials.
             await self._error(record, "internal", "Voice transcription failed")
         finally:
-            if record.state != "result" or record.cancelled or self._closed:
+            if record.state != "result" or record.on_transcript or record.cancelled or self._closed:
                 self._release(record)
+            if record.timing and not handed_off:
+                record.timing.log("capture", record.error_code or "cancelled")
             record.task = None
 
     async def cancel(self, owner: Hashable, params: dict) -> dict:
@@ -373,6 +496,7 @@ class VoiceService:
         if record.stream != stream:
             raise LinkError("not_found", "Unknown voice stream")
         record.cancelled = True
+        self._cancel_native(record)
         self._records.pop(owner, None)
         record.samples.clear()
         if record.task is None:
@@ -394,6 +518,8 @@ class VoiceService:
         if isinstance(stream, bool) or not isinstance(stream, int):
             raise LinkError("bad_request", "Invalid confirmation stream")
         record = self._record(owner, stream)
+        if record.on_transcript:
+            raise LinkError("bad_request", "Assistant voice is routed on release")
         if record.state != "result" or record.target != target or record.text != text:
             raise LinkError("conflict", "Confirmation does not match the voice result")
         return record.duration_s

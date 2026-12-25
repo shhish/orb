@@ -75,6 +75,7 @@
 #include "orb_home.h"
 #include "orb_nav_admission.h"
 #include "orb_shell.h"
+#include "orb_shell_services.h"
 #include "orb_fonts.h"
 #include "orb_ui.h"
 #include "orb_input.h"
@@ -83,6 +84,7 @@
 #include "orb_scroll_fixture.h"
 #include "orb_devtools_scroll_fixture.h"
 #include "orb_games.h"
+#include "orb_devtools_launch.h"
 #include "orb_board.h"
 #include "orb_sound.h"
 #include "orb_voice.h"
@@ -3140,6 +3142,13 @@ static void run_ui(char *cmd)
         if (!benchmark_open(cmd + 11)) {
             return;
         }
+    } else if (strncmp(cmd, "bench_launch ", 13) == 0) {
+        char game[25];
+        int end = 0;
+        if (sscanf(cmd, "bench_launch %24s%n", game, &end) != 1 || cmd[end] != '\0' ||
+            !orb_devtools_benchmark_launch(s_shell, s_open || s_bench_active || s_game_bench, command_reply_printf, game)) {
+            return;
+        }
     } else if (strncmp(cmd, "bench", 5) == 0) {
         if (!command_benchmark(cmd)) return;
     } else if (strncmp(cmd, "profile", 7) == 0) {
@@ -3184,7 +3193,7 @@ static void devtools_task(void *arg)
     setvbuf(s_wifi.file, NULL, _IONBF, 0);
     static const char *const methods[] = {
         "devtools.shot", "devtools.tap", "devtools.hold", "devtools.swipe", "devtools.arc", "devtools.tilt",
-        "devtools.bench", "devtools.bench_open", "devtools.bench_scroll",
+        "devtools.bench", "devtools.bench_open", "devtools.bench_launch", "devtools.bench_scroll",
         "devtools.bench_game", "devtools.bench_nav", "devtools.heap", "devtools.top", "devtools.power", "devtools.lightsleep",
         "devtools.buttons", "devtools.press", "devtools.wake", "devtools.sleep", "devtools.crash", "devtools.usbreattach", "devtools.goto",
         "devtools.soundplay", "devtools.soundvolume", "devtools.soundsilent", "devtools.soundalwayson",

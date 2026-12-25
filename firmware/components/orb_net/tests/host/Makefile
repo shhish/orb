@@ -28,9 +28,11 @@ build/test_orb_net_radio: test_orb_net_radio.c ../../orb_net_util.c ../../orb_ne
 	$(CC) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 
 run: $(TESTS)
+	python3 test_stack_budget.py
 	@for t in $(TESTS); do echo "$$t"; ./$$t || exit 1; done
 
 radio: build/test_orb_net_radio build/test_orb_net_sm build/test_orb_net_power
+	python3 test_stack_budget.py
 	@for t in $^; do echo "$$t"; ./$$t || exit 1; done
 
 clean:

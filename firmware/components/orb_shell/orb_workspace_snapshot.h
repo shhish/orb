@@ -29,3 +29,10 @@ bool orb_workspace_snapshots_init(workspace_snapshots_t *out, const workspace_sn
 void orb_workspace_snapshots_release(workspace_snapshots_t *snapshots);
 bool orb_workspace_model_refresh(workspace_model_t **storage, const orb_model_snapshot_t **view);
 bool orb_workspace_home_refresh(workspace_home_t **storage, const orb_home_snapshot_t **view);
+
+/* One immutable construction epoch across resumable callbacks. */
+typedef struct { const orb_model_snapshot_t *model; const orb_home_snapshot_t *home; } workspace_projection_t;
+workspace_projection_t orb_workspace_build_projection(workspace_snapshots_t *job,
+    const workspace_snapshots_t *live, const orb_model_snapshot_t **model, const orb_home_snapshot_t **home, bool sliced);
+void orb_workspace_build_projection_end(workspace_snapshots_t *job,
+    const orb_model_snapshot_t **model, const orb_home_snapshot_t **home, workspace_projection_t live, bool complete);

@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_app_settings_root.h"
 #include "orb_fonts.h"
 #include "orb_kit.h"
@@ -19,7 +21,7 @@ typedef struct {
 typedef struct {
     orb_settings_root_model_t model;
     settings_context_t context;
-    lv_obj_t *heading, *list, *choices[3], *done;
+    lv_obj_t *heading, *list, *choices[3], *done, *rows[ORB_SETTINGS_ITEM_COUNT];
 } settings_state_t;
 typedef enum { SETTINGS_GREY, SETTINGS_BLUE, SETTINGS_PINK, SETTINGS_GREEN } settings_accent_t;
 typedef struct {
@@ -149,15 +151,22 @@ static lv_obj_t *row_create(orb_screen_instance_t *instance, unsigned item,
     const char *title, const char *detail, const char *glyph, lv_color_t accent, const char *value)
 {
     settings_state_t *state = orb_screen_state(instance);
-    lv_obj_t *row = orb_kit_row_create(state->list, &(orb_kit_row_config_t){
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    lv_obj_t **slot = state->context.page == ORB_SETTINGS_GLASS_PAGE ? &state->choices[item] : &state->rows[item];
+    if (!orb_screen_kit_row(plan, state->list, slot, &(orb_kit_row_config_t){
         .title = title, .subtitle = detail, .value = value,
         .glyph = glyph && glyph[0] ? glyph : ORB_ICON_INFO, .accent = accent,
-    });
-    lv_obj_set_user_data(row, (void *)(uintptr_t)(state->context.page == ORB_SETTINGS_GLASS_PAGE ?
-        1462 + item : s_items[item].action));
-    lv_obj_set_event_bubble(row, true);
-    lv_obj_add_event_cb(row, row_clicked, LV_EVENT_CLICKED, instance);
-    orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+    })) return NULL;
+    lv_obj_t *row = *slot;
+    int bind = orb_build_plan_chunk(plan);
+    if (bind < 0) return NULL;
+    if (bind) {
+        lv_obj_set_user_data(row, (void *)(uintptr_t)(state->context.page == ORB_SETTINGS_GLASS_PAGE ?
+            1462 + item : s_items[item].action));
+        lv_obj_set_event_bubble(row, true);
+        lv_obj_add_event_cb(row, row_clicked, LV_EVENT_CLICKED, instance);
+        orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+    }
     return row;
 }
 
@@ -177,37 +186,43 @@ static void build(orb_screen_instance_t *instance)
 {
     settings_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_clean(root);
-    memset(state->choices, 0, sizeof(state->choices));
-    state->done = NULL;
-    lv_obj_set_clickable(root, false);
-    lv_obj_set_event_bubble(root, true);
-    state->heading = orb_kit_rim_title_create(root,
-        state->context.page == ORB_SETTINGS_GLASS_PAGE ? "Glass" : "Settings", ORB_KIT_SECONDARY);
-    /* design_row's former centre/height/rim arguments were unused. Preserve
-     * the actual kit-flow list geometry, including its default elastic flag. */
-    state->list = orb_kit_list_page(root,
-        &(orb_kit_list_page_config_t){.top = 88, .height = 340, .reading = false});
-    lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
-    lv_obj_t *selected = NULL;
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        lv_obj_clean(root);
+        memset(state->choices, 0, sizeof(state->choices));
+        state->done = NULL;
+        lv_obj_set_clickable(root, false);
+        lv_obj_set_event_bubble(root, true);
+        state->heading = orb_kit_rim_title_create_lazy(root,
+            state->context.page == ORB_SETTINGS_GLASS_PAGE ? "Glass" : "Settings", ORB_KIT_SECONDARY);
+        /* design_row's former centre/height/rim arguments were unused. Preserve
+         * the actual kit-flow list geometry, including its default elastic flag. */
+        state->list = orb_kit_list_page(root,
+            &(orb_kit_list_page_config_t){.top = 88, .height = 340, .reading = false});
+        lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
+    }
+
     if (state->context.page == ORB_SETTINGS_GLASS_PAGE) {
         static const char *s_details[] = {"More transparent", "Balanced", "More opaque"};
-        lv_obj_set_height(state->list, 252);
-        /* HIG §§2/6: an actual Done control previews the applied material,
-         * instead of putting decorative glass on a content sample. */
-        lv_obj_t *done = orb_kit_button_secondary_create(root, "Done");
-        state->done = done;
-        lv_obj_update_layout(done);
-        lv_obj_set_pos(done, 233 - lv_obj_get_width(done) / 2, 354);
-        lv_obj_set_user_data(done, (void *)(uintptr_t)1465);
-        lv_obj_add_event_cb(done, glass_done, LV_EVENT_CLICKED, instance);
-        orb_kit_control_set_enabled(done, state->model.interactive);
+        ORB_BUILD_PART(plan) {
+            lv_obj_set_height(state->list, 252);
+            /* HIG §§2/6: an actual Done control previews the applied material,
+             * instead of putting decorative glass on a content sample. */
+            lv_obj_t *done = orb_kit_button_secondary_create(root, "Done");
+            state->done = done;
+            lv_obj_update_layout(done);
+            lv_obj_set_pos(done, 233 - lv_obj_get_width(done) / 2, 354);
+            lv_obj_set_user_data(done, (void *)(uintptr_t)1465);
+            lv_obj_add_event_cb(done, glass_done, LV_EVENT_CLICKED, instance);
+            orb_kit_control_set_enabled(done, state->model.interactive);
+        }
         for (unsigned i = 0; i < 3; i++) {
             lv_obj_t *row = row_create(instance, i, s_glass_names[i], s_details[i],
                 ORB_ICON_EYE, ORB_KIT_GREY, i == state->model.glass_preference ? ORB_ICON_CHECK : "");
-            state->choices[i] = row;
-            orb_kit_row_set_live_value(row, i == state->model.glass_preference ? ORB_ICON_CHECK : "", ORB_ICON_CHECK);
-            if (i == state->model.glass_preference) selected = row;
+            if (!row) return;
+            ORB_BUILD_PART(plan) {
+                orb_kit_row_set_live_value(row, i == state->model.glass_preference ? ORB_ICON_CHECK : "", ORB_ICON_CHECK);
+            }
         }
     } else {
         for (unsigned i = 0; i < ORB_SETTINGS_ITEM_COUNT; i++) {
@@ -219,29 +234,36 @@ static void build(orb_screen_instance_t *instance)
                 i == ORB_SETTINGS_ITEM_GLASS ? s_glass_names[state->model.glass_preference] : "";
             lv_obj_t *row = row_create(instance, i, name, detail, s_items[i].icon,
                 item_accent(s_items[i].accent), i == ORB_SETTINGS_ITEM_SOUND ? "" : NULL);
-            if (i == ORB_SETTINGS_ITEM_SOUND)
+            if (!row) return;
+            if (i == ORB_SETTINGS_ITEM_SOUND) { ORB_BUILD_PART(plan) {
                 orb_kit_row_set_live_value(row, state->model.sound_on ? "On" : "Off", "888 min");
+            } }
         }
     }
-    orb_kit_list_page_finish(state->list, 120);
-    if (selected) orb_settings_list_page_focus(state->list, selected);
-    lv_obj_move_foreground(state->heading);
-    orb_screen_page_bind(instance, state->list, state->heading);
+    if (!orb_screen_kit_finish(plan, state->list, state->heading, 120)) return;
+    ORB_BUILD_PART(plan) {
+        if (state->context.page == ORB_SETTINGS_GLASS_PAGE)
+            orb_settings_list_page_focus(state->list, state->choices[state->model.glass_preference]);
+        lv_obj_move_foreground(state->heading);
+        orb_screen_page_bind(instance, state->list, state->heading);
+    }
 }
 
 static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *args)
 {
     settings_state_t *state = orb_screen_state(instance);
-    state->context.page = args->page == ORB_SETTINGS_GLASS_PAGE ? ORB_SETTINGS_GLASS_PAGE : ORB_SETTINGS_ROOT_PAGE;
-    /* Prepare the first immutable value before laying out cached rows. A
-     * following router update receives the same projection and stays silent. */
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context,
-        ORB_SETTINGS_ROOT_SCREEN_ID, &projection) && projection.model &&
-        projection.model->data && projection.model->size == sizeof(state->model))
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
-    if (state->model.glass_preference > 2) state->model.glass_preference = 1;
+    if (orb_screen_build_first(instance)) {
+        state->context.page = args->page == ORB_SETTINGS_GLASS_PAGE ? ORB_SETTINGS_GLASS_PAGE : ORB_SETTINGS_ROOT_PAGE;
+        /* Prepare the first immutable value before laying out cached rows. A
+         * following router update receives the same projection and stays silent. */
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context,
+            ORB_SETTINGS_ROOT_SCREEN_ID, &projection) && projection.model &&
+            projection.model->data && projection.model->size == sizeof(state->model))
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+        if (state->model.glass_preference > 2) state->model.glass_preference = 1;
+    }
     build(instance);
     return state->heading && state->list;
 }
@@ -272,11 +294,14 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
         orb_kit_control_set_enabled(state->done, model.interactive);
         return;
     }
-    capture_scroll(state);
     state->model = model;
-    build(instance);
-    int32_t scroll = state->context.page == ORB_SETTINGS_GLASS_PAGE ? state->context.detail_scroll : state->context.root_scroll;
-    orb_page_restore(state->list, &(orb_page_context_t){.scroll = scroll});
+    char name[64];
+    snprintf(name, sizeof(name), model.firmware_version[0] ? "About · %.31s" : "About", model.firmware_version);
+    orb_kit_row_set_text(state->rows[ORB_SETTINGS_ITEM_ABOUT], ORB_KIT_ROW_TEXT_TITLE, name);
+    orb_kit_row_set_text(state->rows[ORB_SETTINGS_ITEM_MAC], ORB_KIT_ROW_TEXT_SUBTITLE, model.hub_name);
+    orb_kit_row_set_text(state->rows[ORB_SETTINGS_ITEM_GLASS], ORB_KIT_ROW_TEXT_SUBTITLE, s_glass_names[model.glass_preference]);
+    orb_kit_row_set_live_value(state->rows[ORB_SETTINGS_ITEM_SOUND], model.sound_on ? "On" : "Off", "888 min");
+    for (unsigned i = 0; i < ORB_SETTINGS_ITEM_COUNT; i++) orb_kit_row_set_enabled(state->rows[i], model.interactive);
 }
 
 static void destroy(orb_screen_instance_t *instance) { (void)instance; }
@@ -300,7 +325,7 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
     if (value.page > ORB_SETTINGS_GLASS_PAGE) return false;
     bool changed = state->context.page != value.page;
     state->context = value;
-    if (changed) build(instance);
+    if (changed) { orb_screen_restore_rebuild(instance, build); return true; }
     int32_t scroll = value.page == ORB_SETTINGS_GLASS_PAGE ? value.detail_scroll : value.root_scroll;
     if (scroll) orb_page_restore(state->list, &(orb_page_context_t){.scroll = scroll});
     return true;

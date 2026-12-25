@@ -8,6 +8,8 @@
 #include "orb_kit_effects.h"
 #include "orb_kit_pages.h"
 #include "orb_page.h"
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_input.h"
 #include "orb_feedback.h"
 #include "orb_ui.h"
@@ -19,8 +21,9 @@
 
 typedef struct {
     orb_control_model_t model;
-    lv_obj_t *level, *brightness, *volume, *battery, *discs[6], *home_action;
-    bool initial_update;
+    lv_obj_t *title, *level, *brightness, *volume, *battery, *discs[6], *home_action;
+    lv_obj_t *home_status, *home_discs[2], *home_names[2], *home_values[2];
+    bool initial_update, structure_changed;
 } control_state_t;
 
 static void level_format(float value, char *out, size_t capacity, void *context)
@@ -134,46 +137,61 @@ void orb_control_home_project(orb_control_model_t *model, const orb_home_snapsho
     }
 }
 
-static bool home_create(orb_screen_instance_t *instance)
+static bool home_create(orb_screen_instance_t *instance, unsigned *chunk)
 {
     control_state_t *state = orb_screen_state(instance);
     const orb_control_home_model_t *model = &state->model.home;
     lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_t *title = orb_kit_rim_title_create(root, "Home", ORB_KIT_SECONDARY);
-    if (!title) return false;
-    orb_screen_page_bind(instance, NULL, title);
-    lv_obj_t *status = orb_kit_page_label(root, orb_home_status_text(model->status), ORB_TEXT_FOOTNOTE1, false,
-        233, 62, 300, 1, ORB_LABEL_LEGACY_SECONDARY);
-    orb_kit_breathe_since(status, model->status == ORB_HOME_STATUS_LOADING, model->wait_started);
-    state->home_action = orb_kit_button_secondary_create(root, model->has_scene ? model->scene.name : "Open Home");
-    if (!state->home_action) return false;
-    lv_obj_update_layout(state->home_action);
-    lv_obj_set_pos(state->home_action, 233 - lv_obj_get_width(state->home_action) / 2,
-        130 - lv_obj_get_height(state->home_action) / 2);
-    lv_obj_set_user_data(state->home_action, (void *)(intptr_t)(model->has_scene ? ORB_CONTROL_HOME_SCENE : ORB_SHELL_HOME));
-    lv_obj_set_event_bubble(state->home_action, true);
-    lv_obj_add_event_cb(state->home_action, clicked, LV_EVENT_CLICKED, instance);
+    ORB_SCREEN_BUILD(instance, *chunk, 10) {
+        lv_obj_t *title = state->title = orb_kit_rim_title_create_lazy(root, "Home", ORB_KIT_SECONDARY);
+        if (!title) return false;
+        orb_screen_page_bind(instance, NULL, title);
+    }
+    ORB_SCREEN_BUILD(instance, *chunk, 3) {
+        lv_obj_t *status = state->home_status = orb_kit_page_label(root, orb_home_status_text(model->status), ORB_TEXT_FOOTNOTE1, false,
+            233, 62, 300, 1, ORB_LABEL_LEGACY_SECONDARY);
+        orb_kit_breathe_since(status, model->status == ORB_HOME_STATUS_LOADING, model->wait_started);
+    }
+    ORB_SCREEN_BUILD(instance, *chunk, 7) {
+        state->home_action = orb_kit_button_secondary_create(root, model->has_scene ? model->scene.name : "Open Home");
+        if (!state->home_action) return false;
+        lv_obj_update_layout(state->home_action);
+        lv_obj_set_pos(state->home_action, 233 - lv_obj_get_width(state->home_action) / 2,
+            130 - lv_obj_get_height(state->home_action) / 2);
+        lv_obj_set_user_data(state->home_action, (void *)(intptr_t)(model->has_scene ? ORB_CONTROL_HOME_SCENE : ORB_SHELL_HOME));
+        lv_obj_set_event_bubble(state->home_action, true);
+        lv_obj_add_event_cb(state->home_action, clicked, LV_EVENT_CLICKED, instance);
+    }
     for (unsigned i = 0; i < 2; i++) {
         if (!model->present[i]) continue;
         const orb_home_accessory_t *a = &model->favourites[i];
         int x = i ? 313 : 153;
-        /* HIG §5: opaque state fill and adaptive ink remain Home content. */
-        lv_obj_t *disc = orb_home_identity_disc(root, ORB_KIT_DISC_STANDARD, a, orb_home_disc_colour(a, model->ready));
-        if (!disc) return false;
-        lv_obj_set_pos(disc, x - ORB_KIT_DISC / 2, 180);
-        lv_obj_set_event_bubble(disc, true);
-        lv_obj_set_user_data(disc, (void *)(intptr_t)(i ? ORB_CONTROL_HOME_SECOND : ORB_CONTROL_HOME_FIRST));
-        lv_obj_add_event_cb(disc, clicked, LV_EVENT_CLICKED, instance);
-        if (!a->reachable || !model->ready) lv_obj_add_state(disc, LV_STATE_DISABLED);
-        lv_obj_t *name = orb_kit_page_label(root, a->name, ORB_TEXT_FOOTNOTE2, true, x, 270, 140, 2, ORB_LABEL);
-        if (!name) return false;
-        orb_home_fit_name(name, a->name);
-        orb_home_status_t status = model->favourite_status[i];
-        orb_kit_page_label(root, status != ORB_HOME_STATUS_READY && model->ready ? orb_home_status_text(status) :
-            !model->ready || !(a->state.present & ORB_HOME_ON) ? "—" : a->state.on ? "On" : "Off",
-            ORB_TEXT_FOOTNOTE2, false, x, 274 + lv_obj_get_height(name), 140, 1, ORB_LABEL_LEGACY_SECONDARY);
+        ORB_SCREEN_BUILD(instance, *chunk, 6) {
+            /* HIG §5: opaque state fill and adaptive ink remain Home content. */
+            lv_obj_t *disc = state->home_discs[i] = orb_home_identity_disc(root, ORB_KIT_DISC_STANDARD, a, orb_home_disc_colour(a, model->ready));
+            if (!disc) return false;
+            lv_obj_set_pos(disc, x - ORB_KIT_DISC / 2, 180);
+            lv_obj_set_event_bubble(disc, true);
+            lv_obj_set_user_data(disc, (void *)(intptr_t)(i ? ORB_CONTROL_HOME_SECOND : ORB_CONTROL_HOME_FIRST));
+            lv_obj_add_event_cb(disc, clicked, LV_EVENT_CLICKED, instance);
+            if (!a->reachable || !model->ready) lv_obj_add_state(disc, LV_STATE_DISABLED);
+        }
+        ORB_SCREEN_BUILD(instance, *chunk, 4) {
+            lv_obj_t *name = state->home_names[i] = orb_kit_page_label(root, a->name, ORB_TEXT_FOOTNOTE2, true, x, 270, 140, 2, ORB_LABEL);
+            if (!name) return false;
+            orb_home_fit_name(name, a->name);
+        }
+        ORB_SCREEN_BUILD(instance, *chunk, 3) {
+            lv_obj_t *name = state->home_names[i];
+            orb_home_status_t status = model->favourite_status[i];
+            state->home_values[i] = orb_kit_page_label(root, status != ORB_HOME_STATUS_READY && model->ready ? orb_home_status_text(status) :
+                !model->ready || !(a->state.present & ORB_HOME_ON) ? "—" : a->state.on ? "On" : "Off",
+                ORB_TEXT_FOOTNOTE2, false, x, 274 + lv_obj_get_height(name), 140, 1, ORB_LABEL_LEGACY_SECONDARY);
+        }
     }
-    orb_kit_page_dots_set_active(orb_kit_page_dots_create(root, 2), 1, ORB_LABEL);
+    ORB_SCREEN_BUILD(instance, *chunk, 4) {
+        orb_kit_page_dots_set_active(orb_kit_page_dots_create(root, 2), 1, ORB_LABEL);
+    }
     return true;
 }
 
@@ -182,74 +200,122 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     (void)args;
     control_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_set_clickable(root, false);
-    lv_obj_set_event_bubble(root, true);
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context, ORB_SHELL_CONTROL_CENTER, &projection) &&
-        projection.model && projection.model->data && projection.model->size == sizeof(state->model))
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
+    unsigned chunk = 0;
+    ORB_SCREEN_BUILD(instance, chunk, 1) {
+        lv_obj_set_clickable(root, false);
+        lv_obj_set_event_bubble(root, true);
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context, ORB_SHELL_CONTROL_CENTER, &projection) &&
+            projection.model && projection.model->data && projection.model->size == sizeof(state->model))
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+    }
     const orb_control_model_t *model = &state->model;
-    if (model->home_panel) return home_create(instance);
-    state->level = orb_kit_level_create(root, model->control_volume ? ORB_KIT_SOUND : ORB_LABEL,
-        0, 100, 1, detent, instance);
-    if (!state->level) return false;
-    orb_kit_rim_slider_set_value(state->level, model->control_volume ? model->volume : model->brightness, false);
-    orb_kit_level_set_value_hidden(state->level, true);
-    lv_obj_t *title = orb_kit_rim_title_create(root, "Control Center", ORB_KIT_SECONDARY);
-    if (!title) return false;
-    orb_screen_page_bind(instance, NULL, title);
-    char battery[32]; int pct = model->battery_pct;
-    snprintf(battery, sizeof(battery), pct < 0 ? "%s —" : "%s %d%%", model->charging ? ORB_ICON_BATTERY_CHARGING :
-        pct >= 0 && pct <= 20 ? ORB_ICON_BATTERY_LOW : pct >= 70 ? ORB_ICON_BATTERY_HIGH : ORB_ICON_BATTERY_MEDIUM, pct);
-    state->battery = orb_kit_page_label(root, battery, ORB_TEXT_FOOTNOTE2, true, 233, 56, 150, 1,
-        model->charging ? ORB_KIT_PLAY : pct >= 0 && pct <= 20 ? ORB_RED : ORB_LABEL);
-    if (!state->battery) return false;
-    orb_kit_value_set(state->battery, battery, ORB_ICON_BATTERY_HIGH " 100%");
+    if (model->home_panel) {
+        if (!home_create(instance, &chunk)) return false;
+        if (orb_screen_build_pending(instance)) return true;
+        (void)orb_screen_kit_prepare(orb_screen_build_plan(instance), NULL, state->title);
+        return true;
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 9) {
+        state->level = orb_kit_level_create(root, model->control_volume ? ORB_KIT_SOUND : ORB_LABEL,
+            0, 100, 1, detent, instance);
+        if (!state->level) return false;
+        orb_kit_rim_slider_set_value(state->level, model->control_volume ? model->volume : model->brightness, false);
+        orb_kit_level_set_value_hidden(state->level, true);
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 10) {
+        lv_obj_t *title = state->title = orb_kit_rim_title_create_lazy(root, "Control Center", ORB_KIT_SECONDARY);
+        if (!title) return false;
+        orb_screen_page_bind(instance, NULL, title);
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 4) {
+        char battery[32]; int pct = model->battery_pct;
+        snprintf(battery, sizeof(battery), pct < 0 ? "%s —" : "%s %d%%", model->charging ? ORB_ICON_BATTERY_CHARGING :
+            pct >= 0 && pct <= 20 ? ORB_ICON_BATTERY_LOW : pct >= 70 ? ORB_ICON_BATTERY_HIGH : ORB_ICON_BATTERY_MEDIUM, pct);
+        state->battery = orb_kit_page_label(root, battery, ORB_TEXT_FOOTNOTE2, true, 233, 56, 150, 1,
+            model->charging ? ORB_KIT_PLAY : pct >= 0 && pct <= 20 ? ORB_RED : ORB_LABEL);
+        if (!state->battery) return false;
+        orb_kit_value_set(state->battery, battery, ORB_ICON_BATTERY_HIGH " 100%");
+    }
     const char *icons[] = {model->silent ? ORB_ICON_BELL_SLASH : ORB_ICON_BELL,
         ORB_ICON_MOON, ORB_ICON_FLASHLIGHT, ORB_ICON_LOCK, ORB_ICON_MIC, ORB_ICON_GEAR};
-    for (unsigned i = 0; i < 6; i++) {
-        bool on = (i == 0 && model->silent) || (i == 1 && model->quiet) || (i == 2 && model->flashlight);
-        state->discs[i] = orb_kit_disc_create(root, ORB_KIT_DISC_STANDARD,
-            on ? ORB_KIT_ACCENT_FILL : ORB_KIT_TRACK,
-            !on ? ORB_KIT_GREY : i == 1 ? ORB_KIT_DOT : i == 0 ? ORB_RED : ORB_LABEL, icons[i]);
-        if (!state->discs[i]) return false;
-        lv_obj_set_pos(state->discs[i], 93 + (i % 3) * 100, 84 + (i / 3) * 100);
-        lv_obj_set_user_data(state->discs[i], (void *)(intptr_t)s_actions[i]);
-        lv_obj_set_event_bubble(state->discs[i], true);
-        lv_obj_add_event_cb(state->discs[i], clicked, LV_EVENT_CLICKED, instance);
+    for (unsigned i = 0; i < 6; i++) ORB_SCREEN_BUILD(instance, chunk, 6) {
+            bool on = (i == 0 && model->silent) || (i == 1 && model->quiet) || (i == 2 && model->flashlight);
+            state->discs[i] = orb_kit_disc_create(root, ORB_KIT_DISC_STANDARD,
+                on ? ORB_KIT_ACCENT_FILL : ORB_KIT_TRACK,
+                !on ? ORB_KIT_GREY : i == 1 ? ORB_KIT_DOT : i == 0 ? ORB_RED : ORB_LABEL, icons[i]);
+            if (!state->discs[i]) return false;
+            lv_obj_set_pos(state->discs[i], 93 + (i % 3) * 100, 84 + (i / 3) * 100);
+            lv_obj_set_user_data(state->discs[i], (void *)(intptr_t)s_actions[i]);
+            lv_obj_set_event_bubble(state->discs[i], true);
+            lv_obj_add_event_cb(state->discs[i], clicked, LV_EVENT_CLICKED, instance);
     }
-    char brightness[48], volume[48];
-    snprintf(brightness, sizeof(brightness), ORB_ICON_SUN " %d%%", model->brightness);
-    snprintf(volume, sizeof(volume), ORB_ICON_SPEAKER_LOW " %u%%", model->volume);
-    state->brightness = chip(instance, brightness, ORB_CONTROL_BRIGHTNESS, 143);
-    state->volume = chip(instance, volume, ORB_CONTROL_VOLUME, 323);
-    if (!state->brightness || !state->volume) return false;
-    /* The original smaller style reserves 100% with a 20px chip gap at AX3. */
-    orb_kit_disc_set_text_style(state->brightness, ORB_TEXT_FOOTNOTE2, ORB_TEXT_EMPHASIZED);
-    orb_kit_disc_set_text_style(state->volume, ORB_TEXT_FOOTNOTE2, ORB_TEXT_EMPHASIZED);
-    orb_kit_chip_set_value(state->brightness, brightness, ORB_ICON_SUN " 100%");
-    orb_kit_chip_set_value(state->volume, volume, ORB_ICON_SPEAKER_LOW " 100%");
-    lv_obj_update_layout(state->brightness); lv_obj_update_layout(state->volume);
-    lv_obj_set_x(state->brightness, 143 - lv_obj_get_width(state->brightness) / 2);
-    lv_obj_set_x(state->volume, 323 - lv_obj_get_width(state->volume) / 2);
-    orb_kit_chip_set_selected(state->brightness, !model->control_volume);
-    orb_kit_chip_set_selected(state->volume, model->control_volume);
-    orb_kit_page_dots_set_active(orb_kit_page_dots_create(root, 2), 0, ORB_LABEL);
-    level_number(state);
-    state->initial_update = true;
+    for (unsigned i = 0; i < 2; i++) ORB_SCREEN_BUILD(instance, chunk, 7) {
+            char text[48];
+            const char *maximum = i ? ORB_ICON_SPEAKER_LOW " 100%" : ORB_ICON_SUN " 100%";
+            snprintf(text, sizeof(text), i ? ORB_ICON_SPEAKER_LOW " %u%%" : ORB_ICON_SUN " %u%%",
+                i ? model->volume : model->brightness);
+            lv_obj_t *value = chip(instance, text, i ? ORB_CONTROL_VOLUME : ORB_CONTROL_BRIGHTNESS, i ? 323 : 143);
+            if (!value) return false;
+            if (i) state->volume = value; else state->brightness = value;
+            /* Reserve 100% with the original 20px chip gap at AX3. */
+            orb_kit_disc_set_text_style(value, ORB_TEXT_FOOTNOTE2, ORB_TEXT_EMPHASIZED);
+            orb_kit_chip_set_value(value, text, maximum);
+            lv_obj_update_layout(value);
+            lv_obj_set_x(value, (i ? 323 : 143) - lv_obj_get_width(value) / 2);
+            orb_kit_chip_set_selected(value, i ? model->control_volume : !model->control_volume);
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 5) {
+        orb_kit_page_dots_set_active(orb_kit_page_dots_create(root, 2), 0, ORB_LABEL);
+        level_number(state);
+        state->initial_update = true;
+    }
+    (void)orb_screen_kit_prepare(orb_screen_build_plan(instance), NULL, state->title);
     return true;
+}
+
+static void home_update(control_state_t *state, const orb_control_model_t *next)
+{
+    const orb_control_home_model_t *model = &next->home;
+    for (unsigned i = 0; i < 2; i++)
+        if (model->present[i] != state->model.home.present[i]) { state->structure_changed = true; return; }
+    if (!memcmp(&state->model.home, model, sizeof(*model))) return;
+    state->model = *next;
+    const char *text = orb_home_status_text(model->status);
+    if (strcmp(lv_label_get_text(state->home_status), text)) lv_label_set_text(state->home_status, text);
+    orb_kit_breathe_since(state->home_status, model->status == ORB_HOME_STATUS_LOADING, model->wait_started);
+    orb_kit_button_set_text(state->home_action, model->has_scene ? model->scene.name : "Open Home");
+    lv_obj_update_layout(state->home_action);
+    lv_obj_set_pos(state->home_action, 233 - lv_obj_get_width(state->home_action) / 2,
+        130 - lv_obj_get_height(state->home_action) / 2);
+    lv_obj_set_user_data(state->home_action, (void *)(intptr_t)(model->has_scene ? ORB_CONTROL_HOME_SCENE : ORB_SHELL_HOME));
+    for (unsigned i = 0; i < 2; i++) {
+        if (!model->present[i]) continue;
+        const orb_home_accessory_t *a = &model->favourites[i];
+        lv_color_t fill = orb_home_disc_colour(a, model->ready);
+        orb_kit_disc_set_glyph(state->home_discs[i], orb_home_accessory_icon(a));
+        orb_kit_disc_set_ink(state->home_discs[i], orb_kit_accent_ink(fill));
+        orb_kit_disc_light_up_to(state->home_discs[i], fill, LV_OPA_COVER);
+        orb_kit_control_set_enabled(state->home_discs[i], a->reachable && model->ready);
+        if (strcmp(lv_label_get_text(state->home_names[i]), a->name)) {
+            lv_label_set_text(state->home_names[i], a->name); orb_home_fit_name(state->home_names[i], a->name);
+        }
+        orb_home_status_t status = model->favourite_status[i];
+        text = status != ORB_HOME_STATUS_READY && model->ready ? orb_home_status_text(status) :
+            !model->ready || !(a->state.present & ORB_HOME_ON) ? "—" : a->state.on ? "On" : "Off";
+        if (strcmp(lv_label_get_text(state->home_values[i]), text)) lv_label_set_text(state->home_values[i], text);
+        lv_obj_set_y(state->home_values[i], 274 + lv_obj_get_height(state->home_names[i]));
+    }
 }
 
 static void update(orb_screen_instance_t *instance, const orb_screen_update_t *value)
 {
     control_state_t *state = orb_screen_state(instance);
-    /* Home's identity, labels and availability rebuild together at the shell's
-     * original safe point. Router staging must not refit or poll them early. */
-    if (state->model.home_panel) return;
     orb_control_model_t model = {0};
     if (value->model && value->model->data && value->model->size == sizeof(model))
         memcpy(&model, value->model->data, sizeof(model));
+    if (state->model.home_panel) { home_update(state, &model); return; }
     bool initial_same = state->initial_update && state->model.brightness == model.brightness &&
         state->model.battery_pct == model.battery_pct && state->model.volume == model.volume &&
         state->model.charging == model.charging && state->model.silent == model.silent &&
@@ -261,6 +327,16 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *v
      * Router staging must not perform the first telemetry poll early. */
     state->initial_update = false;
     if (initial_same) return;
+    if (before.control_volume != model.control_volume) {
+        orb_kit_press_cancel(state->brightness); orb_kit_press_cancel(state->volume);
+        lv_obj_remove_state(state->brightness, LV_STATE_PRESSED | LV_STATE_HOVERED | LV_STATE_FOCUSED);
+        lv_obj_remove_state(state->volume, LV_STATE_PRESSED | LV_STATE_HOVERED | LV_STATE_FOCUSED);
+        orb_kit_chip_set_selected(state->brightness, !model.control_volume);
+        orb_kit_chip_set_selected(state->volume, model.control_volume);
+        orb_kit_focus_finish(orb_screen_root(instance));
+        orb_kit_level_set_state(state->level, model.control_volume ? ORB_KIT_SOUND : ORB_LABEL, ORB_LABEL, true);
+        orb_kit_rim_slider_set_value(state->level, model.control_volume ? model.volume : model.brightness, false);
+    }
     const bool was_on[] = {before.silent, before.quiet, before.flashlight};
     const bool now_on[] = {model.silent, model.quiet, model.flashlight};
     for (unsigned i = 0; i < 3; i++) {
@@ -411,5 +487,6 @@ bool orb_control_host_update(orb_app_host_t *host, const orb_control_model_t *mo
 {
     if (!model || !orb_app_host_current(host) || !orb_app_host_set_model(host, model, sizeof(*model))) return false;
     orb_app_host_poll(host);
-    return true;
+    control_state_t *state = orb_screen_state(orb_app_host_current(host));
+    return state && !state->structure_changed;
 }

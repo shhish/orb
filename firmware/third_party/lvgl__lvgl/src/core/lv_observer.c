@@ -535,7 +535,7 @@ lv_observer_t * lv_subject_add_observer_obj(lv_subject_t * subject, lv_observer_
     observer->for_obj = 1;
     /* subscribe to delete event of the object */
     if(obj != NULL) {
-        lv_obj_add_event_cb(obj, unsubscribe_on_delete_cb, LV_EVENT_DELETE, observer);
+        lv_obj_add_event_cb(obj, unsubscribe_on_delete_cb, LV_EVENT_ALL, observer);
     }
 
     /* Update Observer immediately. */
@@ -1318,6 +1318,9 @@ static void unsubscribe_on_delete_cb(lv_event_t * e)
 {
     LV_ASSERT(e != NULL);
     lv_observer_t * observer = lv_event_get_user_data(e);
+    if(lv_event_reclaim(e, lv_mem_get_size(observer) +
+                       (observer->auto_free_user_data ? lv_mem_get_size(observer->user_data) : 0))) return;
+    if(lv_event_get_code(e) != LV_EVENT_DELETE) return;
     lv_observer_delete(observer);
 }
 

@@ -44,13 +44,7 @@ static void chord_row_release(round_chord_row_t *r)
         s_chord_pose_bytes -= r->draw_pose_bytes;
         orb_ui_free(r->draw_pose);
     }
-    for (unsigned i = 0; i < r->count; i++) {
-        orb_round_text_dots_release(r->children[i].dots);
-        orb_ui_free(r->children[i].cut);
-    }
-    orb_ui_free(r->source_run_index);
-    orb_ui_free(r->pixels);
-    orb_ui_free(r);
+    orb_round_source_release_payload(r);
 }
 
 /* Worker poses belong to rows on screen; a departed row returns an unleased one. */
@@ -83,37 +77,14 @@ static bool round_chord_pointer_pressed(void)
 
 static bool round_chord_can_prepare(const round_list_t *list)
 {
-    return (list->preparing || !round_chord_pointer_pressed()) && !list->scrolling_update &&
+    return !list->admitting && (list->preparing || !round_chord_pointer_pressed()) && !list->scrolling_update &&
         !list->scroll_owned && !list->user_scroll && !lv_obj_is_scrolling(list->obj);
-}
-
-static uint32_t chord_hash_tree(lv_obj_t *obj, const lv_area_t *origin, uint32_t hash, bool root)
-{
-    lv_area_t a; lv_obj_get_coords(obj, &a);
-    const uintptr_t fields[] = {(uintptr_t)obj, a.x1 - origin->x1, a.y1 - origin->y1,
-        lv_area_get_width(&a), lv_area_get_height(&a), lv_obj_is_hidden(obj),
-        lv_color_to_u32(lv_obj_get_style_text_color(obj, 0)),
-        root ? 0 : lv_color_to_u32(lv_obj_get_style_bg_color(obj, 0)),
-        root ? 0 : lv_obj_get_style_bg_opa(obj, 0),
-        root ? 0 : lv_obj_get_style_radius(obj, 0),
-        lv_obj_get_style_outline_width(obj, 0), lv_obj_get_style_outline_pad(obj, 0),
-        lv_obj_get_style_outline_opa(obj, 0), lv_obj_get_style_text_letter_space(obj, 0),
-        lv_obj_get_style_text_line_space(obj, 0),
-        (uintptr_t)lv_obj_get_style_text_font(obj, 0), orb_fonts_revision()};
-    for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
-        hash = (hash ^ (uint32_t)fields[i]) * 16777619u;
-    if (lv_obj_check_type(obj, &lv_label_class))
-        for (const unsigned char *s = (const unsigned char *)lv_label_get_text(obj); *s; s++)
-            hash = (hash ^ *s) * 16777619u;
-    for (unsigned i = 0; i < lv_obj_get_child_count(obj); i++)
-        hash = chord_hash_tree(lv_obj_get_child(obj, i), origin, hash, false);
-    return hash;
 }
 
 static uint32_t chord_hash(lv_obj_t *obj, const lv_area_t *origin, uint32_t hash, bool root)
 {
     uint64_t started = orb_ui_scroll_diagnostics_clock();
-    uint32_t result = chord_hash_tree(obj, origin, hash, root);
+    uint32_t result = orb_round_source_hash(obj, origin, hash, root);
     scroll_stage_record(started, &s_scroll_diagnostics.hash);
     return result;
 }
@@ -130,16 +101,6 @@ static unsigned chord_bucket(int width, int current)
     return LV_CLAMP(0, (width - current + ROUND_CHORD_WIDTH_STEP - 1) / ROUND_CHORD_WIDTH_STEP,
                     CHORD_TEXT_BUCKETS - 1);
 }
-
-static bool chord_trailing(lv_obj_t *child, int width, int x, int cw)
-{
-    lv_align_t align = lv_obj_get_style_align(child, 0);
-    return align == LV_ALIGN_RIGHT_MID || align == LV_ALIGN_TOP_RIGHT || align == LV_ALIGN_BOTTOM_RIGHT ||
-        (x > width / 2 && cw <= 128 && x + cw >= width - 24);
-}
-
-
-
 
 typedef struct {
     const uint16_t *next, *end, *pixels;
@@ -191,6 +152,8 @@ static void chord_pose_prepare(round_chord_row_t *r)
 static round_chord_row_t *round_chord_create(round_list_t *list, lv_obj_t *row, const lv_area_t *area,
                                              bool pose)
 {
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_SOURCE);
+    LV_REFR_PROFILE_SCOPE(LV_REFR_PROF_ROUND, row);
     unsigned count = lv_obj_get_child_count(row);
     size_t bytes = sizeof(round_chord_row_t) + count * sizeof(round_chord_child_t) +
         (size_t)lv_area_get_height(area) * sizeof(uint16_t);
@@ -221,7 +184,7 @@ static round_chord_row_t *round_chord_create(round_list_t *list, lv_obj_t *row, 
          * leaks adjacent title/subtitle ink into each other. Bounded text
          * lanes own their line boxes; only nontext focus gets extra space. */
         c->pad = lv_obj_check_type(c->obj, &lv_label_class) ? 0 : lv_obj_get_ext_draw_size(c->obj);
-        c->trailing = chord_trailing(c->obj, r->width, c->x, c->width);
+        c->trailing = orb_round_source_trailing(c->obj, r->width, c->x, c->width);
         c->flexible = lv_obj_check_type(c->obj, &lv_label_class);
         if (lv_obj_check_type(c->obj, &lv_label_class)) {
             unsigned size = orb_fonts_nominal_px(lv_obj_get_style_text_font(c->obj, 0));
@@ -265,7 +228,7 @@ static round_chord_row_t *round_chord_create(round_list_t *list, lv_obj_t *row, 
     return r;
 }
 
-static void round_chord_free(round_list_t *list)
+void round_list_sources_clear(round_list_t *list)
 {
     for (unsigned i = 0; i < lv_obj_get_child_count(list->obj); i++)
         lv_obj_remove_event_cb_with_user_data(lv_obj_get_child(list->obj, i), chord_row_event, list);
@@ -366,6 +329,42 @@ static void round_chord_update(round_list_t *list, lv_obj_t *row, round_shape_t 
         if (old_scale) lv_obj_invalidate_area(list->obj, &old_area);
         if (r->scale) lv_obj_invalidate_area(list->obj, &r->presented);
     }
+}
+
+/* Lazy slots are the sole opt-in exception to deferred scroll preparation.
+ * This path admits one immutable subtree, never a general model refresh. */
+bool orb_round_list_prepare_row(lv_obj_t *obj, lv_obj_t *row)
+{
+    round_list_t *list = obj ? event_data(obj, round_list_event) : NULL;
+    if (!list || !list->config.chord_fit || !row || lv_obj_get_parent(row) != obj ||
+        lv_obj_is_floating(row) || list->updating) return false;
+    if (list->admitting && !list->preparing) return false;
+    lv_obj_update_layout(row);
+    lv_area_t area; lv_obj_get_coords(row, &area);
+    round_chord_row_t *r = round_chord_find(list, row);
+    /* A cached empty placeholder has no semantic children. Existing material
+     * stays immutable during motion; model changes still wait for idle. */
+    if (r && (!r->pixels || r->count != lv_obj_get_child_count(row))) {
+        round_chord_row_t **slot = &list->rows;
+        while (*slot != r) slot = &(*slot)->next;
+        *slot = r->next;
+        lv_obj_invalidate_area(obj, &r->presented);
+        chord_row_release(r); r = NULL;
+    }
+    if (r) return true;
+    list->updating = true;
+    round_shape_t *shape = round_shape(list, lv_area_get_width(&area), lv_area_get_height(&area), true);
+    lv_obj_remove_event_cb_with_user_data(row, chord_row_event, list);
+    r = round_chord_create(list, row, &area, round_chord_visible(list, &area));
+    chord_guard_row(list, row);
+    if (r) {
+        r->shape = shape;
+        chord_geometry(list, r, &area);
+        list->row_bytes = LV_MAX(list->row_bytes, orb_round_source_bytes(r));
+        lv_obj_invalidate_area(obj, &r->presented);
+    }
+    list->updating = false;
+    return r != NULL;
 }
 
 /* Lookahead priority: distance, doubled behind the last scroll direction, so

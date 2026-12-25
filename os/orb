@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The Orb dev loop: os/orb build|flash|logs|shot|send|bench (os/tools/orb.py).
+# Uses ESP-IDF's Python, which has pyserial.
+exec "$HOME/.espressif/python_env/idf6.1_py3.13_env/bin/python" "$(dirname "$0")/tools/orb.py" "$@"

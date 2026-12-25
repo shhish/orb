@@ -1,3 +1,4 @@
+#include "orb_home_profile.h"
 /* Home on the screen framework. The existing orb_home presenter keeps its own
  * nested hierarchy, physical-input guards and store snapshot; this adapter
  * owns its lifetime, value context, presentation intents and rim binding. */
@@ -63,6 +64,7 @@ static bool projection(orb_screen_instance_t *instance, orb_app_home_model_t *mo
 
 static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *args)
 {
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_SCENE);
     (void)args;
     home_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
@@ -72,7 +74,10 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     lv_obj_set_event_bubble(root, true);
     if (!projection(instance, &state->model)) return false;
     state->fixture = state->model.fixture != NULL;
-    state->view = state->fixture ? orb_home_view_create_fixture(root, state->model.fixture) :
+    state->view = state->fixture ? (state->model.deferred ?
+        orb_home_view_create_fixture_deferred(root, state->model.fixture) :
+        orb_home_view_create_fixture(root, state->model.fixture)) :
+        state->model.deferred ? orb_home_view_create_deferred(root, &(orb_home_commands_t){home_command_send, instance}) :
         orb_home_view_create(root, &(orb_home_commands_t){home_command_send, instance});
     state->model.fixture = NULL;
     if (!state->view) return false;
@@ -96,6 +101,7 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
     if (update->model && update->model->data && update->model->size == sizeof(state->model)) {
         memcpy(&state->model, update->model->data, sizeof(state->model));
         state->model.fixture = NULL;
+        orb_home_view_system_navigation(state->view, state->model.system_navigation);
         orb_home_view_hour(state->view, state->model.hour);
         orb_home_view_set_contrast(state->view, state->model.contrast);
     }
@@ -104,6 +110,17 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
     if (state->baselined && update->revisions.time != state->poll_revision) orb_home_view_poll(state->view);
     state->poll_revision = update->revisions.time;
     state->baselined = true;
+}
+
+void orb_app_home_suspend(orb_screen_instance_t *instance)
+{
+    orb_home_view_suspend(view_of(instance), orb_screen_visibility_get(instance) == ORB_VISIBILITY_ACTIVE);
+    orb_screen_visibility(instance, ORB_VISIBILITY_SUSPENDED);
+}
+
+void orb_app_home_refresh(orb_screen_instance_t *instance, bool rebuild)
+{
+    orb_home_view_refresh(view_of(instance), rebuild);
 }
 
 static void destroy(orb_screen_instance_t *instance)
@@ -130,6 +147,9 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
 {
     home_state_t *state = orb_screen_state(instance);
     if (!state->view) return false;
+    /* Ordinary shell entry starts at Rooms. Do not build the evicted nested
+     * context only to throw it away in enter() immediately after attachment. */
+    if (state->model.deferred && state->model.fresh_entry) return true;
     state->fresh = false;
     home_context_t value;
     memcpy(&value, context->payload, sizeof(value));
@@ -219,6 +239,7 @@ const orb_screen_descriptor_t *orb_app_home_descriptor(void)
 
 lv_obj_t *orb_app_home_scroll(orb_screen_instance_t *instance)
 {
+    if (orb_home_view_build_pending(view_of(instance))) return NULL;
     return orb_home_view_scroll(view_of(instance));
 }
 
@@ -249,6 +270,9 @@ void orb_app_home_rotary(orb_screen_instance_t *instance, float delta)
 
 void orb_app_home_rotary_finish(orb_screen_instance_t *instance, bool commit)
 {
+    /* The shell retires its previous rim owner on every bubbling DOWN. A
+     * hidden Home must not emit a synthetic RELEASED into the new place. */
+    if (orb_screen_visibility_get(instance) != ORB_VISIBILITY_ACTIVE) return;
     orb_home_view_rotary_finish(view_of(instance), commit);
 }
 
@@ -256,6 +280,12 @@ void orb_app_home_enter(orb_screen_instance_t *instance)
 {
     orb_home_view_t *view = view_of(instance);
     if (!view) return;
+    if (orb_home_view_build_pending(view)) {
+        home_state_t *state = state_of(instance);
+        state->fresh = true;
+        orb_home_view_restore(view, &(orb_home_view_state_t){.surface = ORB_HOME_ROOMS});
+        return;
+    }
     orb_home_view_state_t context;
     orb_home_view_save(view, &context);
     context.surface = ORB_HOME_ROOMS;
@@ -293,9 +323,20 @@ void orb_app_home_arrival_snapshot(orb_screen_instance_t *instance)
 void orb_app_home_arrival_prepare(orb_screen_instance_t *instance)
 {
     home_state_t *state = state_of(instance);
-    if (!state || !state->fresh) return;
+    if (!state || !state->fresh || orb_home_view_build_pending(state->view)) return;
     state->fresh = false;
     /* Staging temporarily covers every descriptor. Arm only after commit;
      * saved contexts and suspended snapshot hosts never replay arrivals. */
     if (orb_kit_motion_allowed(orb_screen_root(instance))) orb_home_view_arrival_prepare(state->view);
 }
+
+bool orb_app_home_build_step(orb_screen_instance_t *instance)
+{ return orb_home_view_build_step(view_of(instance)); }
+bool orb_app_home_build_pending(const orb_screen_instance_t *instance)
+{ return orb_home_view_build_pending(view_of(instance)); }
+
+void orb_app_home_admitted(orb_screen_instance_t *instance)
+{ orb_home_view_admitted(view_of(instance)); }
+
+void orb_app_home_arrival_admit(orb_screen_instance_t *instance)
+{ orb_home_view_arrival_prepare(view_of(instance)); }

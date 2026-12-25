@@ -1,3 +1,4 @@
+#include "../../../include/lvgl/core/lv_refr_profile.h"
 /**
  * @file lv_draw_sw_blur.c
  * ORB PATCH: route task-local scratch through the bounded draw allocator.
@@ -94,6 +95,7 @@ static bool solid_565(lv_draw_task_t * task, const lv_draw_blur_dsc_t * dsc, con
         if(memcmp(source + y * stride, source, (size_t)width * 2)) return false;
     }
     lv_blur_cache_entry_t * lease = NULL;
+    uint64_t refr_build_started = lv_refr_profile_start();
     /* A list can move while the fixed toolbar still samples true black. Its
      * complete uniformity proof permits exact reuse even during that motion:
      * the cache additionally compares every input byte, geometry, tint, format
@@ -105,6 +107,7 @@ static bool solid_565(lv_draw_task_t * task, const lv_draw_blur_dsc_t * dsc, con
         lv_obj_material_count_solid();
         return true;
     }
+    LV_REFR_PROFILE_SCOPE_FROM(LV_REFR_PROF_GLASS_BUILD, (lv_obj_t *)dsc->base.obj, refr_build_started);
     lv_opa_t * mask = radius > 0 ? lv_malloc_draw(width, LV_DRAW_SCRATCH_BLUR) : NULL;
     if(radius > 0 && !mask) {
         lv_draw_sw_blur_cache_finish(lease, source, stride, false);
@@ -203,9 +206,11 @@ void lv_draw_sw_blur(lv_draw_task_t * t, const lv_draw_blur_dsc_t * dsc, const l
                                 (size_t)small_stride * small_h)) return;
 #endif
     lv_blur_cache_entry_t * lease = NULL;
+    uint64_t refr_build_started = lv_refr_profile_start();
     if(!dsc->backdrop_moving && !lv_obj_material_managed(dsc) && lv_draw_sw_blur_cache_begin(t, dsc, coords, &clipped, source, stride, px_size, &lease) ==
        LV_BLUR_CACHE_HIT) return;
 
+    LV_REFR_PROFILE_SCOPE_FROM(LV_REFR_PROF_GLASS_BUILD, (lv_obj_t *)dsc->base.obj, refr_build_started);
     /* One scratch allocation holds the reduced image, compact X map, fractional
      * row and optional RGB565 lookup. The original remains intact until AA
      * compositing. Per-task storage keeps both draw workers independent. */

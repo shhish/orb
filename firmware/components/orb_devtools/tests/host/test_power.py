@@ -19,6 +19,7 @@ fixture = r"""
 #define CONFIG_ORB_DEVTOOLS 1
 #define ESP_OK 0
 #include "orb_devtools_power.h"
+#include "orb_link_traffic.h"
 #include "orb_light_sleep.h"
 typedef int esp_err_t;
 typedef struct { uint64_t frames; } orb_display_counters_t;
@@ -28,6 +29,12 @@ typedef struct { int min_freq_mhz, max_freq_mhz; bool light_sleep_enable; } esp_
 #define MALLOC_CAP_8BIT 0
 #define heap_caps_malloc(size, caps) malloc(size)
 #define heap_caps_free(pointer) free(pointer)
+size_t orb_link_traffic_sample(orb_link_traffic_t *out, size_t capacity, uint64_t *interval) {
+    assert(capacity >= ORB_LINK_TRAFFIC_TYPES);
+    *interval = 30000;
+    out[0] = (orb_link_traffic_t){.type="agent.stream", .messages_rx=30, .bytes_rx=3000};
+    return 1;
+}
 static char s_output[8192];
 static size_t s_used;
 static unsigned s_sets, s_dumps;
@@ -88,6 +95,7 @@ int main(void) {
         assert(!orb_devtools_lightsleep_command(bad[i], reply));
     assert(s_sets == 2);
     orb_devtools_power_report(stdout, output);
+    assert(strstr(s_output,"traffic=agent.stream interval_ms=30000 rx_msg_min=60.0 rx_bytes_min=6000.0"));
     assert(s_dumps == 1);
     assert(strstr(s_output,"sleep_eligible=1 sleep_block=eligible wake_ready=1"));
     assert(strstr(s_output,"sleep_entries=4321 sleep_us=987654321"));
@@ -121,6 +129,8 @@ with tempfile.TemporaryDirectory(prefix="orb-devtools-power-") as temporary:
             str(COMPONENT),
             "-I",
             str(COMPONENT.parent / "orb_power/include"),
+            "-I",
+            str(COMPONENT.parent / "orb_link/include"),
             str(path),
             "-o",
             str(binary),

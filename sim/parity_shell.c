@@ -26,8 +26,9 @@ static void text(char *out, size_t capacity, const char *value)
 }
 static void tap(const char *caption)
 {
+    parity_wait_ready();
     parity_check(parity_tap_text(caption), caption);
-    parity_advance(320);
+    parity_advance(320); parity_wait_ready();
 }
 
 /* Stable text discovery is used for fixture setup/geometry, never child indices. */
@@ -49,6 +50,7 @@ static lv_obj_t *find_label(lv_obj_t *root, const char *caption, bool exact, boo
 }
 static void expect(const char *caption)
 {
+    parity_wait_ready();
     parity_check(find_label(lv_screen_active(),caption,false,true) ||
                  find_label(lv_layer_top(),caption,false,true),caption);
 }

@@ -71,3 +71,7 @@ lv_obj_t *orb_kit_page_label(lv_obj_t *parent, const char *value, orb_text_style
     bool bold, int x, int y, int width, int lines, lv_color_t color);
 
 void orb_kit_list_page_finish(lv_obj_t *list, int pad_bottom);
+
+/* Group/symbol, text, then chord-fitting; callers keep the group covered. */
+bool orb_kit_state_create_step(lv_obj_t *parent, const orb_kit_state_config_t *config,
+    lv_obj_t **state, unsigned *phase);

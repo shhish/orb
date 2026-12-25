@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_app_settings_units.h"
 #include "settings_list_page.h"
 #include "orb_fonts.h"
@@ -99,26 +101,28 @@ static lv_obj_t *row_create(orb_screen_instance_t *instance, unsigned slot,
     const char *title, const char *detail, const char *icon, lv_color_t accent)
 {
     units_state_t *state = orb_screen_state(instance);
-    lv_obj_t *row = orb_kit_row_create(state->page.list, &(orb_kit_row_config_t){
-        .title = title, .subtitle = detail,
-        .value = state->temperature_route ? "" : NULL,
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    char reservation[sizeof(state->model.notice)];
+    memset(reservation, 'W', sizeof(reservation) - 1); reservation[sizeof(reservation) - 1] = '\0';
+    const char *check = (state->model.known || state->model.ready) &&
+        slot == (unsigned)orb_app_settings_temperature_selection(instance) ? ORB_ICON_CHECK : "";
+    if (!orb_screen_kit_row(plan, state->page.list, &state->choices[slot], &(orb_kit_row_config_t){
+        .title = title, .subtitle = detail, .value = state->temperature_route ? check : NULL,
         .glyph = icon && icon[0] ? icon : ORB_ICON_INFO, .accent = accent,
-    });
-    lv_obj_set_user_data(row, (void *)(intptr_t)(state->temperature_route ? 277 + slot : 20));
-    lv_obj_set_event_bubble(row, true);
-    lv_obj_add_event_cb(row, row_clicked, LV_EVENT_CLICKED, instance);
-    orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
-    if (state->temperature_route) {
+        .live_value = state->temperature_route ? ORB_ICON_CHECK : NULL,
+        .live_subtitle = state->temperature_route ? reservation : NULL,
+    })) return NULL;
+    lv_obj_t *row = state->choices[slot];
+    int bind = orb_build_plan_chunk(plan);
+    if (bind < 0) return NULL;
+    if (bind) {
+        lv_obj_set_user_data(row, (void *)(intptr_t)(state->temperature_route ? 277 + slot : 20));
+        lv_obj_set_event_bubble(row, true);
+        lv_obj_add_event_cb(row, row_clicked, LV_EVENT_CLICKED, instance);
+        orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
         state->choices[slot] = row;
-        orb_kit_row_set_live_value(row, (state->model.known || state->model.ready) &&
-            slot == (unsigned)orb_app_settings_temperature_selection(instance) ? ORB_ICON_CHECK : "", ORB_ICON_CHECK);
-        /* Reserve the bounded model notice once, then use the ordinary
-         * subtitle lane. Pending/results never grow buffers or rebuild rows. */
-        char reservation[sizeof(state->model.notice)];
-        memset(reservation, 'W', sizeof(reservation) - 1);
-        reservation[sizeof(reservation) - 1] = '\0';
-        orb_kit_row_set_live_text(row, ORB_KIT_ROW_TEXT_SUBTITLE, detail, reservation);
-        orb_kit_row_set_live_text(row, ORB_KIT_ROW_TEXT_SUBTITLE, detail, "Mac preference");
+        if (state->temperature_route)
+            orb_kit_row_set_live_text(row, ORB_KIT_ROW_TEXT_SUBTITLE, detail, "Mac preference");
     }
     return row;
 }
@@ -150,7 +154,10 @@ static void temperature_values(orb_screen_instance_t *instance)
 static void build(orb_screen_instance_t *instance)
 {
     units_state_t *state = orb_screen_state(instance);
-    orb_settings_list_page_begin(orb_screen_root(instance), state->temperature_route ? "Temperature" : "Units", &state->page);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        orb_settings_list_page_begin(orb_screen_root(instance), state->temperature_route ? "Temperature" : "Units", &state->page);
+    }
     lv_obj_t *selected_row = NULL;
     if (!state->temperature_route) {
         selected_row = row_create(instance, 0, "Temperature", state->model.temperature == ORB_TEMPERATURE_F ? "°F" : "°C",
@@ -158,20 +165,25 @@ static void build(orb_screen_instance_t *instance)
     } else {
         static const char *s_names[] = {"Automatic", "°F", "°C"};
         /* Unknown offline: no checkmark claims a unit the hub never confirmed. */
-        unsigned selected = state->model.known || state->model.ready ? orb_app_settings_temperature_selection(instance) : 3;
+
         for (unsigned i = 0; i < 3; i++) {
             /* HIG §§1/5/7: the existing radio list has one neutral checkmark. */
             lv_obj_t *row = row_create(instance, i, s_names[i], i == 0 ? "Mac preference" : "",
                 ORB_ICON_THERMOMETER, ORB_KIT_GREY);
-            if (i == selected) selected_row = row;
+            if (!row) return;
         }
-        state->status = orb_settings_list_page_status(orb_screen_root(instance), state->page.list, ORB_KIT_OFFLINE_CAPTION);
-        state->status_top = lv_obj_get_y(state->page.list);
-        snprintf(state->offline_text, sizeof(state->offline_text), "%s", lv_label_get_text(state->status));
-        orb_kit_value_set(state->status, state->offline_text, ORB_KIT_OFFLINE_CAPTION);
-        temperature_values(instance);
+        ORB_BUILD_PART(plan) {
+            state->status = orb_settings_list_page_status(orb_screen_root(instance), state->page.list, ORB_KIT_OFFLINE_CAPTION);
+            state->status_top = lv_obj_get_y(state->page.list);
+            snprintf(state->offline_text, sizeof(state->offline_text), "%s", lv_label_get_text(state->status));
+            orb_kit_value_set(state->status, state->offline_text, ORB_KIT_OFFLINE_CAPTION);
+            temperature_values(instance);
+        }
     }
-    orb_settings_list_page_end(&state->page);
+    if (!state->temperature_route && !selected_row) return;
+    if (!orb_screen_kit_finish(plan, state->page.list, state->page.heading, 120)) return;
+    selected_row = !state->temperature_route ? state->choices[0] :
+        (state->model.known || state->model.ready) ? state->choices[orb_app_settings_temperature_selection(instance)] : NULL;
     if (selected_row) orb_settings_list_page_focus(state->page.list, selected_row);
     orb_screen_page_bind(instance, state->page.list, state->page.heading);
 }
@@ -180,16 +192,18 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
 {
     (void)args;
     units_state_t *state = orb_screen_state(instance);
-    state->temperature_route = is_temperature(instance);
-    /* Seed the exact immutable projection before preparing rows. Router
-     * update() sees that same value and need not rebuild or emit scroll events. */
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    const orb_screen_descriptor_t *descriptor = orb_screen_descriptor(instance);
-    if (host->config.project && host->config.project(host->config.context,
-        descriptor->id, &projection) && projection.model && projection.model->data &&
-        projection.model->size == sizeof(state->model))
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
+    if (orb_screen_build_first(instance)) {
+        state->temperature_route = is_temperature(instance);
+        /* Seed the exact immutable projection before preparing rows. Router
+         * update() sees that same value and need not rebuild or emit scroll events. */
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        const orb_screen_descriptor_t *descriptor = orb_screen_descriptor(instance);
+        if (host->config.project && host->config.project(host->config.context,
+            descriptor->id, &projection) && projection.model && projection.model->data &&
+            projection.model->size == sizeof(state->model))
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+    }
     build(instance);
     return state->page.heading && state->page.list;
 }
@@ -217,10 +231,8 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
         return;
     }
     state->model = model;
-    /* Rebuild only for real preference/result changes: the selected glyph and
-     * disabled radio state belong to this composition, not kit child topology. */
-    build(instance);
-    orb_settings_list_page_scroll(&state->page, scroll);
+    orb_kit_row_set_text(state->choices[0], ORB_KIT_ROW_TEXT_SUBTITLE,
+        model.temperature == ORB_TEMPERATURE_F ? "°F" : "°C");
 }
 
 static void destroy(orb_screen_instance_t *instance)

@@ -1,4 +1,5 @@
 #pragma once
+#include "orb_home_profile.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -70,3 +71,5 @@ void orb_kit_live_ink_opa(lv_obj_t *label, lv_opa_t opacity);
 void orb_kit_disc_light_up_prepare(lv_obj_t *disc);
 void orb_kit_breathe_prepare(lv_obj_t *label);
 void orb_kit_value_roll_prepare(lv_obj_t *label);
+
+size_t orb_ui_reclaim_size(const void *pointer, size_t payload);

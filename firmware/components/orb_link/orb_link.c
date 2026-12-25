@@ -473,7 +473,7 @@ static bool send_text_until(char *text, int64_t deadline)
         s_end = true;
     } else if (s_up && !s_peer_closed) {
         sent = esp_websocket_client_send_text(s_ws, text, len, pdMS_TO_TICKS(budget_ms)) == (int)len;
-        if (sent) link_radio_tx(len);
+        if (sent) link_radio_tx_text(text, len);
         if (!sent) {
             ESP_LOGW(TAG, "send failed; dropping the link");
             s_end = true;
@@ -580,9 +580,8 @@ static void send_report(void)
                                         heap_caps_get_free_size(MALLOC_CAP_SPIRAM), uptime_s());
     if (p && link_radio_report(p) && link_crash_report(p)) {
         if (send_event("state.report", p)) { link_radio_report_sent(); link_crash_report_sent(); }
-        else s_end = true;
         esp_websocket_client_set_ping_interval_sec(s_ws, link_radio_ping_s());
-    } else { cJSON_Delete(p); s_end = true; }
+    } else cJSON_Delete(p); /* Telemetry pressure must not close a healthy link. */
     s_report_at = esp_timer_get_time() + US(REPORT_MS);
 }
 
@@ -1089,11 +1088,13 @@ static void on_event(const link_msg_t *m)
         return;
     }
     if (m->name && !strcmp(m->name, "weather.state")) {
-        if (s_weather && link_v11_event(m->name, m->body) == LINK_V11_INVALID) s_end = true;
+        if (s_weather && link_v11_event(m->name, m->body) == LINK_V11_INVALID)
+            ESP_LOGW(TAG, "invalid optional event: weather.state");
         return;
     }
     if (m->name && !strcmp(m->name, "nowplaying.snapshot")) {
-        if (s_nowplaying && link_v11_event(m->name, m->body) == LINK_V11_INVALID) s_end = true;
+        if (s_nowplaying && link_v11_event(m->name, m->body) == LINK_V11_INVALID)
+            ESP_LOGW(TAG, "invalid optional event: nowplaying.snapshot");
         return;
     }
     if (m->name && !strcmp(m->name, "usage.snapshot") && !s_usage) return;
@@ -1107,6 +1108,10 @@ static void on_event(const link_msg_t *m)
             return;
         }
         if (mapped == LINK_V11_INVALID) {
+            if (!strcmp(m->name, "usage.snapshot") || !strcmp(m->name, "prefs.update")) {
+                ESP_LOGW(TAG, "invalid optional event: %s", m->name);
+                return;
+            }
             ESP_LOGW(TAG, "invalid model event; reconnecting for fresh state");
             s_end = true;
             return;
@@ -1253,7 +1258,7 @@ static void post_text(msg_t *m)
         orb_link_memory_rx_free(m->text);
         return;
     }
-    link_radio_rx(m->len);
+    link_radio_rx_message(m->text, m->len, m->kind == MSG_WS_BINARY);
     if (xQueueSend(s_queue, m, 0) != pdTRUE) {
         /* Continuing after a missing state delta would leave a plausible but
          * stale UI. Reconnect through hello instead of silently dropping it. */
@@ -1780,7 +1785,7 @@ static void run_pairing(void)
 static void run_hello(void)
 {
     set_state(ORB_LINK_CONNECTING);
-    if (!open_link(&s_sess.hub, s_pair.pem)) {
+    if (!link_radio_wait_surface(step, &s_end) || !open_link(&s_sess.hub, s_pair.pem)) {
         return;
     }
     /* Never an empty hello: the hub would answer unauthorized and we'd unpair. */

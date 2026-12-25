@@ -80,6 +80,7 @@ static lv_color_t face_accent(const orb_faces_t *v)
 {
     return lv_color_hex(s_colours[v->prefs.colour]);
 }
+lv_color_t orb_faces_accent(const orb_faces_t *v) { return face_accent(v); }
 
 static lv_obj_t *plain(lv_obj_t *parent)
 {
@@ -91,7 +92,7 @@ static lv_obj_t *plain(lv_obj_t *parent)
     return object;
 }
 
-static void remember(orb_faces_t *v, lv_obj_t *object, const char *role)
+void orb_faces_build_remember(orb_faces_t *v, lv_obj_t *object, const char *role)
 {
     if (v->ref_count < FACE_REFS) v->refs[v->ref_count++] = (face_ref_t){object, role};
 }
@@ -101,11 +102,11 @@ static void text_changed(lv_obj_t *object, const char *value)
     if (object) orb_kit_value_set(object, value, NULL);
 }
 
-static lv_obj_t *text(orb_faces_t *v, lv_obj_t *parent, const char *value, int cx, int cy,
+lv_obj_t *orb_faces_build_text(orb_faces_t *v, lv_obj_t *parent, const char *value, int cx, int cy,
                       int width, orb_text_style_t style, lv_color_t colour, const char *role)
 {
     lv_obj_t *object = orb_faces_text_create(parent, value, cx, cy, width, style, colour);
-    if (role) remember(v, object, role);
+    if (role) orb_faces_build_remember(v, object, role);
     return object;
 }
 
@@ -151,11 +152,11 @@ static void activate(orb_faces_t *v, lv_obj_t *object, int kind, int value)
     lv_obj_add_event_cb(object, action, LV_EVENT_CLICKED, a);
 }
 
-static void clock_place(orb_faces_t *v, lv_obj_t *parent, const char *clock, int cy,
+void orb_faces_build_clock(orb_faces_t *v, lv_obj_t *parent, const char *clock, int cy,
                         bool medium, int width, bool record)
 {
-    v->clock = text(v, parent, clock[0] ? clock : "Set time", 233, cy, width,
-                    ORB_TEXT_TITLE2, face_accent(v), record ? "clock-text" : NULL);
+    v->clock = orb_faces_build_text(v, parent, clock[0] ? clock : "Set time", 233, cy, width,
+                    ORB_TEXT_TITLE2, orb_faces_accent(v), record ? "clock-text" : NULL);
     orb_faces_clock_fit(v->clock, clock, cy, medium, width);
     orb_kit_value_set_rolling(v->clock, clock[0] ? clock : "Set time", NULL);
 }
@@ -254,47 +255,54 @@ static void form_show(orb_faces_t *v, unsigned slot, orb_face_provider_t provide
     v->value[slot] = form->value; v->glyph[slot] = form->glyph; v->ring[slot] = form->ring;
 }
 
-static void complication(orb_faces_t *v, unsigned slot, orb_face_provider_t provider, int cx, int cy, bool editable)
+void orb_faces_build_complication(orb_faces_t *v, unsigned slot, orb_face_provider_t provider, int cx, int cy, bool editable)
 {
-    lv_obj_t *disc = orb_kit_disc_create(v->content, ORB_KIT_DISC_STANDARD, ORB_KIT_TRACK, ORB_GRAY6, "");
-    orb_faces_at(disc, cx, cy); v->disc[slot] = disc;
-    lv_obj_set_style_bg_opa(disc, LV_OPA_COVER, 0);
-    remember(v, disc, "complication");
-    /* Every provider form is built while idle. Crown selection only changes
-     * visibility/focus and the kit caption's documented content cache. */
+    ORB_BUILD_PART(v->plan) {
+        lv_obj_t *disc = orb_kit_disc_create(v->content, ORB_KIT_DISC_STANDARD, ORB_KIT_TRACK, ORB_GRAY6, "");
+        orb_faces_at(disc, cx, cy); v->disc[slot] = disc;
+        lv_obj_set_style_bg_opa(disc, LV_OPA_COVER, 0);
+        orb_faces_build_remember(v, disc, "complication");
+        /* Every provider form is built while idle. Crown selection only changes
+         * visibility/focus and the kit caption's documented content cache. */
+    }
+    lv_obj_t *disc = v->disc[slot];
     for (unsigned i = 0; i < ORB_FACE_PROVIDER_COUNT; i++) {
         face_form_t *form = &v->forms[slot][i];
         orb_face_complication_t data; orb_faces_complication(v, (orb_face_provider_t)i, &data);
-        form->root = plain(disc); lv_obj_set_size(form->root, 80, 80);
         bool ring = i == ORB_FACE_CLAUDE || i == ORB_FACE_CODEX || i == ORB_FACE_BATTERY;
-        if (ring) {
-            form->ring = orb_kit_ring_create(form->root, 34, 6, data.accent);
-            orb_faces_at(form->ring, 40, 40); form->target = -1;
+        ORB_BUILD_PART(v->plan) {
+            form->root = plain(disc); lv_obj_set_size(form->root, 80, 80);
+            if (ring) {
+                form->ring = orb_kit_ring_create(form->root, 34, 6, data.accent);
+                orb_faces_at(form->ring, 40, 40); form->target = -1;
+            }
+            form->glyph = orb_faces_build_text(v, form->root, "", 40, i == ORB_FACE_DATE ? 21 : 22, 66,
+                               i == ORB_FACE_DATE ? ORB_TEXT_FOOTNOTE2 : ORB_TEXT_FOOTNOTE1, data.accent, "complication-text");
+            form->value = orb_faces_build_text(v, form->root, "", 40, 40, ring ? 60 : i == ORB_FACE_WEATHER ? 74 : 66,
+                               ring || i == ORB_FACE_DATE ? ORB_TEXT_CAPTION2 : ORB_TEXT_FOOTNOTE2,
+                               ORB_LABEL, "complication-text");
+            /* DOTS edits its backing buffer while fitting. Fixed provider buffers
+             * are exact bounded values, so preserve them with one-line CLIP. */
+            lv_label_set_long_mode(form->glyph, LV_LABEL_LONG_MODE_CLIP);
+            lv_label_set_long_mode(form->value, LV_LABEL_LONG_MODE_CLIP);
+            orb_kit_value_set(form->glyph, "", NULL);
+            const char *reserve = i == ORB_FACE_CLAUDE || i == ORB_FACE_CODEX || i == ORB_FACE_BATTERY ? "100" :
+                i == ORB_FACE_WEATHER ? "−188°" : i == ORB_FACE_HOME ? "64" :
+                i == ORB_FACE_NEXT ? "88\xC2\xA0min" : i == ORB_FACE_DATE ? "88" : NULL;
+            orb_kit_value_set(form->value, "", reserve);
+            form_update(v, slot, (orb_face_provider_t)i, false);
         }
-        form->glyph = text(v, form->root, "", 40, i == ORB_FACE_DATE ? 21 : 22, 66,
-                           i == ORB_FACE_DATE ? ORB_TEXT_FOOTNOTE2 : ORB_TEXT_FOOTNOTE1, data.accent, "complication-text");
-        form->value = text(v, form->root, "", 40, 40, ring ? 60 : i == ORB_FACE_WEATHER ? 74 : 66,
-                           ring || i == ORB_FACE_DATE ? ORB_TEXT_CAPTION2 : ORB_TEXT_FOOTNOTE2,
-                           ORB_LABEL, "complication-text");
-        /* DOTS edits its backing buffer while fitting. Fixed provider buffers
-         * are exact bounded values, so preserve them with one-line CLIP. */
-        lv_label_set_long_mode(form->glyph, LV_LABEL_LONG_MODE_CLIP);
-        lv_label_set_long_mode(form->value, LV_LABEL_LONG_MODE_CLIP);
-        orb_kit_value_set(form->glyph, "", NULL);
-        const char *reserve = i == ORB_FACE_CLAUDE || i == ORB_FACE_CODEX || i == ORB_FACE_BATTERY ? "100" :
-            i == ORB_FACE_WEATHER ? "−188°" : i == ORB_FACE_HOME ? "64" :
-            i == ORB_FACE_NEXT ? "88\xC2\xA0min" : i == ORB_FACE_DATE ? "88" : NULL;
-        orb_kit_value_set(form->value, "", reserve);
-        form_update(v, slot, (orb_face_provider_t)i, false);
     }
-    form_show(v, slot, provider);
-    if (editable) {
-        orb_kit_disc_set_focus(disc, true);
-        lv_obj_set_style_opa(disc, slot == v->slot ? LV_OPA_COVER : 112, 0);
-        activate(v, disc, ACTION_SLOT, (int)slot);
-    } else {
-        orb_face_complication_t data; orb_faces_complication(v, provider, &data);
-        activate(v, disc, ACTION_OPEN, data.target);
+    ORB_BUILD_PART(v->plan) {
+        form_show(v, slot, provider);
+        if (editable) {
+            orb_kit_disc_set_focus(disc, true);
+            lv_obj_set_style_opa(disc, slot == v->slot ? LV_OPA_COVER : 112, 0);
+            activate(v, disc, ACTION_SLOT, (int)slot);
+        } else {
+            orb_face_complication_t data; orb_faces_complication(v, provider, &data);
+            activate(v, disc, ACTION_OPEN, data.target);
+        }
     }
 }
 
@@ -363,10 +371,10 @@ static void weather_row_create(orb_faces_t *v)
 {
     v->weather = plain(v->content);
     lv_obj_set_size(v->weather, FACE_WEATHER_WIDTH, 48); orb_faces_at(v->weather, 233, 89);
-    v->weather_icon = text(v, v->weather, "", 0, 24, 1, ORB_TEXT_CAPTION2, ORB_KIT_HOME, "weather-text");
-    v->weather_temp = text(v, v->weather, "", 0, 24, 1, ORB_TEXT_CAPTION2, ORB_LABEL, "weather-text");
+    v->weather_icon = orb_faces_build_text(v, v->weather, "", 0, 24, 1, ORB_TEXT_CAPTION2, ORB_KIT_HOME, "weather-text");
+    v->weather_temp = orb_faces_build_text(v, v->weather, "", 0, 24, 1, ORB_TEXT_CAPTION2, ORB_LABEL, "weather-text");
     orb_kit_value_set(v->weather_temp, "", "−188°");
-    v->weather_label = text(v, v->weather, "", 0, 24, 1, ORB_TEXT_CAPTION2, ORB_KIT_SECONDARY, "weather-text");
+    v->weather_label = orb_faces_build_text(v, v->weather, "", 0, 24, 1, ORB_TEXT_CAPTION2, ORB_KIT_SECONDARY, "weather-text");
     orb_text_apply(v->weather_label, ORB_TEXT_CAPTION2, ORB_TEXT_REGULAR, 0);
     lv_obj_set_style_text_opa(v->weather_label, ORB_KIT_SECONDARY_OPA, 0);
     weather_row_update(v);
@@ -376,47 +384,54 @@ static void build_orb(orb_faces_t *v, bool slots)
 {
     char weekday[24], day[8], clock[16];
     orb_faces_day_parts(&v->snapshot, weekday, sizeof(weekday), day, sizeof(day), clock, sizeof(clock));
-    if (!slots) {
-        v->date = orb_kit_rim_date_create(v->content, weekday, day);
-        remember(v, v->date, "rim-date");
-        snprintf(v->date_weekday, sizeof(v->date_weekday), "%s", weekday);
-        snprintf(v->date_day, sizeof(v->date_day), "%s", day);
-    }
-    weather_row_create(v);
-    clock_place(v, v->content, clock, 183, false, 434, true);
-    for (unsigned i = 0; i < 3; i++) complication(v, i, (orb_face_provider_t)v->prefs.slot[i], 128 + 105 * (int)i, 316, slots);
-    if (!slots) {
-        lv_obj_t *apps = orb_kit_disc_create(v->content, ORB_KIT_DISC_KIND_MINI,
-                                            ORB_KIT_NEUTRAL_GLASS, ORB_LABEL, ORB_ICON_APPS);
-        orb_faces_at(apps, 233, 408); remember(v, apps, "apps");
-        if (v->always_on) {
-            lv_obj_delete(apps);
-            v->ref_count--;
-            lv_obj_t *lock = text(v, v->content, ORB_ICON_LOCK, 233, 408, 56,
-                                  ORB_TEXT_CAPTION2, ORB_KIT_SECONDARY, "lock-text");
-            lv_obj_set_style_text_opa(lock, ORB_KIT_SECONDARY_OPA, 0);
-        } else {
-            activate(v, apps, ACTION_OPEN, ORB_FACES_OPEN_APPS);
-            if (!v->config.preview) orb_glass_materialise(apps, true);
+    ORB_BUILD_PART(v->plan) {
+        if (!slots) {
+            v->date = orb_kit_rim_date_create(v->content, weekday, day);
+            orb_faces_build_remember(v, v->date, "rim-date");
+            snprintf(v->date_weekday, sizeof(v->date_weekday), "%s", weekday);
+            snprintf(v->date_day, sizeof(v->date_day), "%s", day);
         }
-    } else {
-        lv_obj_set_style_opa(v->clock, 82, 0);
-        lv_obj_set_style_opa(v->weather, 82, 0);
-        v->date = orb_kit_rim_title_create(v->content, "Complications", ORB_LABEL);
-        remember(v, v->date, "rim-title");
-        orb_face_complication_t data;
-        orb_faces_complication(v, (orb_face_provider_t)v->prefs.slot[v->slot], &data);
-        v->caption = orb_kit_rim_caption_create(v->content, data.name);
-        orb_kit_rim_caption_set_style(v->caption, ORB_TEXT_FOOTNOTE1, ORB_TEXT_EMPHASIZED,
-                                    data.accent, LV_OPA_COVER);
-        remember(v, v->caption, "rim-caption");
-        lv_obj_t *position = orb_kit_scroll_arc_create(v->content, v->prefs.slot[v->slot], ORB_FACE_PROVIDER_COUNT);
-        v->slot_position = position;
-        remember(v, position, "scroll-arc");
+    }
+    ORB_BUILD_PART(v->plan) { weather_row_create(v); }
+    ORB_BUILD_PART(v->plan) { orb_faces_build_clock(v, v->content, clock, 183, false, 434, true); }
+    for (unsigned i = 0; i < 3; i++) {
+        orb_faces_build_complication(v, i, (orb_face_provider_t)v->prefs.slot[i], 128 + 105 * (int)i, 316, slots);
+        if (v->plan && v->plan->yielded) return;
+    }
+    ORB_BUILD_PART(v->plan) {
+        if (!slots) {
+            lv_obj_t *apps = orb_kit_disc_create(v->content, ORB_KIT_DISC_KIND_MINI,
+                                                ORB_KIT_NEUTRAL_GLASS, ORB_LABEL, ORB_ICON_APPS);
+            orb_faces_at(apps, 233, 408); orb_faces_build_remember(v, apps, "apps");
+            if (v->always_on) {
+                lv_obj_delete(apps);
+                v->ref_count--;
+                lv_obj_t *lock = orb_faces_build_text(v, v->content, ORB_ICON_LOCK, 233, 408, 56,
+                                      ORB_TEXT_CAPTION2, ORB_KIT_SECONDARY, "lock-text");
+                lv_obj_set_style_text_opa(lock, ORB_KIT_SECONDARY_OPA, 0);
+            } else {
+                activate(v, apps, ACTION_OPEN, ORB_FACES_OPEN_APPS);
+                if (!v->config.preview) orb_glass_materialise(apps, true);
+            }
+        } else {
+            lv_obj_set_style_opa(v->clock, 82, 0);
+            lv_obj_set_style_opa(v->weather, 82, 0);
+            v->date = orb_kit_rim_title_create(v->content, "Complications", ORB_LABEL);
+            orb_faces_build_remember(v, v->date, "rim-title");
+            orb_face_complication_t data;
+            orb_faces_complication(v, (orb_face_provider_t)v->prefs.slot[v->slot], &data);
+            v->caption = orb_kit_rim_caption_create(v->content, data.name);
+            orb_kit_rim_caption_set_style(v->caption, ORB_TEXT_FOOTNOTE1, ORB_TEXT_EMPHASIZED,
+                                        data.accent, LV_OPA_COVER);
+            orb_faces_build_remember(v, v->caption, "rim-caption");
+            lv_obj_t *position = orb_kit_scroll_arc_create(v->content, v->prefs.slot[v->slot], ORB_FACE_PROVIDER_COUNT);
+            v->slot_position = position;
+            orb_faces_build_remember(v, position, "scroll-arc");
+        }
     }
 }
 
-static void hands_update(orb_faces_t *v)
+void orb_faces_hands_update(orb_faces_t *v)
 {
     if (!v->hands[0]) return;
     struct tm local = {0};
@@ -443,49 +458,6 @@ static void hands_update(orb_faces_t *v)
     }
 }
 
-static void build_meridian(orb_faces_t *v)
-{
-    /* Clock-specific ticks and hands are content primitives, not another
-     * control/ring implementation. All subdial discs/gauges use the kit. */
-    for (unsigned i = 0; i < 60; i++) {
-        bool hour = i % 5 == 0;
-        orb_faces_polar(&v->ticks[i][0], i * 6.f, hour ? 204 : 212);
-        orb_faces_polar(&v->ticks[i][1], i * 6.f, 220);
-        lv_obj_t *tick = orb_faces_clock_line(v->content, v->ticks[i], hour ? 5 : 2, hour ? ORB_LABEL : ORB_KIT_SECONDARY);
-        lv_obj_set_style_line_opa(tick, hour ? (v->always_on ? 184 : LV_OPA_COVER) : (v->always_on ? 64 : 89), 0);
-    }
-    int widths[] = {11, 7, 3};
-    bool valid = orb_faces_clock_valid(v->snapshot.now);
-    for (unsigned i = 0; i < (v->always_on ? 2u : 3u) && valid; i++) {
-        v->hands[i] = orb_faces_clock_line(v->content, v->hand_points[i], widths[i],
-                                  i == 2 ? face_accent(v) : ORB_LABEL);
-    }
-    hands_update(v);
-    if (!valid) v->summary = text(v, v->content, "Set time", 233, 233, 122,
-                                 ORB_TEXT_FOOTNOTE2, ORB_LABEL, "clock-text");
-    /* HIG §7 + the owner's hard non-overlap rule: hands pass behind opaque
-     * subdial content. The reference's exposed crossings cannot ship. */
-    complication(v, 0, (orb_face_provider_t)v->prefs.meridian_slot[0], 233, 128, false);
-    complication(v, 1, (orb_face_provider_t)v->prefs.meridian_slot[1], 128, 233, false);
-    complication(v, 2, (orb_face_provider_t)v->prefs.meridian_slot[2], 338, 233, false);
-    complication(v, 3, (orb_face_provider_t)v->prefs.meridian_slot[3], 233, 338, false);
-    /* The shared offline cue (polish #15). Orb/Activity carry it in their
-     * text lanes; the analog dial's only free lane is above the top subdial. */
-    v->offline = text(v, v->content, "Mac offline", 233, 62, 200, ORB_TEXT_FOOTNOTE2, ORB_KIT_SECONDARY, "offline-text");
-    lv_obj_set_style_text_opa(v->offline, ORB_KIT_SECONDARY_OPA, 0);
-    /* Like the subdials, an opaque chip: the hands pass behind the words. */
-    lv_obj_set_width(v->offline, orb_faces_text_width(v->offline, "Mac offline") + 24);
-    orb_faces_at(v->offline, 233, 62);
-    lv_obj_set_style_bg_color(v->offline, ORB_GRAY6, 0);
-    lv_obj_set_style_bg_opa(v->offline, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(v->offline, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_hidden(v->offline, v->snapshot.online);
-    if (v->always_on) {
-        lv_obj_t *lock = text(v, v->content, ORB_ICON_LOCK, 233, 411, 56, ORB_TEXT_FOOTNOTE1,
-                              ORB_KIT_SECONDARY, "lock-text");
-        lv_obj_set_style_text_opa(lock, ORB_KIT_SECONDARY_OPA, 0);
-    }
-}
 
 /* Lanes whose widths follow their text are re-centred on every data change.
  * In scaled artwork (gallery/editor previews) the native centre maps through
@@ -493,7 +465,7 @@ static void build_meridian(orb_faces_t *v)
 /* FaceActivity's "1 working · 72°" line, then a legend that names each ring
  * by its provider's glyph and value in the ring's colour (HIG §5: meaning is
  * never colour alone). Labels own fixed buffers; this runs on data changes. */
-static void activity_text_update(orb_faces_t *v)
+void orb_faces_activity_text_update(orb_faces_t *v)
 {
     if (!v->summary || !v->weather) return;
     char summary[48], weather[48], temperature[24];
@@ -544,55 +516,18 @@ static void activity_text_update(orb_faces_t *v)
     }
 }
 
-static void build_activity(orb_faces_t *v)
-{
-    for (unsigned i = 0; i < 3; i++) {
-        orb_face_complication_t data;
-        orb_faces_complication(v, (orb_face_provider_t)v->prefs.activity_slot[i], &data);
-        v->activity[i] = orb_kit_ring_create(v->content, 213 - 20 * (int)i, 14, data.accent);
-        int percent = data.percent;
-        lv_obj_set_style_arc_color(v->activity[i], data.accent, LV_PART_MAIN);
-        lv_obj_set_style_arc_color(v->activity[i], data.accent, LV_PART_INDICATOR);
-        orb_kit_ring_set_value(v->activity[i], percent < 0 ? 0 : percent, false);
-        v->activity_target[i] = LV_MAX(0, percent);
-        v->activity_known[i] = percent >= 0;
-        orb_faces_ring_ink(v->activity[i], locked_view(v), data.stale);
-        remember(v, v->activity[i], "rim-ring");
-    }
-    char weekday[24], day[8], clock[16];
-    orb_faces_day_parts(&v->snapshot, weekday, sizeof(weekday), day, sizeof(day), clock, sizeof(clock));
-    orb_faces_weekday_short(weekday);
-    /* Date is content inside the three gauges, as in FaceActivity. A rim title
-     * on the kit's inset176 baseline would cross the innermost173 gauge. */
-    v->date = text(v, v->content, weekday, 207, 132, 82, ORB_TEXT_FOOTNOTE1, ORB_KIT_DATE, "date-text");
-    v->day_label = text(v, v->content, day, 278, 132, 48, ORB_TEXT_FOOTNOTE1, ORB_LABEL, "date-text");
-    clock_place(v, v->content, clock, 211, true, 310, true);
-    v->summary = text(v, v->content, "", 233, 290, 1, ORB_TEXT_FOOTNOTE1, ORB_LABEL, "working-text");
-    v->weather = text(v, v->content, "", 233, 290, 1, ORB_TEXT_FOOTNOTE1, ORB_KIT_SECONDARY, "weather-text");
-    for (unsigned i = 0; i < 3; i++) {
-        v->legend[i] = text(v, v->content, "", 233, 333, 1, ORB_TEXT_FOOTNOTE2, ORB_LABEL, "legend-text");
-        lv_label_set_long_mode(v->legend[i], LV_LABEL_LONG_MODE_CLIP);
-    }
-    lv_label_set_long_mode(v->summary, LV_LABEL_LONG_MODE_CLIP);
-    lv_label_set_long_mode(v->weather, LV_LABEL_LONG_MODE_CLIP);
-    v->summary_text[0] = v->weather_text[0] = '\0';
-    for (unsigned i = 0; i < 3; i++) v->legend_text[i][0] = '\0';
-    activity_text_update(v);
-    if (v->always_on) text(v, v->content, ORB_ICON_LOCK, 233, 370, 40, ORB_TEXT_FOOTNOTE2, ORB_KIT_SECONDARY, "lock-text");
-}
-
 static void editor_chrome(orb_faces_t *v)
 {
     v->date = orb_kit_rim_title_create(v->content, "Complications", ORB_LABEL);
-    remember(v, v->date, "rim-title");
+    orb_faces_build_remember(v, v->date, "rim-title");
     orb_face_complication_t data;
     orb_faces_complication(v, (orb_face_provider_t)slot_map(v)[v->slot], &data);
     v->caption = orb_kit_rim_caption_create(v->content, data.name);
     orb_kit_rim_caption_set_style(v->caption, ORB_TEXT_FOOTNOTE1, ORB_TEXT_EMPHASIZED, data.accent, LV_OPA_COVER);
-    remember(v, v->caption, "rim-caption");
+    orb_faces_build_remember(v, v->caption, "rim-caption");
     lv_obj_t *position = orb_kit_scroll_arc_create(v->content, slot_map(v)[v->slot], ORB_FACE_PROVIDER_COUNT);
     v->slot_position = position;
-    remember(v, position, "scroll-arc");
+    orb_faces_build_remember(v, position, "scroll-arc");
 }
 
 static void build_slots(orb_faces_t *v)
@@ -604,12 +539,12 @@ static void build_slots(orb_faces_t *v)
          * canonical edit handles provide the required safe spacing below. */
         preview(v, ORB_FACE_MERIDIAN, 233, 130, false, 99);
         for (unsigned i = 0; i < 4; i++)
-            complication(v, i, (orb_face_provider_t)v->prefs.meridian_slot[i],
+            orb_faces_build_complication(v, i, (orb_face_provider_t)v->prefs.meridian_slot[i],
                          i % 2 ? 293 : 173, i < 2 ? 265 : 365, true);
     } else {
         preview(v, ORB_FACE_ACTIVITY, 233, 160, false, 99);
         for (unsigned i = 0; i < 3; i++)
-            complication(v, i, (orb_face_provider_t)v->prefs.activity_slot[i], 128 + 105 * (int)i, 316, true);
+            orb_faces_build_complication(v, i, (orb_face_provider_t)v->prefs.activity_slot[i], 128 + 105 * (int)i, 316, true);
     }
     editor_chrome(v);
 }
@@ -783,15 +718,15 @@ static void colour_update(orb_faces_t *v)
     orb_faces_t *child = v->colour_preview;
     if (child) {
         child->prefs.colour = v->prefs.colour;
-        if (child->clock) lv_obj_set_style_text_color(child->clock, face_accent(v), 0);
-        if (child->hands[2]) lv_obj_set_style_line_color(child->hands[2], face_accent(v), 0);
+        if (child->clock) lv_obj_set_style_text_color(child->clock, orb_faces_accent(v), 0);
+        if (child->hands[2]) lv_obj_set_style_line_color(child->hands[2], orb_faces_accent(v), 0);
     }
 }
 
 static void build_gallery(orb_faces_t *v)
 {
     v->date = orb_kit_rim_title_create(v->content, s_face_names[v->prefs.face], ORB_LABEL);
-    remember(v, v->date, "rim-title");
+    orb_faces_build_remember(v, v->date, "rim-title");
     preview(v, (orb_face_kind_t)((v->prefs.face + 2) % 3), -115, 197, false, 143);
     preview(v, (orb_face_kind_t)((v->prefs.face + 1) % 3), 511, 197, false, 143);
     preview(v, (orb_face_kind_t)v->prefs.face, 233, 197, true, 143);
@@ -807,11 +742,11 @@ static void build_gallery(orb_faces_t *v)
     lv_obj_set_y(dots, lv_obj_get_y(dots) + 26);
     v->gallery_dots = dots;
     orb_kit_page_dots_set_active(dots, v->prefs.face, ORB_LABEL);
-    remember(v, dots, "page-dots");
+    orb_faces_build_remember(v, dots, "page-dots");
     /* Polish #18: a failed save says so, keeps the face name and offers the
      * retry in the action's own place. */
     lv_obj_t *edit = orb_kit_button_secondary_create(v->content, v->save_error ? "Try again" : "Edit");
-    orb_faces_at(edit, 233, 400); activate(v, edit, v->save_error ? ACTION_RETRY : ACTION_EDIT, 0); remember(v, edit, "secondary");
+    orb_faces_at(edit, 233, 400); activate(v, edit, v->save_error ? ACTION_RETRY : ACTION_EDIT, 0); orb_faces_build_remember(v, edit, "secondary");
     if (!v->config.preview) orb_glass_materialise(edit, true);
     if (v->save_error) save_status(v, 350);
 }
@@ -819,14 +754,14 @@ static void build_gallery(orb_faces_t *v)
 static void save_status(orb_faces_t *v, int cy)
 {
     /* Glossary §2.2 "Couldn’t <verb>", in the failure red beside the words. */
-    lv_obj_t *status = text(v, v->content, "Couldn’t save", 233, cy, 220, ORB_TEXT_FOOTNOTE2, ORB_RED, "status-text");
+    lv_obj_t *status = orb_faces_build_text(v, v->content, "Couldn’t save", 233, cy, 220, ORB_TEXT_FOOTNOTE2, ORB_RED, "status-text");
     orb_text_apply(status, ORB_TEXT_FOOTNOTE2, ORB_TEXT_EMPHASIZED, 0);
 }
 
 static void build_colour(orb_faces_t *v)
 {
     v->date = orb_kit_rim_title_create(v->content, "Color", ORB_LABEL); /* Glossary §1.2 US English. */
-    remember(v, v->date, "rim-title");
+    orb_faces_build_remember(v, v->date, "rim-title");
     /* The frame's40px swatches conflict with IMPLEMENT's standalone80 role.
      * Nine80px swatches fit a270-degree arc at radius174 with21px gaps. Selection keeps
      * the centre clear and uses the same focus ring without scaling. */
@@ -839,7 +774,7 @@ static void build_colour(orb_faces_t *v)
         orb_faces_at(swatch, cx, cy); v->swatches[i] = swatch;
         orb_kit_disc_set_focus(swatch, i == v->prefs.colour);
         orb_kit_disc_set_glyph_hidden(swatch, i != v->prefs.colour);
-        activate(v, swatch, ACTION_COLOUR, (int)i); remember(v, swatch, "swatch");
+        activate(v, swatch, ACTION_COLOUR, (int)i); orb_faces_build_remember(v, swatch, "swatch");
     }
     /* Polish #17: the artwork's outer ring/ticks end >= 8px from the selected
      * swatch's focus outline (radius 47 at (356,110)): centre (233,156) is
@@ -850,7 +785,7 @@ static void build_colour(orb_faces_t *v)
     bool failed = v->save_error;
     preview(v, (orb_face_kind_t)v->prefs.face, 233, failed ? 146 : 156, false,
             failed ? FACE_COLOUR_SCALE - 8 : FACE_COLOUR_SCALE);
-    v->summary = text(v, v->content, s_colour_names[v->prefs.colour], 233, failed ? 236 : 267, 140,
+    v->summary = orb_faces_build_text(v, v->content, s_colour_names[v->prefs.colour], 233, failed ? 236 : 267, 140,
                       ORB_TEXT_CAPTION2, ORB_LABEL, "colour-text");
     lv_obj_t *slots = orb_kit_button_secondary_create(v->content, failed ? "Try again" : "Slots");
     orb_faces_at(slots, 233, failed ? 305 : 315);
@@ -861,7 +796,7 @@ static void build_colour(orb_faces_t *v)
     *a = v->save_error ? (face_action_t){v, ACTION_RETRY, 0} : (face_action_t){v, ACTION_EDIT, 1};
     lv_obj_set_event_bubble(slots, true);
     lv_obj_add_event_cb(slots, action, LV_EVENT_CLICKED, a);
-    remember(v, slots, "secondary");
+    orb_faces_build_remember(v, slots, "secondary");
     if (!v->config.preview) orb_glass_materialise(slots, true);
 }
 
@@ -896,54 +831,59 @@ static void root_event(lv_event_t *event)
 
 static void build(orb_faces_t *v)
 {
-    v->building = true;
-    if (v->content) lv_obj_delete(v->content);
-    v->content = plain(v->root);
-    lv_obj_set_size(v->content, 466, 466);
-    lv_obj_set_style_bg_color(v->content, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(v->content, LV_OPA_COVER, 0);
-    lv_obj_set_clickable(v->content, true);
-    v->clock = v->date = v->day_label = v->weather = v->weather_icon = v->weather_temp = v->weather_label = v->summary = v->caption = NULL;
-    memset(v->disc, 0, sizeof(v->disc)); memset(v->value, 0, sizeof(v->value));
-    memset(v->glyph, 0, sizeof(v->glyph)); memset(v->ring, 0, sizeof(v->ring));
-    memset(v->activity, 0, sizeof(v->activity)); memset(v->hands, 0, sizeof(v->hands));
-    memset(v->legend, 0, sizeof(v->legend)); v->offline = NULL;
-    memset(v->forms, 0, sizeof(v->forms));
-    memset(v->gallery, 0, sizeof(v->gallery));
-    memset(v->swatches, 0, sizeof(v->swatches));
-    v->gallery_dots = NULL; v->colour_preview = NULL; v->slot_position = NULL;
-    v->ref_count = v->action_count = 0;
-    v->size = orb_fonts_content_size(); v->bold = orb_fonts_bold_text();
-    v->opaque = orb_ui_reduce_transparency();
+    ORB_BUILD_PART(v->plan) {
+        v->building = true;
+        if (v->content) lv_obj_delete(v->content);
+        v->content = plain(v->root);
+        lv_obj_set_size(v->content, 466, 466);
+        lv_obj_set_style_bg_color(v->content, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(v->content, LV_OPA_COVER, 0);
+        lv_obj_set_clickable(v->content, true);
+        v->clock = v->date = v->day_label = v->weather = v->weather_icon = v->weather_temp = v->weather_label = v->summary = v->caption = NULL;
+        memset(v->disc, 0, sizeof(v->disc)); memset(v->value, 0, sizeof(v->value));
+        memset(v->glyph, 0, sizeof(v->glyph)); memset(v->ring, 0, sizeof(v->ring));
+        memset(v->activity, 0, sizeof(v->activity)); memset(v->hands, 0, sizeof(v->hands));
+        memset(v->legend, 0, sizeof(v->legend)); v->offline = NULL;
+        memset(v->forms, 0, sizeof(v->forms));
+        memset(v->gallery, 0, sizeof(v->gallery));
+        memset(v->swatches, 0, sizeof(v->swatches));
+        v->gallery_dots = NULL; v->colour_preview = NULL; v->slot_position = NULL;
+        v->ref_count = v->action_count = 0;
+        v->size = orb_fonts_content_size(); v->bold = orb_fonts_bold_text();
+        v->opaque = orb_ui_reduce_transparency();
+    }
     if (v->mode == ORB_FACES_GALLERY && !v->always_on) build_gallery(v);
     else if (v->mode == ORB_FACES_COLOUR && !v->always_on) build_colour(v);
     else if (v->mode == ORB_FACES_SLOTS && !v->always_on) build_slots(v);
-    else if (v->prefs.face == ORB_FACE_MERIDIAN) build_meridian(v);
-    else if (v->prefs.face == ORB_FACE_ACTIVITY) build_activity(v);
+    else if (v->prefs.face == ORB_FACE_MERIDIAN) orb_faces_build_meridian(v);
+    else if (v->prefs.face == ORB_FACE_ACTIVITY) orb_faces_build_activity(v);
     else build_orb(v, false);
-    if (v->always_on) {
-        for (unsigned i = 0; i < v->ref_count; i++) {
-            lv_obj_t *object = v->refs[i].object;
-            /* These roles set their own (state-dependent) Always On opacity. */
-            if (!strcmp(v->refs[i].role, "complication-text") || !strcmp(v->refs[i].role, "weather-text") || !strcmp(v->refs[i].role, "legend-text")) continue;
-            if (strstr(v->refs[i].role, "-text"))
-                lv_obj_set_style_text_opa(object, lock_opa(v, lv_obj_get_style_text_opa(object, 0)), 0);
-            else if (!strcmp(v->refs[i].role, "rim-date")) {
-                orb_kit_rim_text_set_opa(object, 184);
+    if (v->plan && v->plan->yielded) return;
+    ORB_BUILD_PART(v->plan) {
+        if (v->always_on) {
+            for (unsigned i = 0; i < v->ref_count; i++) {
+                lv_obj_t *object = v->refs[i].object;
+                /* These roles set their own (state-dependent) Always On opacity. */
+                if (!strcmp(v->refs[i].role, "complication-text") || !strcmp(v->refs[i].role, "weather-text") || !strcmp(v->refs[i].role, "legend-text")) continue;
+                if (strstr(v->refs[i].role, "-text"))
+                    lv_obj_set_style_text_opa(object, lock_opa(v, lv_obj_get_style_text_opa(object, 0)), 0);
+                else if (!strcmp(v->refs[i].role, "rim-date")) {
+                    orb_kit_rim_text_set_opa(object, 184);
+                }
+            }
+            for (unsigned i = 0; i < 3; i++) {
+                if (v->hands[i]) lv_obj_set_style_line_opa(v->hands[i], 184, 0);
             }
         }
-        for (unsigned i = 0; i < 3; i++) {
-            if (v->hands[i]) lv_obj_set_style_line_opa(v->hands[i], 184, 0);
+        /* Gallery and Color show their own failure; a face only notes it. */
+        if (v->save_error && !v->always_on && v->mode == ORB_FACES_FACE) {
+            v->caption = orb_kit_rim_caption_create(v->content, "Not saved");
+            orb_faces_build_remember(v, v->caption, "rim-caption");
         }
+        lv_obj_update_layout(v->root);
+        v->building = false;
+        orb_faces_seconds_policy(v);
     }
-    /* Gallery and Color show their own failure; a face only notes it. */
-    if (v->save_error && !v->always_on && v->mode == ORB_FACES_FACE) {
-        v->caption = orb_kit_rim_caption_create(v->content, "Not saved");
-        remember(v, v->caption, "rim-caption");
-    }
-    lv_obj_update_layout(v->root);
-    v->building = false;
-    orb_faces_seconds_policy(v);
 }
 
 static void refresh(orb_faces_t *v)
@@ -986,12 +926,12 @@ static void refresh(orb_faces_t *v)
         }
         weather_row_update(v);
     } else if (v->prefs.face == ORB_FACE_MERIDIAN) {
-        hands_update(v);
+        orb_faces_hands_update(v);
         if (v->offline) lv_obj_set_hidden(v->offline, v->snapshot.online);
     }
     else {
         orb_faces_weekday_short(weekday); text_changed(v->date, weekday); text_changed(v->day_label, day);
-        activity_text_update(v);
+        orb_faces_activity_text_update(v);
         for (unsigned i = 0; i < 3; i++) {
             orb_face_complication_t data;
             orb_faces_complication(v, (orb_face_provider_t)v->prefs.activity_slot[i], &data);
@@ -1021,11 +961,11 @@ static void seconds_tick(lv_timer_t *timer)
     orb_faces_t *v = lv_timer_get_user_data(timer);
     orb_faces_seconds_policy(v);
     if (v->active && !v->covered && !v->always_on && v->mode == ORB_FACES_FACE &&
-        v->prefs.face == ORB_FACE_MERIDIAN && !orb_ui_reduce_motion() && lv_obj_is_visible(v->root)) hands_update(v);
+        v->prefs.face == ORB_FACE_MERIDIAN && !orb_ui_reduce_motion() && lv_obj_is_visible(v->root)) orb_faces_hands_update(v);
 }
 
 
-orb_faces_t *orb_faces_create(lv_obj_t *parent, const orb_faces_config_t *config)
+static orb_faces_t *create_base(lv_obj_t *parent, const orb_faces_config_t *config, bool deferred)
 {
     if (!parent) return NULL;
     orb_faces_t *v = orb_memory_calloc(ORB_MEMORY_WORKSPACE, 1, sizeof(*v));
@@ -1043,8 +983,29 @@ orb_faces_t *orb_faces_create(lv_obj_t *parent, const orb_faces_config_t *config
     lv_obj_set_size(v->root, 466, 466);
     lv_obj_set_clickable(v->root, true);
     lv_obj_add_event_cb(v->root, root_event, LV_EVENT_ALL, v);
-    build(v);
+    if (!deferred) build(v);
     return v;
+}
+
+orb_faces_t *orb_faces_create(lv_obj_t *parent, const orb_faces_config_t *config)
+{ return create_base(parent, config, false); }
+orb_faces_t *orb_faces_create_scaffold(lv_obj_t *parent, const orb_faces_config_t *config)
+{ return create_base(parent, config, true); }
+bool orb_faces_build_step(orb_faces_t *v)
+{
+    orb_build_plan_begin(&v->initial_plan);
+    v->plan = &v->initial_plan;
+    build(v);
+    v->plan = NULL;
+    return !v->initial_plan.yielded;
+}
+
+void orb_faces_seed(orb_faces_t *v, const orb_faces_snapshot_t *snapshot)
+{
+    if (!v || !snapshot) return;
+    v->snapshot = *snapshot;
+    if (!snapshot->weather_override && !orb_model_weather_snapshot(&v->snapshot.weather))
+        v->snapshot.weather = (orb_weather_snapshot_t){0};
 }
 
 void orb_faces_destroy(orb_faces_t *v)

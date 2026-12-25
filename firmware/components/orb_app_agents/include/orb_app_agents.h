@@ -20,6 +20,7 @@ typedef struct {
     char session[ORB_MODEL_ID_MAX + 1], card[ORB_MODEL_CARD_ID_MAX + 1];
     unsigned page;
     bool selection_external, fixture, materialise, net_connected, link_online, interactive, outcome_live;
+    bool sliced;
 } orb_app_agents_model_t;
 
 const orb_screen_descriptor_t *orb_app_agents_descriptor(orb_screen_id_t id);
@@ -42,3 +43,7 @@ bool orb_app_agents_session_token(const orb_screen_instance_t *instance,
 bool orb_app_agents_activate(orb_screen_instance_t *instance, int action,
     orb_input_origin_t origin, bool physical, const orb_launch_token_t *launch);
 bool orb_app_agents_allow_synthetic(const orb_intent_t *intent);
+
+/* The candidate stays covered until every bounded constructor step completes.
+ * Returns -1 on projection failure, 0 while pending and 1 when ready. */
+int orb_app_agents_build_step(orb_screen_instance_t *instance);

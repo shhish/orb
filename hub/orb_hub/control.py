@@ -34,9 +34,11 @@ class NotRunning(ControlError):
 
 
 class ControlServer:
-    def __init__(self, path: Path, handler: Handler):
+    def __init__(self, path: Path, handler: Handler, *, on_clients_changed: Callable[[], None] | None = None):
         self.path = path
         self.handler = handler
+        self.on_clients_changed = on_clients_changed
+        self.client_count = 0
         self._server: asyncio.Server | None = None
 
     async def start(self) -> None:
@@ -57,7 +59,10 @@ class ControlServer:
             self.path.unlink(missing_ok=True)
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.client_count += 1
         try:
+            if self.client_count == 1 and self.on_clients_changed:
+                self.on_clients_changed()
             line = await reader.readline()
             try:
                 request = json.loads(line)
@@ -81,6 +86,9 @@ class ControlServer:
             pass
         finally:
             writer.close()
+            self.client_count -= 1
+            if self.client_count == 0 and self.on_clients_changed:
+                self.on_clients_changed()
 
 
 def _answers(path: Path) -> bool:

@@ -1,3 +1,4 @@
+#include "orb_screen_build.h"
 #include "orb_screen_private.h"
 
 #include <string.h>
@@ -41,12 +42,22 @@ bool orb_screen_restore(orb_screen_instance_t *instance, const orb_screen_contex
 {
     orb_screen_data_t *data = orb_screen_data(instance);
     if (!data || data->destroying || !orb_screen_context_valid(data->descriptor, context, capacity)) return false;
+    /* A candidate's cursor owns construction. Retain the request without
+     * entering presenter restore against its incomplete object handles. */
+    if (context != data->context) memcpy(data->context, context, context->size);
+    data->restore_queued = true;
+    if (data->build_pending) {
+        orb_screen_restore_defer(instance);
+        return true;
+    }
     if (data->host->lease.instance == instance) orb_screen_rim_release(data->host);
     data->silent++;
     orb_screen_scope_enter(data);
+    data->restore_pending = false;
     bool restored = data->descriptor->ops->restore_context(instance, context);
     orb_screen_scope_leave(data);
     data->silent--;
+    if (!restored || !data->restore_pending) data->restore_queued = false;
     return restored && orb_screen_ui_admitted(data);
 }
 
@@ -138,7 +149,7 @@ void orb_context_store_remove(orb_context_store_t *store, orb_screen_id_t id, ui
     memset(entry, 0, sizeof(*entry));
 }
 
-bool orb_context_store_close_route(orb_context_store_t *store, orb_screen_instance_t *instance,
+static bool transfer_route(orb_context_store_t *store, orb_screen_instance_t *instance,
                                    const orb_screen_args_t *args)
 {
     orb_screen_data_t *data = orb_screen_data(instance);
@@ -152,6 +163,26 @@ bool orb_context_store_close_route(orb_context_store_t *store, orb_screen_instan
     *entry = (orb_context_entry_t){data->descriptor->id, args->entity_id, args->page,
         data->context, data->descriptor->memory.owner};
     data->context = NULL;
+    return true;
+}
+
+bool orb_context_store_hold_route(orb_context_store_t *store, orb_screen_instance_t *instance,
+    const orb_screen_args_t *args)
+{
+    if (!transfer_route(store, instance, args)) return false;
+    orb_screen_data_t *data = orb_screen_data(instance);
+    orb_screen_visibility(instance, ORB_VISIBILITY_COVERED);
+    /* Retired presentation remains visible in the held outer page, while
+     * COVERED disables intents, resources and the old rotary lease. */
+    lv_obj_set_hidden(data->root, false);
+    if (data->title) lv_obj_set_hidden(data->title, false);
+    return true;
+}
+
+bool orb_context_store_close_route(orb_context_store_t *store, orb_screen_instance_t *instance,
+                                   const orb_screen_args_t *args)
+{
+    if (!transfer_route(store, instance, args)) return false;
     orb_screen_destroy(instance);
     return true;
 }
@@ -173,4 +204,26 @@ bool orb_context_store_copy(orb_context_store_t *destination, const orb_context_
     orb_context_store_clear(destination);
     *destination = copy;
     return true;
+}
+
+void orb_screen_restore_rebuild(orb_screen_instance_t *instance, void (*build)(orb_screen_instance_t *))
+{
+    orb_screen_data_t *data = orb_screen_data(instance);
+    if (!data || !build) return;
+    data->build_restore = build;
+    data->build_plan = (orb_build_plan_t){0};
+    data->build_cursor = 0;
+    data->build_pending = true;
+    orb_screen_restore_defer(instance);
+}
+
+void orb_screen_restore_defer(orb_screen_instance_t *instance)
+{
+    orb_screen_data_t *data = orb_screen_data(instance);
+    if (data) { data->restore_pending = true; orb_build_defer(); }
+}
+bool orb_screen_restore_pending(const orb_screen_instance_t *instance)
+{
+    orb_screen_data_t *data = orb_screen_data(instance);
+    return data && data->restore_pending;
 }

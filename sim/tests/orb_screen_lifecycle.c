@@ -45,16 +45,19 @@ void orb_test_screen_lifecycle(orb_screen_host_t *host, const orb_lifecycle_case
 
     create_updated(&instance, host, test, test->changed);
     assert(orb_screen_restore(&instance, context, size));
+    orb_test_screen_finish(&instance);
     test->verify(&instance, ORB_LIFECYCLE_RESTORED);
     destroy_checked(&instance, test);
 
     create_updated(&instance, host, test, test->removed);
     assert(orb_screen_restore(&instance, context, size));
+    orb_test_screen_finish(&instance);
     test->verify(&instance, ORB_LIFECYCLE_REMOVED_ID);
     destroy_checked(&instance, test);
 
     create_updated(&instance, host, test, test->empty);
     assert(orb_screen_restore(&instance, context, size));
+    orb_test_screen_finish(&instance);
     test->verify(&instance, ORB_LIFECYCLE_EMPTY);
     destroy_checked(&instance, test);
     free(context);

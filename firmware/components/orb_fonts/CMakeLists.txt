@@ -5,7 +5,7 @@ idf_component_register(SRC_DIRS "src" "fonts" "port"
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "src"
                        REQUIRES esp_common lvgl
-                       PRIV_REQUIRES esp_timer esp_partition esp_rom esp_hw_support heap log bootloader_support mbedtls freertos orb_memory orb_fs)
+                       PRIV_REQUIRES esp_timer esp_partition esp_rom esp_hw_support esp_app_format nvs_flash heap log bootloader_support mbedtls freertos orb_memory orb_fs)
 
 # Keep cold loading/settings code below the next 64 KiB XIP page: crossing it
 # would spend the switch's PSRAM reserve on mirrored instructions. Lifetime

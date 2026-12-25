@@ -42,12 +42,19 @@ bool orb_display_refresh_pending(void)
     return display && display->inv_p > 0;
 }
 
+orb_display_snapshot_result_t orb_display_capture_snapshot_step(orb_display_snapshot_job_t *job)
+{
+    lv_draw_wait_for_finish();
+    return orb_display_snapshot_step(job, s_buf1, BAND_BYTES, orb_glass_band_guard);
+}
+
 bool orb_display_capture_snapshot(lv_obj_t *object, lv_draw_buf_t *destination)
 {
-    /* Simulator flushes synchronously, so its existing first band is already
-     * retired. The same region/guard/copy loop runs on the device. */
-    lv_draw_wait_for_finish();
-    return orb_display_snapshot_bands(object, destination, s_buf1, BAND_BYTES, orb_glass_band_guard);
+    orb_display_snapshot_job_t job;
+    if (!orb_display_snapshot_begin(&job, object, destination)) return false;
+    orb_display_snapshot_result_t result;
+    do { result = orb_display_capture_snapshot_step(&job); } while (result == ORB_SNAPSHOT_MORE);
+    return result == ORB_SNAPSHOT_DONE;
 }
 
 bool sim_display_snapshot_transition_active(void)

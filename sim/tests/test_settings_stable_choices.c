@@ -170,8 +170,18 @@ static void choice(orb_screen_host_t *host, const char *name, const char *shot)
             if (is_glass) glass.interactive = enabled;
             else temperature.prefs_pending = !enabled;
             allocations = s_allocations;
+            orb_round_list_cache_stats_t before_cache, after_cache;
+            assert(orb_round_list_cache_stats(updated_list, &before_cache));
             publish(&instance);
-            assert(s_allocations == allocations && object_count(orb_screen_root(&instance)) == objects);
+            assert(orb_round_list_cache_stats(updated_list, &after_cache));
+            assert(object_count(orb_screen_root(&instance)) == objects);
+            /* Disabled opacity invalidates the chord bitmap, retaining every
+             * control. An unchanged repeat must neither recapture nor allocate. */
+            assert(s_allocations == allocations || (is_temperature &&
+                after_cache.source_builds > before_cache.source_builds));
+            allocations = s_allocations;
+            publish(&instance);
+            assert(s_allocations == allocations);
             updated_list = orb_screen_page_viewport(&instance);
             refresh();
             assert(lv_obj_get_scroll_y(updated_list) == scroll);

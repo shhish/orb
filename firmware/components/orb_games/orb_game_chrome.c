@@ -17,7 +17,7 @@ void game_compact(uint32_t value, char *out, size_t capacity)
 
 void game_visible(lv_obj_t *object, bool show)
 {
-    lv_obj_set_hidden(object, !show);
+    if (object) lv_obj_set_hidden(object, !show);
 }
 
 void game_centre_text(lv_obj_t *label, int y)
@@ -147,9 +147,11 @@ void game_play_overlay(orb_game_view_t *v, const orb_game_state_t *state, uint32
         game_visible(v->score_hit, !shown);
         lv_obj_set_clickable(v->score_hit, !shown);
     }
+    if (calibrating || rim_status) v->hud_dirty = true;
     if (calibrating) set_title(v, place_name(v->kind), "");
     else if (rim_status) set_title(v, status, "");
-    else if (v->kind == ORB_GAME_MARBLE) {
+    else if (v->kind == ORB_GAME_MARBLE && (force || v->hud_dirty ||
+        v->hud_score != state->score || v->hud_stage != state->game.marble.stage)) {
         /* One colour lane: a suffix lane would add and drop arc widgets as
          * scenes change, and frames must never create or delete objects. */
         char hud[40], score[16];
@@ -157,6 +159,9 @@ void game_play_overlay(orb_game_view_t *v, const orb_game_state_t *state, uint32
         snprintf(hud, sizeof(hud), "Stage %u of %u · %s", (unsigned)state->game.marble.stage + 1u,
                  (unsigned)ORB_MARBLE_STAGES, score);
         set_title(v, hud, "");
+        v->hud_score = state->score;
+        v->hud_stage = state->game.marble.stage;
+        v->hud_dirty = false;
     }
     game_visible(v->title, calibrating || rim_status || v->kind == ORB_GAME_MARBLE);
     game_visible(v->canvas, !calibrating);
@@ -184,6 +189,7 @@ lv_color_t game_accent(orb_game_kind_t kind)
 
 void game_place(lv_obj_t *obj, int x, int y)
 {
+    if (!obj) return;
     lv_obj_update_layout(obj);
     lv_obj_align(obj, LV_ALIGN_TOP_MID, x - 233, y - lv_obj_get_height(obj) / 2);
 }
@@ -299,6 +305,29 @@ static void hero(orb_game_view_t *v, uint32_t score)
     game_centre_text(v->big_score, HERO_Y);
 }
 
+static void play_hud_chrome(orb_game_view_t *v, const orb_game_state_t *state, bool playing, bool disc)
+{
+    if (disc) {
+        if (!playing) orb_kit_press_cancel(v->score_hit);
+        bool hud = playing && disc && !(game_tilt(v->kind) && state->tilt_calibrating);
+        game_visible(v->score_hit, hud);
+        /* Snake's whole field steers; its disc only reports. Pop/Orbit tap it to pause. */
+        lv_obj_set_clickable(v->score_hit, hud && v->kind != ORB_GAME_SNAKE);
+        game_place(v->score_hit, 233, v->kind == ORB_GAME_ORBIT ? 233 : 233 + (int)ORB_GAME_HUD_Y);
+        bool two_lines = v->kind == ORB_GAME_ORBIT || v->kind == ORB_GAME_POP;
+        lv_obj_set_y(v->score_clip, two_lines ? 5 : 19);
+        lv_obj_set_height(v->score_clip, 42);
+        game_visible(v->hud_time, playing && v->kind == ORB_GAME_POP);
+        for (unsigned i = 0; i < 3; ++i) {
+            bool left = i < state->lives;
+            lv_obj_set_style_bg_opa(v->life[i], left ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(v->life[i], left ? 0 : 2, 0);
+            lv_obj_set_style_border_opa(v->life[i], LV_OPA_60, 0);
+            game_visible(v->life[i], playing && v->kind == ORB_GAME_ORBIT);
+        }
+    }
+}
+
 void game_chrome(orb_game_view_t *v, const orb_game_state_t *state, bool save_error)
 {
     bool playing = v->scene == SCENE_PLAY, paused = v->scene == SCENE_PAUSE;
@@ -332,8 +361,9 @@ void game_chrome(orb_game_view_t *v, const orb_game_state_t *state, bool save_er
         (state->game.marble.stage + 1u == ORB_MARBLE_STAGES ? "Finish" : "Next stage") : "Play";
     int primary_action = paused ? ORB_GAME_PAUSE : garden ? ORB_GAME_GARDEN :
         clear ? ORB_GAME_PRIMARY : ORB_GAME_START;
-    game_action_content(v, &v->primary, primary, primary_action, true);
-    game_action_content(v, &v->done, paused ? "Exit" : "Done", ORB_GAME_CLOSE, false);
+    if ((start || paused || garden || clear) && settled)
+        game_action_content(v, &v->primary, primary, primary_action, true);
+    if (paused || end) game_action_content(v, &v->done, paused ? "Exit" : "Done", ORB_GAME_CLOSE, false);
     show_control(v->close, start);
     show_control(v->primary, (start || paused || garden || clear) && settled);
     show_control(v->replay, end);
@@ -393,28 +423,9 @@ void game_chrome(orb_game_view_t *v, const orb_game_state_t *state, bool save_er
     }
     game_visible(v->best, end || empty_garden);
     game_visible(v->big_score, end);
-    if (!playing || !disc) orb_kit_press_cancel(v->score_hit);
-    bool hud = playing && disc && !(game_tilt(v->kind) && state->tilt_calibrating);
-    game_visible(v->score_hit, hud);
-    /* Snake's whole field steers; its disc only reports. Pop/Orbit tap it to pause. */
-    lv_obj_set_clickable(v->score_hit, hud && v->kind != ORB_GAME_SNAKE);
-    game_place(v->score_hit, 233, v->kind == ORB_GAME_ORBIT ? 233 : 233 + (int)ORB_GAME_HUD_Y);
-    bool two_lines = v->kind == ORB_GAME_ORBIT || v->kind == ORB_GAME_POP;
-    lv_obj_set_y(v->score_clip, two_lines ? 5 : 19);
-    lv_obj_set_height(v->score_clip, 42);
-    game_visible(v->hud_time, playing && v->kind == ORB_GAME_POP);
-    for (unsigned i = 0; i < 3; ++i) {
-        bool left = i < state->lives;
-        lv_obj_set_style_bg_opa(v->life[i], left ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(v->life[i], left ? 0 : 2, 0);
-        lv_obj_set_style_border_opa(v->life[i], LV_OPA_60, 0);
-        game_visible(v->life[i], playing && v->kind == ORB_GAME_ORBIT);
-    }
-    for (unsigned i = 0; i < 4; ++i) {
-        show_control(v->arrows[i], false);
-    }
+    play_hud_chrome(v, state, playing, disc);
     game_visible(v->stage_dots, marble && playing && !state->tilt_calibrating);
-    if (marble) orb_kit_page_dots_set_active(v->stage_dots, state->game.marble.stage, game_accent(v->kind));
+    if (marble && v->stage_dots) orb_kit_page_dots_set_active(v->stage_dots, state->game.marble.stage, game_accent(v->kind));
     game_visible(v->timer_ring, playing && v->kind == ORB_GAME_POP);
 }
 

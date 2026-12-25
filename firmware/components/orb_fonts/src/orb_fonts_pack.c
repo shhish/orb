@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #ifdef ESP_PLATFORM
+#include "orb_assets.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #else
@@ -145,6 +146,9 @@ static lv_font_t *record_font(const uint8_t *rec, size_t size, size_t metadata_s
                               const lv_font_t *fallback, bool owned)
 {
     if (size < RECORD_HEADER_SIZE || memcmp(rec, "OFR1", 4) != 0) {
+#ifdef ESP_PLATFORM
+        orb_assets_read_failed();
+#endif
         return NULL;
     }
     uint16_t glyph_count = rd16(rec + 4), cmap_num = rd16(rec + 6);
@@ -154,6 +158,9 @@ static lv_font_t *record_font(const uint8_t *rec, size_t size, size_t metadata_s
     if (!glyph_count || !in_record(metadata_size, glyph_off, (size_t)glyph_count * GLYPH_SIZE, 4) ||
         !in_record(metadata_size, cmap_off, (size_t)cmap_num * CMAP_SIZE, 4) || !in_record(size, bitmap_off, bitmap_size, 4) ||
         bpp != 4 || bitmap_format > 2 || kern_type > 2) {
+#ifdef ESP_PLATFORM
+        orb_assets_read_failed();
+#endif
         return NULL;
     }
 
@@ -250,6 +257,11 @@ static lv_font_t *record_font(const uint8_t *rec, size_t size, size_t metadata_s
     return &f->font;
 
 bad:
+#ifdef ESP_PLATFORM
+    /* Structural corruption revokes the saved verification decision. OOM
+     * returns above without doing so, allowing ordinary allocation retries. */
+    orb_assets_read_failed();
+#endif
     orb_fonts_port_free(f);
     return NULL;
 }
@@ -262,6 +274,7 @@ lv_font_t *orb_fonts_record_font(const uint8_t *rec, size_t size, const lv_font_
 void orb_fonts_record_font_free(lv_font_t *font)
 {
     if (font) {
+        orb_fonts_clock_release(font);
         orb_fonts_port_free((record_font_t *)font); /* `font` is the first member */
     }
 }
@@ -313,8 +326,20 @@ static const void *mapped_bitmap(lv_font_glyph_dsc_t *glyph, lv_draw_buf_t *buff
 }
 #endif
 
-static uint8_t *read_record(const orb_pack_entry_t *e, size_t *bytes, orb_fonts_bitmap_t **bitmap)
+static bool clock_record(uint16_t index)
 {
+    for (unsigned size = 0; size < ORB_CONTENT_SIZE_COUNT; size++)
+        for (unsigned bold = 0; bold < 2; bold++)
+            for (unsigned clock = 0; clock < ORB_CLOCK_COUNT; clock++)
+                if (clock != ORB_CLOCK_ALWAYS_ON && orb_fonts_table.clock_faces[clock].size_px &&
+                    orb_fonts_table.sets[size][bold].clocks[clock].font ==
+                        orb_fonts_table.builtin_count + index) return true;
+    return false;
+}
+
+static uint8_t *read_record(const orb_pack_entry_t *e, bool clock, size_t *bytes, orb_fonts_bitmap_t **bitmap)
+{
+    (void)clock; /* The host port always owns its record copy. */
     *bytes = e->size;
     *bitmap = NULL;
     uint8_t *rec = NULL;
@@ -323,8 +348,15 @@ static uint8_t *read_record(const orb_pack_entry_t *e, size_t *bytes, orb_fonts_
         uint8_t header[RECORD_HEADER_SIZE];
         if (e->size < sizeof(header) || !orb_fonts_port_read(e->offset, header, sizeof(header))) return NULL;
         uint32_t offset = rd32(header + 36), size = rd32(header + 40);
-        if (offset < sizeof(header) || !in_record(e->size, offset, size, 4)) return NULL;
-        *bitmap = orb_fonts_port_map(e->offset + offset, size);
+        if (offset < sizeof(header) || !in_record(e->size, offset, size, 4)) {
+#ifdef ESP_PLATFORM
+            orb_assets_read_failed();
+#endif
+            return NULL;
+        }
+        /* Clocks are decoded at load, from a flash-driver copy on the loader's
+         * internal stack. Never expose an assets mmap to their draw workers. */
+        if (!clock) *bitmap = orb_fonts_port_map(e->offset + offset, size);
         if (*bitmap) *bytes = offset;
 #endif
         rec = orb_fonts_port_alloc(*bytes);
@@ -360,7 +392,8 @@ static record_font_t *load(uint16_t index, int depth)
     const orb_pack_entry_t *e = &orb_fonts_table.pack[index];
     size_t bytes;
     orb_fonts_bitmap_t *bitmap;
-    uint8_t *rec = read_record(e, &bytes, &bitmap);
+    bool clock = clock_record(index);
+    uint8_t *rec = read_record(e, clock, &bytes, &bitmap);
     lv_font_t *font = NULL;
     if (rec) {
         if (e->size < RECORD_HEADER_SIZE) goto failed;
@@ -401,6 +434,15 @@ failed:
         return NULL;
     }
     record_font_t *f = (record_font_t *)font;
+    if (clock) {
+        size_t atlas_bytes = orb_fonts_clock_prepare(font);
+        if (!atlas_bytes) {
+            orb_fonts_record_font_free(font);
+            font = NULL;
+            goto failed;
+        }
+        f->metadata_bytes += atlas_bytes;
+    }
     f->record = rec;
     f->record_bytes = bytes;
     f->bitmap = bitmap;

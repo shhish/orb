@@ -37,6 +37,7 @@ COMMANDS = {
     "bench_nav": (OPEN_SURFACES,),
     "bench_scroll": (SCROLL_SURFACES, (1000, 60000)),
     "bench_game": (GAMES, (1000, 60000)),
+    "bench_launch": (GAMES,),
     "heap": (),
     "top": (),
     "power": (),

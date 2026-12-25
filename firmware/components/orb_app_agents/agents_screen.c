@@ -4,13 +4,6 @@
 
 #include <stddef.h>
 
-typedef struct {
-    uint32_t identity, page;
-    int32_t scroll;
-    agents_wait_t waits[4];
-    uint32_t result_kind;
-} agents_context_t;
-
 static agents_state_t *state_of(const orb_screen_instance_t *instance)
 {
     return orb_screen_alive(instance) ? orb_screen_state(instance) : NULL;
@@ -38,11 +31,17 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     /* Usage's initial value is route state, not a live telemetry reset. */
     state->page_index = state->projected_page;
     bool ok = true;
-    if (state->surface == ORB_APP_AGENTS_SESSION || state->surface == ORB_APP_AGENTS_DOT) {
+    if (!state->stream_log && (state->surface == ORB_APP_AGENTS_SESSION || state->surface == ORB_APP_AGENTS_DOT)) {
         state->stream_log = orb_screen_alloc(instance, sizeof(*state->stream_log));
         ok = state->stream_log != NULL;
     }
-    if (ok) switch (state->surface) {
+    /* A covered navigation candidate is resumed by the shell's B1b scheduler.
+     * Direct hosts and deterministic previews drain the identical sequence. */
+    state->building = state->sliced && (state->surface == ORB_APP_AGENTS_SCREEN ||
+        state->surface == ORB_APP_AGENTS_SESSIONS || state->surface == ORB_APP_AGENTS_SESSION ||
+        state->surface == ORB_APP_AGENTS_DOT || state->surface == ORB_APP_AGENTS_USAGE);
+    state->build_started = lv_tick_get();
+    if (ok && !state->building) switch (state->surface) {
     case ORB_APP_AGENTS_SCREEN: agents(state); break;
     case ORB_APP_AGENTS_SESSIONS: agents_sessions(state); break;
     case ORB_APP_AGENTS_IDLE: agents_idle(state); break;
@@ -54,15 +53,36 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     }
     orb_screen_page_bind(instance, state->list, state->heading);
     agents_projection_end(state);
+    if (!state->building && !orb_screen_build_plan(instance)->yielded) agents_build_projection_end(state);
     return ok;
 }
 
 bool agents_refresh(agents_state_t *w)
 {
+    if (w->surface == ORB_SHELL_CARD) {
+        const orb_card_t *card = agents_selected_card(w);
+        if (!card || card->answered || (w->receipt && (w->receipt->queued || w->receipt->resolved))) agents_retire_actions(w->page);
+        return false;
+    }
+    if (w->surface == ORB_SHELL_AGENTS && w->agent_membership != agents_membership(w)) {
+        if (!w->agent_name || !w->model->session_count) return false;
+        w->agent_membership = agents_membership(w);
+    }
+    if (w->surface == ORB_SHELL_SESSIONS && (w->agent_membership != agents_membership(w) ||
+        (w->idle && agents_idle_hash(w) != w->agent_idle_hash))) {
+        if (!w->list || !w->model->session_count || !orb_screen_structure_ready(w->instance)) return false;
+        int top = lv_obj_get_scroll_y(w->list);
+        lv_obj_delete(w->list); w->list = w->wait_row = NULL;
+        agents_sessions_list(w);
+        lv_obj_scroll_to_y(w->list, top, LV_ANIM_OFF);
+        orb_screen_page_bind(w->instance, w->list, w->heading);
+    }
     if ((w->surface == ORB_SHELL_AGENTS || w->surface == ORB_SHELL_SESSIONS) &&
-        w->agent_membership != agents_membership(w)) return false;
+        w->agent_empty && !w->list && !w->model->session_count) {
+        agents_state_update(w, agents_ready(w) ? "No sessions" : agents_connection_status(w), "Start a session on your Mac");
+        return true;
+    }
     if (w->surface == ORB_SHELL_SESSIONS) {
-        if (w->idle && (agents_idle_hash(w) != w->agent_idle_hash)) return false;
         for (unsigned i = 0; i < w->model->session_count; i++) {
             const orb_session_t *s = &w->model->sessions[i];
             lv_obj_t *r = w->session_list_rows[i];
@@ -76,7 +96,6 @@ bool agents_refresh(agents_state_t *w)
                 snprintf(w->session_list_details[i], sizeof(w->session_list_details[i]), "%s", detail);
                 orb_kit_row_set_text(r, ORB_KIT_ROW_TEXT_TITLE, s->title);
                 orb_kit_row_set_text(r, ORB_KIT_ROW_TEXT_SUBTITLE, detail);
-                orb_kit_row_set_text_role(r, ORB_KIT_ROW_TEXT_TITLE, ORB_TEXT_REGULAR);
             }
         }
         orb_round_list_update(w->list);
@@ -92,7 +111,7 @@ bool agents_refresh(agents_state_t *w)
 static void update(orb_screen_instance_t *instance, const orb_screen_update_t *update)
 {
     agents_state_t *state = orb_screen_state(instance);
-    state->refreshable = agents_projection_begin(state, update) && agents_refresh(state);
+    state->refreshable = agents_projection_begin(state, update) && !state->building && agents_refresh(state);
     agents_projection_end(state);
 }
 
@@ -113,16 +132,18 @@ static bool save(const orb_screen_instance_t *instance, orb_screen_context_t *co
     return true;
 }
 
-static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t *context)
+static bool restore_value(agents_state_t *state, agents_context_t value)
 {
-    agents_state_t *state = orb_screen_state(instance);
-    agents_context_t value;
-    memcpy(&value, context->payload, sizeof(value));
     if (value.page > 1 || value.scroll < 0 || value.result_kind > ORB_RESULT_UNKNOWN + 1) return false;
+    for (unsigned i = 0; i < 4; i++) if (value.waits[i].kind > 4) return false;
+    if (state->building) {
+        state->build_restore = value;
+        state->build_restore_pending = true;
+        return true;
+    }
     state->result_changed = state->outcome_live && state->result_symbol &&
         value.identity == state->reading_identity && value.result_kind && value.result_kind != state->result_kind;
     for (unsigned i = 0; i < 4; i++) {
-        if (value.waits[i].kind > 4) return false;
         /* A rebuild carries the same wait budget; a newly named wait starts
          * its own budget instead of inheriting an unrelated old one. */
         if (value.waits[i].kind == state->waits[i].kind)
@@ -154,6 +175,55 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
         state->restore_pending = true;
     }
     return true;
+}
+
+static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t *context)
+{
+    agents_context_t value;
+    memcpy(&value, context->payload, sizeof(value));
+    return restore_value(orb_screen_state(instance), value);
+}
+
+int orb_app_agents_build_step(orb_screen_instance_t *instance)
+{
+    agents_state_t *state = state_of(instance);
+    if (!state) return -1;
+    if (!state->building) return 1;
+    if (!agents_projection_current(state)) return -1;
+    if (state->state_pending) {
+        state->state_pending = !orb_kit_state_create_step(state->page, &state->state_config,
+            &state->agent_empty, &state->state_phase);
+        if (!state->state_pending) agents_state_wait(state, state->agent_empty, state->state_title, 0);
+        agents_projection_end(state);
+        return 0;
+    }
+    if (state->build_title) {
+        ORB_ADMISSION_UNIT(state->surface, state->build_title_part ? "agents.title.ink.right" : "agents.title.ink.left");
+        orb_build_cost(ORB_BUILD_RASTER);
+        state->build_title_part++;
+        if (orb_kit_rim_prepare_step(state->build_title)) state->build_title = NULL;
+        agents_projection_end(state);
+        return 0;
+    }
+    bool complete = state->surface == ORB_APP_AGENTS_SCREEN ? agents_glance_step(state) :
+        state->surface == ORB_APP_AGENTS_SESSIONS ? agents_sessions_step(state) :
+        state->surface == ORB_APP_AGENTS_SESSION ? agents_session_step(state) :
+        state->surface == ORB_APP_AGENTS_USAGE ? agents_usage_step(state) : agents_dot_step(state);
+    if (state->state_pending) complete = false;
+    if (complete) {
+        state->building = false;
+        orb_screen_page_bind(instance, state->list, state->heading);
+        if (state->build_restore_pending) {
+            state->build_restore_pending = false;
+            if (!restore_value(state, state->build_restore)) {
+                agents_projection_end(state);
+                return -1;
+            }
+        }
+    }
+    agents_projection_end(state);
+    if (complete) agents_build_projection_end(state);
+    return complete ? 1 : 0;
 }
 
 static orb_back_result_t back(orb_screen_instance_t *instance)
@@ -239,7 +309,7 @@ static const orb_screen_ops_t s_ops = {create, update, destroy, save, restore, b
     .context_version = 3, .context_fields = s_fields, .context_field_count = 12, \
     .memory = {.owner = ORB_MEMORY_WORKSPACE, .state_bytes = sizeof(agents_state_t), \
         .context_bytes = sizeof(orb_screen_context_t) + sizeof(agents_context_t), \
-        .payload_bytes = sizeof(orb_stream_log_t), .declared = true}, \
+        .payload_bytes = sizeof(orb_stream_log_t) + sizeof(agents_build_projection_t), .declared = true}, \
     .subscriptions = ORB_DOMAIN_MODEL | ORB_DOMAIN_DEVICE, .privacy = ORB_PRIVACY_PRIVATE, \
     .always_on = ORB_AOD_HIDDEN, .feedback = ORB_FEEDBACK_STANDARD, .nav_role = ORB_NAV_ROLE_SCREEN, \
 }

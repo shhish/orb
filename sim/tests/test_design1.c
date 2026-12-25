@@ -106,7 +106,7 @@ static void scene(const char *name)
     s_scene = name;
     CHECK(emu_fixture_design_scene(name));
     settle();
-    CHECK(labels(lv_screen_active()) > 0 || !strcmp(name, "AlwaysOn"));
+    CHECK(labels(lv_screen_active()) > 0 || !strncmp(name, "AlwaysOn", 8) || !strcmp(name, "Sleep"));
 }
 int main(int argc, char **argv)
 {

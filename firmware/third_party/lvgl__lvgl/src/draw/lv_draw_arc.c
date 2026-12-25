@@ -9,6 +9,7 @@
 
 #include "lv_draw_private.h"
 #include "../misc/lv_area_private.h"
+#include <math.h>
 
 /*********************
  *      DEFINES
@@ -82,8 +83,12 @@ void lv_draw_arc(lv_layer_t * layer, const lv_draw_arc_dsc_t * dsc)
      * centre/radius, so pixels are identical; a short rim indicator no longer
      * enters, and serialises behind, every band of its full-circle square. */
     lv_area_t task_area = a;
-    if(dsc->img_src == NULL &&
-       !(dsc->start_angle + 360 == dsc->end_angle || dsc->start_angle == dsc->end_angle + 360)) {
+    lv_value_precise_t start_norm = dsc->start_angle;
+    lv_value_precise_t end_norm = dsc->end_angle;
+    while(start_norm < 0.0f) { start_norm += 360.0f; end_norm += 360.0f; }
+    while(start_norm >= 360.0f) { start_norm -= 360.0f; end_norm -= 360.0f; }
+    bool is_full_ring = (dsc->img_src == NULL && (start_norm + 360.0f == end_norm));
+    if(!is_full_ring) {
         int32_t width = dsc->width > dsc->radius ? dsc->radius : dsc->width;
         lv_area_t arc_area;
         lv_draw_arc_get_area(dsc->center.x, dsc->center.y, dsc->radius, dsc->start_angle, dsc->end_angle,
@@ -103,6 +108,12 @@ void lv_draw_arc(lv_layer_t * layer, const lv_draw_arc_dsc_t * dsc)
     LV_PROFILER_DRAW_END;
 }
 
+static inline bool angle_in_sweep_deg(int32_t a, int32_t s, int32_t e)
+{
+    if(s <= e) return a >= s && a <= e;
+    return a >= s || a <= e;
+}
+
 void lv_draw_arc_get_area(int32_t x, int32_t y, uint16_t radius,  lv_value_precise_t start_angle,
                           lv_value_precise_t end_angle,
                           int32_t w, bool rounded, lv_area_t * area)
@@ -110,12 +121,8 @@ void lv_draw_arc_get_area(int32_t x, int32_t y, uint16_t radius,  lv_value_preci
     LV_CHECK_ARG(area != NULL, return);
 
     int32_t rout = radius;
-    int32_t start_angle_int = (int32_t) start_angle;
-    int32_t end_angle_int = (int32_t) end_angle;
 
-    /*Guard: radius too small for stroke width — return outer-radius bounding box
-     *to avoid negative rin causing inverted trig calculations.
-     *The arc never draws outside its outer radius regardless of stroke width. */
+    /*Guard: radius too small for stroke width — return outer-radius bounding box*/
     if(radius <= w) {
         area->x1 = x - rout;
         area->y1 = y - rout;
@@ -124,8 +131,12 @@ void lv_draw_arc_get_area(int32_t x, int32_t y, uint16_t radius,  lv_value_preci
         return;
     }
 
-    /*Special case: full arc invalidation */
-    if(end_angle_int == start_angle_int + 360) {
+    /*Special case: full arc*/
+    lv_value_precise_t s_norm = start_angle;
+    lv_value_precise_t e_norm = end_angle;
+    while(s_norm < 0.0f) { s_norm += 360.0f; e_norm += 360.0f; }
+    while(s_norm >= 360.0f) { s_norm -= 360.0f; e_norm -= 360.0f; }
+    if(s_norm + 360.0f == e_norm) {
         area->x1 = x - rout;
         area->y1 = y - rout;
         area->x2 = x + rout;
@@ -133,83 +144,66 @@ void lv_draw_arc_get_area(int32_t x, int32_t y, uint16_t radius,  lv_value_preci
         return;
     }
 
-    if(start_angle_int > 360) start_angle_int -= 360;
-    if(end_angle_int > 360) end_angle_int -= 360;
+    lv_value_precise_t start_norm = lv_arc_normalise_angle(start_angle);
+    lv_value_precise_t end_norm = lv_arc_normalise_angle(end_angle);
+    int32_t s = (int32_t)floorf(start_norm);
+    int32_t e = (int32_t)floorf(end_norm);
 
     int32_t rin = radius - w;
-    int32_t extra_area = rounded ? w / 2 + 1 : 0;
-    uint8_t start_quarter = start_angle_int / 90;
-    uint8_t end_quarter = end_angle_int / 90;
+    int32_t rmid = radius - w / 2;
+    int32_t extra = rounded ? (w / 2 + 2) : 1;
 
-    /*360 deg still counts as quarter 3 (360 / 90 would be 4)*/
-    if(start_quarter == 4) start_quarter = 3;
-    if(end_quarter == 4) end_quarter = 3;
+    /* Compute endpoints */
+    int32_t sx_out = x + ((lv_trigo_sin(s + 90) * rout) >> LV_TRIGO_SHIFT);
+    int32_t sy_out = y + ((lv_trigo_sin(s) * rout) >> LV_TRIGO_SHIFT);
+    int32_t sx_in  = x + ((lv_trigo_sin(s + 90) * rin) >> LV_TRIGO_SHIFT);
+    int32_t sy_in  = y + ((lv_trigo_sin(s) * rin) >> LV_TRIGO_SHIFT);
+    int32_t sx_mid = x + ((lv_trigo_sin(s + 90) * rmid) >> LV_TRIGO_SHIFT);
+    int32_t sy_mid = y + ((lv_trigo_sin(s) * rmid) >> LV_TRIGO_SHIFT);
 
-    if(start_quarter == end_quarter && start_angle_int <= end_angle_int) {
-        if(start_quarter == 0) {
-            area->y1 = y + ((lv_trigo_sin(start_angle_int) * rin) >> LV_TRIGO_SHIFT) - extra_area;
-            area->x2 = x + ((lv_trigo_sin(start_angle_int + 90) * rout) >> LV_TRIGO_SHIFT) + extra_area;
+    int32_t ex_out = x + ((lv_trigo_sin(e + 90) * rout) >> LV_TRIGO_SHIFT);
+    int32_t ey_out = y + ((lv_trigo_sin(e) * rout) >> LV_TRIGO_SHIFT);
+    int32_t ex_in  = x + ((lv_trigo_sin(e + 90) * rin) >> LV_TRIGO_SHIFT);
+    int32_t ey_in  = y + ((lv_trigo_sin(e) * rin) >> LV_TRIGO_SHIFT);
+    int32_t ex_mid = x + ((lv_trigo_sin(e + 90) * rmid) >> LV_TRIGO_SHIFT);
+    int32_t ey_mid = y + ((lv_trigo_sin(e) * rmid) >> LV_TRIGO_SHIFT);
 
-            area->y2 = y + ((lv_trigo_sin(end_angle_int) * rout) >> LV_TRIGO_SHIFT) + extra_area;
-            area->x1 = x + ((lv_trigo_sin(end_angle_int + 90) * rin) >> LV_TRIGO_SHIFT) - extra_area;
-        }
-        else if(start_quarter == 1) {
-            area->y2 = y + ((lv_trigo_sin(start_angle_int) * rout) >> LV_TRIGO_SHIFT) + extra_area;
-            area->x2 = x + ((lv_trigo_sin(start_angle_int + 90) * rin) >> LV_TRIGO_SHIFT) + extra_area;
+    int32_t min_x = LV_MIN4(sx_out, sx_in, ex_out, ex_in);
+    int32_t max_x = LV_MAX4(sx_out, sx_in, ex_out, ex_in);
+    int32_t min_y = LV_MIN4(sy_out, sy_in, ey_out, ey_in);
+    int32_t max_y = LV_MAX4(sy_out, sy_in, ey_out, ey_in);
 
-            area->y1 = y + ((lv_trigo_sin(end_angle_int) * rin) >> LV_TRIGO_SHIFT) - extra_area;
-            area->x1 = x + ((lv_trigo_sin(end_angle_int + 90) * rout) >> LV_TRIGO_SHIFT) - extra_area;
-        }
-        else if(start_quarter == 2) {
-            area->x1 = x + ((lv_trigo_sin(start_angle_int + 90) * rout) >> LV_TRIGO_SHIFT) - extra_area;
-            area->y2 = y + ((lv_trigo_sin(start_angle_int) * rin) >> LV_TRIGO_SHIFT) + extra_area;
-
-            area->y1 = y + ((lv_trigo_sin(end_angle_int) * rout) >> LV_TRIGO_SHIFT) - extra_area;
-            area->x2 = x + ((lv_trigo_sin(end_angle_int + 90) * rin) >> LV_TRIGO_SHIFT) + extra_area;
-        }
-        else if(start_quarter == 3) {
-            area->x1 = x + ((lv_trigo_sin(start_angle_int + 90) * rin) >> LV_TRIGO_SHIFT) - extra_area;
-            area->y1 = y + ((lv_trigo_sin(start_angle_int) * rout) >> LV_TRIGO_SHIFT) - extra_area;
-
-            area->x2 = x + ((lv_trigo_sin(end_angle_int + 90) * rout) >> LV_TRIGO_SHIFT) + extra_area;
-            area->y2 = y + ((lv_trigo_sin(end_angle_int) * rin) >> LV_TRIGO_SHIFT) + extra_area;
-        }
+    if(rounded) {
+        min_x = LV_MIN3(min_x, sx_mid - extra, ex_mid - extra);
+        max_x = LV_MAX3(max_x, sx_mid + extra, ex_mid + extra);
+        min_y = LV_MIN3(min_y, sy_mid - extra, ey_mid - extra);
+        max_y = LV_MAX3(max_y, sy_mid + extra, ey_mid + extra);
+    } else {
+        min_x -= 1;
+        max_x += 1;
+        min_y -= 1;
+        max_y += 1;
     }
-    else if(start_quarter == 0 && end_quarter == 1) {
-        area->x1 = x + ((lv_trigo_sin(end_angle_int + 90) * rout) >> LV_TRIGO_SHIFT) - extra_area;
-        area->y1 = y + ((LV_MIN(lv_trigo_sin(end_angle_int),
-                                lv_trigo_sin(start_angle_int))  * rin) >> LV_TRIGO_SHIFT) - extra_area;
-        area->x2 = x + ((lv_trigo_sin(start_angle_int + 90) * rout) >> LV_TRIGO_SHIFT) + extra_area;
-        area->y2 = y + rout + extra_area;
-    }
-    else if(start_quarter == 1 && end_quarter == 2) {
-        area->x1 = x - rout - extra_area;
-        area->y1 = y + ((lv_trigo_sin(end_angle_int) * rout) >> LV_TRIGO_SHIFT) - extra_area;
-        area->x2 = x + ((LV_MAX(lv_trigo_sin(start_angle_int + 90),
-                                lv_trigo_sin(end_angle_int + 90)) * rin) >> LV_TRIGO_SHIFT) + extra_area;
-        area->y2 = y + ((lv_trigo_sin(start_angle_int) * rout) >> LV_TRIGO_SHIFT) + extra_area;
-    }
-    else if(start_quarter == 2 && end_quarter == 3) {
-        area->x1 = x + ((lv_trigo_sin(start_angle_int + 90) * rout) >> LV_TRIGO_SHIFT) - extra_area;
-        area->y1 = y - rout - extra_area;
-        area->x2 = x + ((lv_trigo_sin(end_angle_int + 90) * rout) >> LV_TRIGO_SHIFT) + extra_area;
-        area->y2 = y + (LV_MAX(lv_trigo_sin(end_angle_int) * rin,
-                               lv_trigo_sin(start_angle_int) * rin) >> LV_TRIGO_SHIFT) + extra_area;
-    }
-    else if(start_quarter == 3 && end_quarter == 0) {
-        area->x1 = x + ((LV_MIN(lv_trigo_sin(end_angle_int + 90),
-                                lv_trigo_sin(start_angle_int + 90)) * rin) >> LV_TRIGO_SHIFT) - extra_area;
-        area->y1 = y + ((lv_trigo_sin(start_angle_int) * rout) >> LV_TRIGO_SHIFT) - extra_area;
-        area->x2 = x + rout + extra_area;
-        area->y2 = y + ((lv_trigo_sin(end_angle_int) * rout) >> LV_TRIGO_SHIFT) + extra_area;
 
+    /* Check cardinal directions */
+    if(angle_in_sweep_deg(0, s, e)) {
+        max_x = x + rout + (rounded ? 1 : 0);
     }
-    else {
-        area->x1 = x - rout;
-        area->y1 = y - rout;
-        area->x2 = x + rout;
-        area->y2 = y + rout;
+    if(angle_in_sweep_deg(90, s, e)) {
+        max_y = y + rout + (rounded ? 1 : 0);
     }
+    if(angle_in_sweep_deg(180, s, e)) {
+        min_x = x - rout - (rounded ? 1 : 0);
+    }
+    if(angle_in_sweep_deg(270, s, e)) {
+        min_y = y - rout - (rounded ? 1 : 0);
+    }
+
+    /* Clamp to outer bounding box */
+    area->x1 = LV_MAX(min_x, x - rout - extra);
+    area->y1 = LV_MAX(min_y, y - rout - extra);
+    area->x2 = LV_MIN(max_x, x + rout + extra);
+    area->y2 = LV_MIN(max_y, y + rout + extra);
 }
 
 /**********************

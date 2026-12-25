@@ -388,7 +388,9 @@ link_v11_result_t link_v11_event(const char *name, const cJSON *params)
              read_text(params, "card", id, sizeof(id), true, false);
         if (ok) orb_model_cancel_card(id);
     } else return LINK_V11_IGNORED;
-    if (!ok) orb_model_sessions_discard();
+    bool optional = !strcmp(name, "weather.state") || !strcmp(name, "nowplaying.snapshot") ||
+                    !strcmp(name, "usage.snapshot") || !strcmp(name, "prefs.update");
+    if (!ok && !optional) orb_model_sessions_discard();
     return ok ? LINK_V11_APPLIED : LINK_V11_INVALID;
 }
 

@@ -19,3 +19,5 @@ bool orb_faces_host_rim(orb_app_host_t *host, orb_nav_t *nav, orb_nav_id_t route
 
 /* Preserve the last-lit sample on sleep; admit the ancestor before wake Follow. */
 void orb_faces_host_motion(lv_obj_t *root, orb_screen_instance_t *face, bool active, bool shown, bool save);
+
+bool orb_faces_host_attach_seeded(orb_app_host_t *, lv_obj_t *, const orb_faces_snapshot_t *);

@@ -6,14 +6,94 @@ import stat
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
 from orb_agents import AgentManager, Session, StateStore
+from orb_agents.hooks import HookServer
 from orb_agents.testing import FakeAdapter
 
 from orb_hub.agents import HOOK_TOKEN_PLACEHOLDER, AgentsBridge, _load_secret, hooks_snippet, session_id
+from orb_hub.config import Config
 from orb_hub.envelope import LinkError
+from orb_hub.lifecycle import LifecycleSupervisor
+from orb_hub.server import Hub
+
+
+async def test_polling_stays_active_until_last_device_or_control_client_disconnects(short_tmp):
+    hub = Hub(Config.load(data_dir=short_tmp, log_dir=short_tmp))
+    poll_modes = asyncio.Queue()
+    hub.agents = Mock()
+    hub.agents.set_poll_active.side_effect = poll_modes.put_nowait
+    link = Mock(device_id="orb-test", pending=None)
+    hub.devlogs.note = Mock()
+    await hub._control.start()
+    writers = []
+    try:
+        async with asyncio.timeout(3):
+            _, writer = await asyncio.open_unix_connection(hub.cfg.control_socket)
+            writers.append(writer)
+            assert await poll_modes.get() is True
+            hub.link_online(link)
+            assert await poll_modes.get() is True
+            writer.close()
+            await writer.wait_closed()
+            assert await poll_modes.get() is True
+            hub.link_closed(link)
+            assert await poll_modes.get() is False
+    finally:
+        for writer in writers:
+            writer.close()
+            await writer.wait_closed()
+        await hub._control.stop()
+
+
+@pytest.mark.parametrize("disconnect", [ConnectionResetError, BrokenPipeError])
+async def test_hook_disconnect_is_not_a_worker_failure(disconnect, caplog, monkeypatch):
+    approval_started = asyncio.Event()
+    store = StateStore()
+    request_approval = store.request_approval
+
+    async def signal_approval(*args, **kwargs):
+        approval_started.set()
+        return await request_approval(*args, **kwargs)
+
+    async def drop_connection(_size):
+        await approval_started.wait()
+        raise disconnect
+
+    monkeypatch.setattr(store, "request_approval", signal_approval)
+    supervisor = LifecycleSupervisor("test-agents")
+    hooks = HookServer(store, "throwaway-hook-key-01234567890123456789", task_owner=supervisor)
+    monkeypatch.setattr(
+        hooks,
+        "_request",
+        AsyncMock(
+            return_value={
+                "session_id": "test",
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash",
+                "tool_input": {"command": "pwd"},
+            }
+        ),
+    )
+    reader = Mock(read=drop_connection)
+    writer = Mock(wait_closed=AsyncMock(side_effect=disconnect))
+    try:
+        with caplog.at_level("DEBUG", logger="orb_agents.hooks"):
+            hooks._accept(reader, writer)
+            async with asyncio.timeout(3):
+                [client] = hooks._clients
+                await client
+        assert supervisor.health()["failures"] == {}
+        assert store.pending_approvals() == []
+        assert caplog.messages == ["Hook client disconnected"]
+        writer.close.assert_called_once()
+    finally:
+        await hooks.close()
+        await supervisor.stop()
+        await store.close()
 
 
 class DeviceSessions:
@@ -205,6 +285,8 @@ async def test_loopback_http_hook_approval_waits_for_device_answer(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_event", ["SessionStart", "Notification"])
 async def test_http_hook_and_listing_merge_titles_without_replacing_device_session(tmp_path, monkeypatch, first_event):
+    # Each hook here must reconcile at once; coalescing is tested in test_manager.
+    monkeypatch.setattr("orb_agents.claude.HOOK_RECONCILE_FLOOR", 0.0)
     from orb_agents.claude import ClaudeAdapter
 
     class RecordingSessions(DeviceSessions):
@@ -223,10 +305,11 @@ async def test_http_hook_and_listing_merge_titles_without_replacing_device_sessi
 
     records = []
     store = StateStore()
-    adapter = ClaudeAdapter(store, config_dir=tmp_path / "claude")
+    adapter = ClaudeAdapter(store, config_dir=tmp_path / "claude", clock=lambda: 0)
 
-    async def capture(*args, command=None):
-        return json.dumps(records).encode() if args == ("agents", "--json") else b""
+    async def capture(*args):
+        assert args == ("agents", "--json")
+        return json.dumps(records).encode()
 
     monkeypatch.setattr(adapter, "_capture", capture)
     manager = AgentManager(store=store, adapters={"claude": adapter}, poll_interval=3600)
@@ -261,8 +344,9 @@ async def test_http_hook_and_listing_merge_titles_without_replacing_device_sessi
             assert hub.values[identity]["title"] == fallback
 
             records.append({"sessionId": "title-merge", "name": "ESP32 device detection", "cwd": cwd, "status": "busy"})
-            await manager.refresh()
-            await bridge.reconcile()
+            await hook("Notification")
+            async with asyncio.timeout(1):
+                await wait_for(hub, lambda: hub.values[identity]["title"] == "ESP32 device detection")
             named_start = len(hub.published)
             assert hub.values[identity]["title"] == "ESP32 device detection"
             await hook("SessionStart")
@@ -276,6 +360,12 @@ async def test_http_hook_and_listing_merge_titles_without_replacing_device_sessi
             assert set(hub.values) == {identity}
             assert not hub.removed
             assert all(value["title"] == "ESP32 device detection" for value in hub.published[named_start:])
+
+            records[0]["name"] = "Finished session"
+            await hook("SessionEnd")
+            async with asyncio.timeout(1):
+                await wait_for(hub, lambda: hub.values[identity]["title"] == "Finished session")
+            assert hub.values[identity]["state"] == "done"
     finally:
         await bridge.stop()
 
@@ -285,9 +375,10 @@ async def test_rollout_thread_title_and_folder_remain_separate_on_device(tmp_pat
     from orb_agents.codex import CodexAdapter
 
     rollouts = tmp_path / "rollouts"
-    rollouts.mkdir()
+    folder = rollouts / datetime.now(UTC).strftime("%Y/%m/%d")
+    folder.mkdir(parents=True)
     timestamp = datetime.now(UTC).isoformat()
-    (rollouts / "rollout-title.jsonl").write_text(
+    (folder / "rollout-title.jsonl").write_text(
         "\n".join(
             json.dumps({"timestamp": timestamp, "type": kind, "payload": payload})
             for kind, payload in [
@@ -549,9 +640,11 @@ async def test_session_start_reserves_slot_across_provider_io_and_serializes_cal
         started = await first
         assert started["id"] in sessions.sessions
         assert started["id"] in sessions._message_handlers
-        with pytest.raises(LinkError, match="busy"):
-            await second
-        assert fake.calls == 1
+        # Serialized: the second start ran only after the first finished, and then
+        # took the place of the oldest idle observed session instead of failing.
+        started_second = await second
+        assert started_second["id"] in sessions.sessions
+        assert fake.calls == 2
         assert len(sessions.sessions) == 24
         assert not sessions._session_reservations
         assert (await bridge.status())["pending_starts"] == 0
@@ -605,7 +698,7 @@ async def test_claude_usage_poller_starts_with_a_fake_binary(tmp_path, monkeypat
     binary.write_text(
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
-        "if sys.argv[1:] != ['-p', '/usage']:\n"
+        "if sys.argv[1:] != ['-p', '/usage', '--safe-mode', '--no-session-persistence']:\n"
         "    sys.exit(9)\n"
         f"sys.stdout.write(pathlib.Path({str(source)!r}).read_text())\n"
     )
@@ -632,5 +725,159 @@ async def test_claude_usage_poller_starts_with_a_fake_binary(tmp_path, monkeypat
         observation = bridge._data.usage.observations["claude"]
         assert observation.source == "usage"
         assert [window.used_percent for window in observation.windows] == [2]
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_control_message_reaches_only_owned_sessions(tmp_path):
+    store, fake, manager = setup_manager()
+    store.update(Session("codex:observed", "codex", "desktop app", "Observed", str(tmp_path)))
+    hub = DeviceSessions()
+    bridge = AgentsBridge(hub, tmp_path, hooks_port=0, poll_interval=0.01, manager=manager)
+    await bridge.start()
+    try:
+        value = await bridge.start_session("codex", str(tmp_path), "Hello")
+        receipt = await bridge.send_message(value["id"], "From the phone")
+        assert receipt["accepted"] is True
+        assert fake.messages[-1] == (value["id"], "From the phone")
+        with pytest.raises(LinkError, match="unsupported"):
+            await bridge.send_message("codex:observed", "No takeover")
+        with pytest.raises(LinkError, match="not_found"):
+            await bridge.send_message("codex:missing", "Hello")
+        for bad in ("", "   ", "x" * 8193):
+            with pytest.raises(LinkError, match="bad_request"):
+                await bridge.send_message(value["id"], bad)
+        assert isinstance(bridge.usage(), dict)
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_requested_start_replaces_oldest_idle_observed_session_when_full(tmp_path):
+    from datetime import timedelta
+
+    from orb_hub.sessions import SessionHub
+
+    store, _, manager = setup_manager()
+    start = datetime(2026, 11, 23, tzinfo=UTC)
+    for index in range(24):
+        store.update(
+            Session(
+                f"codex:observed-{index}",
+                "codex",
+                "desktop app",
+                "Observed",
+                str(tmp_path),
+                updated_at=start + timedelta(minutes=index),
+            )
+        )
+    sessions = SessionHub(tmp_path / "sessions")
+    bridge = AgentsBridge(sessions, tmp_path, hooks_port=0, manager=manager)
+    await bridge.start()
+    try:
+        assert len(sessions.sessions) == 24
+        started = await bridge.start_session("codex", str(tmp_path), "From the phone")
+        assert started["id"] in sessions.sessions
+        assert "codex:observed-0" not in sessions.sessions
+        assert len(sessions.sessions) == 24
+        await bridge.reconcile()
+        assert started["id"] in sessions.sessions
+        assert "codex:observed-0" not in sessions.sessions
+    finally:
+        await bridge.stop()
+        await sessions.close()
+
+
+@pytest.mark.asyncio
+async def test_control_clients_list_and_answer_permission_prompts(tmp_path):
+    _, fake, manager = setup_manager()
+    hub = DeviceSessions()
+    bridge = AgentsBridge(hub, tmp_path, hooks_port=0, poll_interval=0.01, manager=manager)
+    await bridge.start()
+    try:
+        value = await bridge.start_session("codex", str(tmp_path), "Prepare")
+        permission = asyncio.create_task(fake.ask_permission(value["id"], tool="Write"))
+        await wait_for(hub, lambda: bool(hub.cards))
+        [listed] = bridge.pending_approvals()
+        assert listed["session"] == value["id"]
+        assert listed["agent"] == "codex"
+        assert listed["tool"] == "Write"
+        assert listed["scope"] == "operation"
+        with pytest.raises(LinkError, match="bad_request"):
+            await bridge.answer_approval(listed["id"], "maybe")
+        assert await bridge.answer_approval(listed["id"], "allow") == {"status": "allowed"}
+        assert (await permission).decision == "allow"
+        assert bridge.pending_approvals() == []
+        with pytest.raises(LinkError, match="expired"):
+            await bridge.answer_approval(listed["id"], "deny")
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.parametrize(("error", "job_state"), [(None, "done"), ("Turn failed", "error")])
+async def test_first_turn_outcome_survives_return_to_idle(tmp_path, error, job_state):
+    class FastAdapter(FakeAdapter):
+        async def start(self, cwd, prompt, model=None):
+            session = await super().start(cwd, prompt, model)
+            self.store.turn_complete(session.id, error=error)
+            if error:
+                # A provider's subsequent idle notification can arrive
+                # before the hub gets a chance to reconcile the result.
+                self.store.update(replace(self.store.get(session.id), state="idle"))
+            return session
+
+    store = StateStore()
+    adapter = FastAdapter(store, "codex")
+    manager = AgentManager(store=store, adapters={"codex": adapter})
+    sessions = DeviceSessions()
+    bridge = AgentsBridge(sessions, tmp_path, hooks_port=0, manager=manager)
+    changed = []
+    bridge.on_job_state = lambda key, state: changed.append((key, state))
+    await bridge.start()
+    try:
+        value = await bridge.start_session("codex", str(tmp_path), "Fix the build")
+        key = value["id"]
+        assert value["state"] == "idle"
+        assert bridge.job_state(key) == job_state
+        assert (key, job_state) in changed
+        assert sessions.values[key]["state"] == "idle"
+        await sessions.messages[key]("test-orb", "Follow up")
+        assert adapter.messages[-1] == (key, "Follow up")
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_unattended_start_needs_the_owners_private_switch(tmp_path):
+    starts = []
+
+    class Adapter(FakeAdapter):
+        async def start(self, cwd, prompt, model=None, *, unattended=False):
+            starts.append(unattended)
+            return await super().start(cwd, prompt, model)
+
+    store = StateStore()
+    manager = AgentManager(store=store, adapters={"claude": Adapter(store), "codex": Adapter(store, kind="codex")})
+    bridge = AgentsBridge(DeviceSessions(), tmp_path, hooks_port=0, manager=manager)
+    await bridge.start()
+    try:
+        assert bridge.unattended_claude() is False
+        with pytest.raises(LinkError, match="switched off"):
+            await bridge.start_session("claude", str(tmp_path), "Work", unattended=True)
+        assert starts == []
+        switch = bridge.unattended_file
+        switch.write_text('{"claude": "auto"}')
+        switch.chmod(0o666)
+        assert bridge.unattended_claude() is False  # anyone could have written it
+        switch.chmod(0o600)
+        await bridge.start_session("claude", str(tmp_path), "Work", unattended=True)
+        await bridge.start_session("claude", str(tmp_path), "Ask me")
+        assert starts == [True, False]
+        with pytest.raises(LinkError):
+            await bridge.start_session("codex", str(tmp_path), "Work", unattended=True)
+        for value in ('{"claude": "bypassPermissions"}', "[]", "not json"):
+            switch.write_text(value)
+            assert bridge.unattended_claude() is False
     finally:
         await bridge.stop()

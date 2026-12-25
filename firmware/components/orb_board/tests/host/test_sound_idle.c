@@ -17,6 +17,9 @@
 #define ORB_SOUND_VOICES 2u
 #define ESP_LOGW(...) (s_logs++)
 #define pdTRUE 1
+#define pdPASS 1
+#define MALLOC_CAP_SPIRAM 1u
+#define MALLOC_CAP_8BIT 2u
 #define pdMS_TO_TICKS(ms) (ms)
 #define portMAX_DELAY UINT32_MAX
 #define ALARM 2u
@@ -56,7 +59,26 @@ static unsigned orb_sound_volume(void) { return s_volume; }
 static bool orb_sound_speech_allowed(void) { return true; }
 static bool quiet(void) { return false; }
 static void refresh_mute(void) {}
-static bool orb_sound_pcm_init(void) { return true; }
+static bool s_in_worker, s_palette_ready, s_fail_task;
+static unsigned s_palette_calls, s_palette_loads, s_task_creates;
+static void sound_task(void *context);
+static bool orb_sound_pcm_init(void)
+{
+    assert(!s_in_worker); /* The real worker must never enter the flash loader. */
+    s_palette_calls++;
+    if (!s_palette_ready) { s_palette_loads++; s_palette_ready = true; }
+    return true;
+}
+static int xTaskCreatePinnedToCoreWithCaps(void (*entry)(void *), const char *name,
+    unsigned stack, void *context, unsigned priority, void **task, int core, unsigned caps)
+{
+    assert(s_palette_ready && entry == sound_task && !strcmp(name, "orb_sound"));
+    assert(stack == 6144 && !context && priority == 5 && core == 0);
+    assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    s_task_creates++;
+    *task = (void *)1;
+    return s_fail_task ? 0 : pdPASS;
+}
 static unsigned orb_sound_pcm_bytes(void) { return 10; }
 static unsigned orb_sound_pcm_count(unsigned cue) { (void)cue; return 10; }
 static int64_t esp_timer_get_time(void) { return (int64_t)s_clock; }
@@ -247,7 +269,9 @@ static void run(unsigned scenario)
     s_opens = s_closes = s_writes = s_parks = s_notifications = s_recovery_waits = 0;
     s_suspends = s_idle_waits = s_logs = s_cue_renders = s_audible_writes = s_speech_reads = 0;
     s_clock = s_origin = s_last_work = 1000000;
+    s_in_worker = true;
     if (!setjmp(s_done)) sound_task(NULL);
+    s_in_worker = false;
     assert(s_parks >= 1 && s_suspends == s_parks);
     assert(s_idle_waits >= 1 && s_clock - s_origin >= 10000000);
     if (scenario == IDLE_NOTIFY) assert(s_idle_waits == 2 && s_clock == s_origin + 10000000);
@@ -265,7 +289,14 @@ static void run(unsigned scenario)
 }
 int main(void)
 {
+    s_fail_task = true;
+    assert(!orb_sound_init() && s_palette_loads == 1 && atomic_load(&s_started) == 0);
+    s_fail_task = false;
+    assert(orb_sound_init() && s_palette_loads == 1 && s_task_creates == 2);
+    assert(orb_sound_init() && s_palette_calls == 2 && s_task_creates == 2);
     for (unsigned scenario = IDLE; scenario <= OPEN_FAIL_ALARM; scenario++) run(scenario);
+    assert(s_palette_loads == 1 && s_palette_calls == 2);
+    puts("sound startup: load before PSRAM worker; creation retry reuses resident palette; no worker flash load");
     /* Preview shares the real producer path and its notification contract. */
     atomic_store(&s_started, 2); atomic_store(&s_output_ready, true);
     unsigned notified = s_notifications; assert(orb_sound_preview(0) && s_notifications > notified);

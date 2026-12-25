@@ -233,8 +233,12 @@ and sleeps the display, silences all cues, and skips the transition immediately 
 confirmation. Exit needs raw and filtered normalized z ≥−0.60 continuously for 300 ms;
 the hysteresis avoids chatter. Exit removes forced silence but **does not
 wake** or reveal anything by itself. Subsequent deliberate touch/PWR, newly
-armed pick-up or admitted attention can wake. Touch/PWR cannot override a still
-confirmed face-down state; turning the device over remains the physical exit.
+armed pick-up or admitted attention can wake. Touch and PWR always wake even while face-down: a contact on the covered panel
+is a deliberate grab. The waking contact/press is still consumed in full. A
+manual wake grants ten seconds to turn it over (renewed by manual activity);
+automatic pickup/attention wakes remain rejected and forced silence remains.
+If still face-down when the lease ends, it sleeps again. Turning it over removes
+the face-down suppression without waking by itself.
 
 These thresholds cannot establish real-world wake accuracy. A lift with no
 measurable acceleration or orientation change is unobservable to this detector.
@@ -334,9 +338,9 @@ playback, OTA/flash, interactive app work and display DMA inhibit system sleep.
 Voice, playback, OTA and interactive app keep-awake leases pause normal idle
 transitions and resume with a fresh idle budget when they end. DMA only denies
 CPU sleep and unfenced panel commands: it never renews the user's idle budget,
-since ordinary Face rendering must not prevent dimming forever. Face-down still
-forces privacy, silence and a dark
-panel while the work continues. An unsatisfied wake source, unsupported panel
+since ordinary Face rendering must not prevent dimming forever. Face-down
+forces silence and a dark, private panel while the work continues, except during
+the bounded manual touch/PWR grab window described above. An unsatisfied wake source, unsupported panel
 off, unacknowledged safe frame or outstanding inhibitor denies light sleep.
 The controller does not reconfigure GPIO, PMU, Wi-Fi, launchd or owner settings.
 

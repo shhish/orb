@@ -59,13 +59,44 @@ cancelled on hub restart, so ownership is never silently reclaimed.
 creates an explicitly hub-owned session. Discovered native sessions retain
 their original identity and truthful read-only/message capabilities.
 
-Voice accepts at most four 60-second recordings, serializes transcription,
-and emits link-private results for confirmation with `message.send`.
+Voice accepts at most four 60-second recordings and serializes Whisper
+transcription. Agent and Dot results are private to the source link and
+confirmed with `message.send`.
 `ORB_WHISPER_MODEL` can select a local large-v3-turbo directory; otherwise the
-Hugging Face cache is searched. Missing weights/runtime remove `voice` from
-negotiation, without initiating a download. Results are limited to 280 UTF-8
+Hugging Face cache is searched. Without cached weights and the runtime, only
+an Orb with the native room assistant can negotiate `voice`. Results are limited to 280 UTF-8
 bytes so they fit the confirmation/send contract. Cancellation suppresses
 native results; shutdown waits for already-running native code to return.
+
+With `--home`, a device that negotiates `room` can hold to talk and release to
+control lights or scenes, start a local timer, or ask Claude. The hub sends
+questions through the installed Claude CLI using its existing login. A device
+with a speech descriptor can hear assistant answers. The `--speech` flag
+enables speech for agent and Dot replies.
+
+With `--agents` also enabled, say “Ask Codex to update the Orb README” to start
+a new session and see its status on the room face. Say “Tell the Orb session
+to run the tests again” to message a running session on release. Set `projects` in
+`<hub-data>/assistant.json` to an existing absolute directory to match named
+projects. The default is the Mac user's home directory.
+
+At startup the hub reads optional room groupings from `<hub-data>/rooms.json`.
+For example, `[{"id":"living","name":"Living Room","home_rooms":["Living Room","Kitchen"],"auto":true}]`.
+The Home room names in this file are case-insensitive. See the
+[room protocol](../docs/protocol.md#room-additive-room-capability) for the defaults.
+
+On macOS 26 or later, `make speechd` builds the optional native assistant
+speech helper under `hub/native/orb-speechd/build/`. The hub warms it when
+the first compatible Orb connects. `ORB_SPEECHD` can point to another build.
+The helper uses available local Speech assets and never requests a download.
+Cached Whisper and macOS `say` remain available as fallbacks. Room and timer
+confirmations use the Orb's chime.
+
+From the repository root, run `PYTHONPATH=hub python hub/tools/assistant_bench.py`
+with the hub's Python environment. It feeds real-time PCM, uses fake Home
+writes and Claude answers, and selects the native helper when built.
+Use `--no-native` to compare Whisper and `say`, or `--live-claude` to use
+the logged-in CLI. `--repeats` and `--home-delay-ms` control the measurements.
 
 ## HomeRelay
 

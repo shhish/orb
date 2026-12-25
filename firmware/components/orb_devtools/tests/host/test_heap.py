@@ -56,7 +56,6 @@ static bool reply(const char *format, ...) {
 """
 tests = r"""
 int main(void) {
-    orb_memory_cache_set_flash_backing(888077);
     assert(orb_memory_reserve(ORB_MEMORY_GLASS, 1024));
     assert(orb_memory_reserve(ORB_MEMORY_NETWORK, 512));
     orb_devtools_heap_report(report,reply);
@@ -64,16 +63,17 @@ int main(void) {
     char *line=strstr(output,"@@ORBDEV HEAP_CACHE "); assert(line);
     assert(sscanf(line,"@@ORBDEV HEAP_CACHE used=%u budget=%u margin=%u",&used,&budget,&margin)==3);
     assert(used==orb_memory_cache_used() && budget==orb_memory_cache_budget());
-    assert(margin==orb_memory_cache_margin() && margin==768u*1024u);
+    assert(margin==orb_memory_cache_margin() && margin==32u*1024u+2u*466u*466u*2u);
     assert(strstr(output,"@@HEAP psram") && strstr(output,"free 1000000  largest  900000  min-free  800000"));
     assert(strstr(output,"@@ORBDEV HEAP_FONTS resident=1000 mapped=888077 bitmap_copy=512 loads=20 failures=0"));
     assert(strstr(output,"@@ORBDEV HEAP_PSRAM tracked=121536 heap_allocated=1000000 residual=878464"));
     output[0]=0;
-    orb_memory_cache_set_flash_backing(0);
+    assert(orb_memory_reserve(ORB_MEMORY_NAV,2u*466u*466u*2u));
     orb_devtools_heap_report(report,reply);
     line=strstr(output,"@@ORBDEV HEAP_CACHE "); assert(line);
     assert(sscanf(line,"@@ORBDEV HEAP_CACHE used=%u budget=%u margin=%u",&used,&budget,&margin)==3);
-    assert(margin==orb_memory_cache_margin() && margin==640u*1024u);
+    assert(margin==orb_memory_cache_margin() && margin==(32u+160u+512u)*1024u);
+    orb_memory_release(ORB_MEMORY_NAV,2u*466u*466u*2u);
     orb_memory_release(ORB_MEMORY_GLASS,1024);
     orb_memory_release(ORB_MEMORY_NETWORK,512);
     puts("heap receipt: actual cache policy and residual accounting passed");

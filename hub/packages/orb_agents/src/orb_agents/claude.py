@@ -11,10 +11,12 @@ import contextlib
 import json
 import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from typing import Any
 
 from .models import (
@@ -27,11 +29,21 @@ from .models import (
     summary,
     utcnow,
 )
+from .process_table import read_process_table
 from .store import StateStore, delivery_receipt
 from .tasks import spawn
 
+# Where the Orb's own voice assistant runs. It is not work anyone handed out, so
+# it is never listed.
+ASSISTANT_DIRECTORY = "orb-assistant-"
 _MAX_LINE = 2 * 1024 * 1024
 _MAX_DISCOVERY = 4 * 1024 * 1024
+_IDLE_RECONCILE_INTERVAL = 60.0
+_ACTIVE_RECONCILE_INTERVAL = 15.0
+# Hooks fire on every prompt of every session (about 20 on the Mac mini). The manager
+# reconciles the first hook at once and coalesces later ones into at most one CLI
+# spawn per this many seconds; queued hooks are deferred, never dropped.
+HOOK_RECONCILE_FLOOR = 5.0
 
 
 def _timestamp(value: object) -> datetime | None:
@@ -118,12 +130,7 @@ def parse_agent_record(
     )
 
 
-def _desktop_pids(ps_output: str) -> set[int]:
-    processes: dict[int, tuple[int, str]] = {}
-    for line in ps_output.splitlines():
-        fields = line.strip().split(None, 2)
-        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
-            processes[int(fields[0])] = (int(fields[1]), fields[2])
+def _desktop_pids(processes: Mapping[int, tuple[int, str]]) -> set[int]:
     desktop: set[int] = set()
     for pid in processes:
         cursor, visited = pid, set()
@@ -137,16 +144,30 @@ def _desktop_pids(ps_output: str) -> set[int]:
     return desktop
 
 
-def _transcript_metadata(
-    config_dir: Path, native_id: str
-) -> tuple[str, str, datetime | None]:
+def _find_transcripts(config_dir: Path, native_id: str) -> tuple[Path, ...]:
     # UUID validation prevents untrusted discovery IDs from becoming glob/path
     # syntax. Never scan or retain whole transcripts.
     try:
         uuid.UUID(native_id)
     except ValueError:
-        return "", "", None
-    candidates = list((config_dir / "projects").glob(f"*/{native_id}.jsonl"))
+        return ()
+    return tuple(
+        path
+        for path in (config_dir / "projects").glob(f"*/{native_id}.jsonl")
+        if path.is_file(follow_symlinks=False)
+    )
+
+
+def _transcript_metadata(
+    config_dir: Path,
+    native_id: str,
+    resolve: Callable[[str], tuple[Path, ...]] | None = None,
+) -> tuple[str, str, datetime | None]:
+    candidates = (
+        _find_transcripts(config_dir, native_id)
+        if resolve is None
+        else resolve(native_id)
+    )
     for path in candidates:
         try:
             stat = path.stat()
@@ -202,6 +223,12 @@ class _Question:
     identity: str
 
 
+# A session nobody is watching ends by itself: an hour after its last turn, so a build it
+# left in the background can still report, or after four hours without any output.
+UNATTENDED_IDLE = 60 * 60
+UNATTENDED_SILENT = 4 * 60 * 60
+
+
 @dataclass
 class _Owned:
     session_id: str
@@ -213,6 +240,8 @@ class _Owned:
     approvals: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     question: _Question | None = None
     closed: bool = False
+    unattended: bool = False
+    turn_over: bool = False
 
 
 class ClaudeAdapter:
@@ -231,6 +260,7 @@ class ClaudeAdapter:
         discovery_timeout: float = 10,
         write_timeout: float = 5,
         max_budget_usd: float | None = None,
+        clock: Callable[[], float] = monotonic,
         task_owner=None,
     ):
         self.task_owner = task_owner
@@ -264,10 +294,38 @@ class ClaudeAdapter:
         self.max_budget_usd = max_budget_usd
         self._owned: dict[str, _Owned] = {}
         self._observed: set[str] = set()
+        self._transcripts: dict[str, tuple[Path, ...]] = {}
+        self._transcript_lock = Lock()
+        self._clock = clock
+        self._poll_active = False
+        self._last_reconciled = float("-inf")
+        self._discovery_lock = asyncio.Lock()
+        self._discovery_error: str | None = None
+        self._listing: tuple[Session, ...] = ()
+        self._hook_sessions: set[str] = set()
         self._closed = False
 
     def bind_task_owner(self, owner):
         self.task_owner = owner
+
+    def set_poll_active(self, active: bool) -> None:
+        self._poll_active = active
+
+    def invalidate_discovery(self, session_id: str) -> None:
+        self._hook_sessions.add(session_id)
+
+    def _transcript_paths(self, native_id: str) -> tuple[Path, ...]:
+        # Metadata discovery and the hub's progress reader run in separate
+        # filesystem workers. Share successful lookups between them.
+        with self._transcript_lock:
+            cached = self._transcripts.get(native_id)
+            if cached and all(path.is_file(follow_symlinks=False) for path in cached):
+                return cached
+            self._transcripts.pop(native_id, None)
+            paths = _find_transcripts(self.config_dir, native_id)
+            if paths:
+                self._transcripts[native_id] = paths
+            return paths
 
     def transcript_sources(self, sessions: list[Session]) -> list[TranscriptSource]:
         """Select admitted Claude transcripts without exposing config layout."""
@@ -276,13 +334,8 @@ class ClaudeAdapter:
             if session.kind != "claude":
                 continue
             native = session.id.removeprefix("claude:")
-            try:
-                uuid.UUID(native)
-            except ValueError:
-                continue
-            for path in (self.config_dir / "projects").glob(f"*/{native}.jsonl"):
-                if not path.is_symlink():
-                    result.append(TranscriptSource(path, "claude", session.id))
+            for path in self._transcript_paths(native):
+                result.append(TranscriptSource(path, "claude", session.id))
         return result
 
     def owns(self, session_id: str) -> bool:
@@ -304,12 +357,16 @@ class ClaudeAdapter:
     def _environment(self) -> dict[str, str]:
         result = dict(os.environ if self.env is None else self.env)
         result.pop("CLAUDECODE", None)
-        result["CLAUDE_CONFIG_DIR"] = str(self.config_dir)
+        # Claude keys its saved sign-in by config directory whenever CLAUDE_CONFIG_DIR
+        # is set, even to the default: setting it to ~/.claude reads a sign-in that
+        # does not exist ("Not logged in"). Only a non-default directory is passed.
+        if self.config_dir.expanduser() != Path.home() / ".claude":
+            result["CLAUDE_CONFIG_DIR"] = str(self.config_dir)
         return result
 
-    async def _capture(self, *args: str, command: Sequence[str] | None = None) -> bytes:
+    async def _capture(self, *args: str) -> bytes:
         process = await asyncio.create_subprocess_exec(
-            *(command or self.command),
+            *self.command,
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -339,9 +396,32 @@ class ClaudeAdapter:
                 process.kill()
                 await process.wait()
 
-    async def refresh(self) -> None:
-        if self._closed:
-            raise SessionUnavailable("Claude adapter is closed")
+    async def refresh(self) -> tuple[Session, ...]:
+        async with self._discovery_lock:
+            if self._closed:
+                raise SessionUnavailable("Claude adapter is closed")
+            now = self._clock()
+            interval = (
+                _ACTIVE_RECONCILE_INTERVAL
+                if self._poll_active
+                else _IDLE_RECONCILE_INTERVAL
+            )
+            if not self._hook_sessions and now - self._last_reconciled < interval:
+                if self._discovery_error is not None:
+                    raise AgentError("discovery_failed", self._discovery_error)
+                return self._listing
+            self._last_reconciled = now
+            # Keep arrivals during I/O for the next pass.
+            hooked, self._hook_sessions = self._hook_sessions, set()
+            try:
+                self._listing = await self._reconcile(hooked)
+            except AgentError as exc:
+                self._discovery_error = str(exc)
+                raise
+            self._discovery_error = None
+            return self._listing
+
+    async def _reconcile(self, hooked: set[str]) -> tuple[Session, ...]:
         try:
             payload = json.loads(await self._capture("agents", "--json"))
         except (OSError, ValueError, TimeoutError, RecursionError) as exc:
@@ -354,16 +434,15 @@ class ClaudeAdapter:
                 "discovery_failed", "Claude agents output must be a JSON array"
             )
         try:
-            desktop = _desktop_pids(
-                (
-                    await self._capture("-A", "-o", "pid=,ppid=,comm=", command=["ps"])
-                ).decode(errors="replace")
-            )
-        except (OSError, AgentError, TimeoutError):
+            desktop = _desktop_pids(await asyncio.to_thread(read_process_table))
+        except OSError:
             desktop = set()
         seen: set[str] = set()
+        listing = []
         for record in payload:
             if not isinstance(record, dict):
+                continue
+            if Path(str(record.get("cwd") or "")).name.startswith(ASSISTANT_DIRECTORY):
                 continue
             native_id = (
                 record.get("sessionId") or record.get("session_id") or record.get("id")
@@ -373,12 +452,17 @@ class ClaudeAdapter:
                 previous = self.store.get(session_id)
                 title = _agent_title(record)
                 if previous and title:
-                    self.store.update(
+                    previous = self.store.update(
                         replace(previous, title=title, title_source="name")
                     )
+                if previous:
+                    listing.append(previous)
                 continue
             title, text, timestamp = await asyncio.to_thread(
-                _transcript_metadata, self.config_dir, str(native_id)
+                _transcript_metadata,
+                self.config_dir,
+                str(native_id),
+                self._transcript_paths,
             )
             # Hooks may arrive while transcript I/O yields. Merge with the
             # current record, so a partial listing cannot erase a new title.
@@ -388,6 +472,17 @@ class ClaudeAdapter:
             session = parse_agent_record(record, origin=origin, previous=previous)
             if session is None:
                 continue
+            if previous and (session_id in hooked or session_id in self._hook_sessions):
+                # Hooks publish state immediately. A listing can still reflect
+                # the preceding state even after the hook has arrived.
+                updated_at = _timestamp(record.get("updatedAt"))
+                if updated_at is None or updated_at <= previous.updated_at:
+                    session = replace(
+                        session,
+                        state=previous.state,
+                        waiting_for=previous.waiting_for,
+                        updated_at=previous.updated_at,
+                    )
             if title and (not session.title or session.title_source == "hook"):
                 session = replace(session, title=title, title_source="prompt")
             if text:
@@ -402,11 +497,14 @@ class ClaudeAdapter:
                 previous.title,
             ):
                 session = replace(session, updated_at=utcnow())
-            self.store.update(session)
+            listing.append(self.store.update(session))
             seen.add(session.id)
         for disappeared in self._observed - seen:
             previous = self.store.get(disappeared)
             if previous:
+                if disappeared in hooked or disappeared in self._hook_sessions:
+                    seen.add(disappeared)
+                    continue
                 self.store.resolve_session(disappeared, "session_disappeared")
                 self.store.update(
                     replace(
@@ -414,8 +512,22 @@ class ClaudeAdapter:
                     )
                 )
         self._observed = seen
+        return tuple(listing)
 
-    async def start(self, cwd: str, prompt: str, model: str | None = None) -> Session:
+    async def start(
+        self,
+        cwd: str,
+        prompt: str,
+        model: str | None = None,
+        *,
+        unattended: bool = False,
+    ) -> Session:
+        """Start a session the hub owns.
+
+        ``unattended`` is for work with nobody there to answer: auto mode, whose safety
+        check decides instead of a person, and the owner's own settings, hooks, MCP servers
+        and repo rules. Whatever that check would still ask about is refused at once.
+        """
         if self._closed:
             raise SessionUnavailable("Claude adapter is closed")
         directory = await asyncio.to_thread(
@@ -437,9 +549,9 @@ class ClaudeAdapter:
             "--verbose",
             "--include-partial-messages",
             "--permission-mode",
-            "manual",
+            "auto" if unattended else "manual",
             "--permission-prompts",
-            "none" if self.permission_transport == "hooks" else "host",
+            "none" if unattended or self.permission_transport == "hooks" else "host",
             "--session-id",
             native_id,
         ]
@@ -448,7 +560,9 @@ class ClaudeAdapter:
         # Controlled sessions don't silently inherit user/project hooks, MCPs,
         # or permission bypass settings. Explicit settings may opt into hooks.
         command.extend(
-            [
+            ["--setting-sources", "user,project"]
+            if unattended
+            else [
                 "--settings",
                 self.settings or "{}",
                 "--setting-sources",
@@ -472,7 +586,12 @@ class ClaudeAdapter:
             raise AgentError(
                 "start_failed", f"Claude could not start ({type(exc).__name__})"
             ) from exc
-        owned = _Owned(session_id, process, asyncio.get_running_loop().create_future())
+        owned = _Owned(
+            session_id,
+            process,
+            asyncio.get_running_loop().create_future(),
+            unattended=unattended,
+        )
         # close() can run while subprocess creation yields. Never publish or
         # send to a child created after shutdown; terminate and reap it first.
         if self._closed:
@@ -654,12 +773,32 @@ class ClaudeAdapter:
     async def _read(self, owned: _Owned) -> None:
         assert owned.process.stdout is not None
         try:
-            while line := await owned.process.stdout.readline():
+            while True:
+                limit = None
+                if owned.unattended:
+                    limit = UNATTENDED_IDLE if owned.turn_over else UNATTENDED_SILENT
+                try:
+                    async with asyncio.timeout(limit):
+                        line = await owned.process.stdout.readline()
+                except TimeoutError:
+                    if session := self.store.get(owned.session_id):
+                        self.store.update(
+                            replace(
+                                session,
+                                state="done",
+                                waiting_for=None,
+                                updated_at=utcnow(),
+                            )
+                        )
+                    return  # the cleanup below ends the process
+                if not line:
+                    break
                 if not line.strip() or not line.lstrip().startswith(b"{"):
                     continue
                 message = json.loads(line)
                 if not isinstance(message, dict):
                     continue
+                owned.turn_over = message.get("type") == "result"
                 await self._handle(owned, message)
             code = await owned.process.wait()
             if not owned.closed:

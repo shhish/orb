@@ -25,6 +25,7 @@ from orb_hub.clock_preferences import local_hour24
 from orb_hub.crash import crash_note
 from orb_hub.envelope import Envelope, EnvelopeError, LinkError
 from orb_hub.lifecycle import LifecycleSupervisor
+from orb_hub.link_interest import Interest, allowed
 from orb_hub.link_ports import LinkServices
 from orb_hub.link_power import PowerDelivery
 from orb_hub.pairing import PendingPair, compute_sas
@@ -83,6 +84,7 @@ class Link:
         self.device_id: str | None = None
         self.caps: set[str] = set()
         self.power = PowerDelivery(self, self._send)
+        self.interest = Interest(self)
         self.pending: PendingPair | None = None
         self._begin: PairBegin | None = None
         self._next_id = 1
@@ -152,11 +154,15 @@ class Link:
                 self.services.home.unsubscribe(self)
             if self.services.nowplaying:
                 self.services.nowplaying.unsubscribe(self)
+            if self.services.agenda:
+                self.services.agenda.unsubscribe(self)
             self.services.sessions.unsubscribe(self)
+            await self.services.voice.disconnect(self)
+            if assistant := self.services.assistant:
+                await assistant.disconnect(self)
             await self.lifecycle.stop()
             self._speaking_task = None
             await self.speech.close()
-            await self.services.voice.disconnect(self)
             for future in self._waiting.values():
                 if not future.done():
                     future.set_exception(LinkError(envelope.TIMEOUT, "the device disconnected"))
@@ -312,6 +318,10 @@ class Link:
                     if self.caps and len(text.encode()) > models.MAX_EXTENSION_MESSAGE:
                         raise ValueError("extension message exceeds 4096 bytes")
                     await self.ws.send_str(text)
+                    events = obj["p"]["events"] if obj.get("m") == "power.batch" else [obj]
+                    for event in events:
+                        if event.get("m") == "sessions.snapshot":
+                            self.interest.snapshot_open = event["p"]["more"]
                     if self.power.replay_cards:
                         self.power.replay_cards = False
                         # Snapshot commit clears firmware cards. Queue current
@@ -436,6 +446,7 @@ class Link:
         if (
             "cards" in caps
             or "power_hint" in caps
+            or "interest_v1" in caps
             or "usage" in caps
             or "devtools" in caps
             or "weather" in caps
@@ -446,6 +457,9 @@ class Link:
             await self._send(envelope.failure(env.id, "too_large", "hello exceeds 4096 bytes"))
             await self.close(WSCloseCode.MESSAGE_TOO_BIG, "hello too large")
             return
+        if "interest_v1" in caps:
+            self.caps.add("interest_v1")
+        self.interest.configure(p.get("interest"), replay=False)
         if "power_hint" in caps:
             self.caps.add("power_hint")
         if not self.power.configure(p):
@@ -454,17 +468,31 @@ class Link:
             return
         if "cards" in caps:
             self.caps.add("cards")
-            if "voice" in caps and self.services.voice.available:
-                self.caps.add("voice")
         if "home" in caps and self.services.home:
             self.caps.add("home")
+            if "room" in caps and getattr(self.services.home, "room_service", None):
+                self.caps.add("room")
+        if (
+            "cards" in self.caps
+            and "voice" in caps
+            and (self.services.voice.available or ("room" in self.caps and self.services.voice.assistant_available))
+        ):
+            self.caps.add("voice")
+            if "room" in self.caps:
+                self.services.voice.warm_assistant()
+        if "say" in caps and "voice" in self.caps and self.services.todos and self.services.agenda:
+            self.caps.add("say")
         if "usage" in caps:
             self.caps.add("usage")
         if "weather" in caps and self.services.weather:
             self.caps.add("weather")
         if "devtools" in caps and device.channel == "dev":
             self.caps.add("devtools")
-        if "speech" in caps and self.services.speech and self.services.speech.available:
+        assistant = self.services.assistant
+        if "speech" in caps and (
+            (self.services.speech and self.services.speech.available)
+            or (assistant and "room" in self.caps and assistant.speech_available)
+        ):
             self.caps.add("speech")
         if "nowplaying" in caps and self.services.nowplaying and self.services.nowplaying.available:
             self.caps.add("nowplaying")
@@ -512,10 +540,14 @@ class Link:
             self.services.sessions.subscribe_usage(self)
         if "home" in self.caps:
             await self.services.home.subscribe(self)
+        if assistant and "room" in self.caps and (job := assistant.recent_job(device_id)):
+            await self.services.sessions.emit(self, "assistant.job", job)
         if "nowplaying" in self.caps:
             await self.services.nowplaying.subscribe(self)
         if "weather" in self.caps:
             self.services.weather.subscribe(self)
+        if "say" in self.caps:
+            await self.services.agenda.subscribe(self)
         if prefs is not None and (current := self.services.sessions.get_prefs(device_id)) != prefs:
             # A preference refresh can win while hello waits for transport,
             # before this link has joined the shared delivery worker.
@@ -559,6 +591,20 @@ class Link:
                 if "home" not in self.caps or not self.services.home:
                     raise LinkError("unsupported", "Home capability was not negotiated")
                 reply = envelope.success(env.id, await self.services.home.request(self.device_id, env.m, env.p))
+            except LinkError as exc:
+                reply = envelope.failure(env.id, exc.code, exc.msg)
+        elif env.m in ("room.pick", "room.moved"):
+            try:
+                if "room" not in self.caps:
+                    raise LinkError("unsupported", "Room capability was not negotiated")
+                reply = envelope.success(env.id, await self.services.home.room_request(self.device_id, env.m, env.p))
+            except LinkError as exc:
+                reply = envelope.failure(env.id, exc.code, exc.msg)
+        elif env.m == "assistant.todo":
+            try:
+                if "say" not in self.caps:
+                    raise LinkError("unsupported", "Say capability was not negotiated")
+                reply = envelope.success(env.id, self.services.todos.request(self.device_id, env.p))
             except LinkError as exc:
                 reply = envelope.failure(env.id, exc.code, exc.msg)
         elif env.m in ("nowplaying.snapshot", "nowplaying.control"):
@@ -609,6 +655,8 @@ class Link:
         if method == "message.send":
             if params.get("target") == "time":
                 raise LinkError("bad_request", "Time reminders are saved locally on Orb")
+            if params.get("target") == "assistant":
+                raise LinkError("bad_request", "Assistant voice is routed on release")
             if "stream" in params:
                 if "voice" not in self.caps:
                     raise LinkError("unsupported", "voice was not negotiated")
@@ -629,16 +677,32 @@ class Link:
                 self.services.voice.consume(self, params["stream"])
             return result
         if method == "voice.begin":
-            if params.get("target") != "time":
-                self.services.sessions.check_target(params.get("target"), self.device_id)
+            target = params.get("target")
+            assistant = self.services.assistant
+            if target == "assistant":
+                if "room" not in self.caps or assistant is None:
+                    raise LinkError("unsupported", "Room capability was not negotiated")
+            elif target != "time":
+                self.services.sessions.check_target(target, self.device_id)
+            if assistant:
+                await assistant.cancel(self)
             await self.stop_speech("interrupted")
+            self._speech_source = self._speech_target = None
             # Recording and review grant no permission to speak a reply. Only
             # the explicit, matching message.send above arms the next answer.
             self._pending_voice_target = None
+            if target == "assistant":
+
+                def route(stream, text, timing):
+                    assistant.start(self, stream, text, timing)
+
+                return await self.services.voice.begin(self, params, self.notify, on_transcript=route)
             return await self.services.voice.begin(self, params, self._voice_event)
         if method == "voice.end":
             return await self.services.voice.end(self, params)
         result = await self.services.voice.cancel(self, params)
+        if assistant := self.services.assistant:
+            await assistant.cancel(self, params["stream"])
         self._pending_voice_target = None
         await self.stop_speech("stop")
         self.services.sessions.discard_voice_result(self, params["stream"])
@@ -666,7 +730,10 @@ class Link:
                 self._speaking_task.cancel()
                 self._speaking_task = None
             return
-        if env.m == "state.report":
+        if env.m == "interest.set":
+            self.interest.configure(p)
+        elif env.m == "state.report":
+            self.interest.configure(p.get("interest"))
             self.power.configure(p)
             self.services.store.record_state(self.device_id, p)
             self._record_crash(p)
@@ -683,7 +750,10 @@ class Link:
     def _record_crash(self, report: dict) -> None:
         note = crash_note(report.get("crash"))
         if note:
-            self.services.devlogs.note(self.device_id, note)
+            try:
+                self.services.devlogs.note(self.device_id, note)
+            except OSError:
+                log.exception("link %s: crash receipt not recorded", self.label)
 
     def _record_battery(self, report: dict) -> None:
         """A battery-log failure is a log line, never a link failure."""
@@ -838,16 +908,17 @@ class Link:
         ):
             raise LinkError("expired", "Speech session is no longer available")
 
-    async def _speech_audio(self, stream: int, frame: bytes) -> None:
+    async def _speech_audio(self, stream: int, frame: bytes) -> bool:
         async with asyncio.timeout(self.services.cfg.request_timeout):
             async with self._send_lock:
                 if self.state != "online" or stream != self.speech.stream:
-                    return
+                    return False
                 self._check_speech_target()
                 await self.ws.send_bytes(frame)
+                return True
 
     async def notify(self, name: str, params: dict) -> None:
-        if self.state == "online":
+        if self.state == "online" and allowed(self, name, params):
             if self.power.defer(name, params):
                 return
             if not self.power.background:

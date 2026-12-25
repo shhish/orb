@@ -5,8 +5,62 @@
 #include "platform.h"
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <time.h>
 #include "orb_fonts_private.h"
 #include "orb_assets.h"
+#include "orb_memory.h"
+#include "nvs.h"
+#include "esp_app_desc.h"
+
+/* Optional file-backed NVS adapter for boot timing across fresh processes.
+ * Fault-injected commit/erase and reboot coverage lives in test_assets_port. */
+const esp_app_desc_t *esp_app_get_description(void) { static esp_app_desc_t app; return &app; }
+static uint8_t s_stamp_pending[512];
+static size_t s_stamp_size;
+static bool s_stamp_dirty, s_stamp_erase;
+esp_err_t nvs_open(const char *name, int mode, nvs_handle_t *h)
+{
+    (void)mode; assert(!strcmp(name, "orb_assets"));
+    *h = 1;
+    return getenv("ORB_ASSETS_STAMP_FILE") ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *dst, size_t *bytes)
+{
+    assert(h == 1 && !strcmp(key, "verified"));
+    FILE *file = fopen(getenv("ORB_ASSETS_STAMP_FILE"), "rb");
+    if (!file) return ESP_ERR_NOT_FOUND;
+    size_t size = fread(dst, 1, *bytes, file);
+    bool complete = fgetc(file) == EOF;
+    fclose(file);
+    *bytes = size;
+    return complete ? ESP_OK : ESP_ERR_INVALID_SIZE;
+}
+esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *src, size_t bytes)
+{
+    assert(h == 1 && !strcmp(key, "verified") && bytes <= sizeof(s_stamp_pending));
+    memcpy(s_stamp_pending, src, bytes); s_stamp_size = bytes;
+    s_stamp_dirty = true; s_stamp_erase = false;
+    return ESP_OK;
+}
+esp_err_t nvs_erase_key(nvs_handle_t h, const char *key)
+{
+    assert(h == 1 && !strcmp(key, "verified"));
+    s_stamp_dirty = s_stamp_erase = true;
+    return ESP_OK;
+}
+esp_err_t nvs_commit(nvs_handle_t h)
+{
+    assert(h == 1);
+    if (!s_stamp_dirty) return ESP_OK;
+    s_stamp_dirty = false;
+    const char *path = getenv("ORB_ASSETS_STAMP_FILE");
+    if (s_stamp_erase) { (void)remove(path); return ESP_OK; }
+    FILE *file = fopen(path, "wb");
+    if (!file) return ESP_FAIL;
+    bool ok = fwrite(s_stamp_pending, 1, s_stamp_size, file) == s_stamp_size;
+    return fclose(file) == 0 && ok ? ESP_OK : ESP_FAIL;
+}
+void nvs_close(nvs_handle_t h) { assert(h == 1); }
 
 static uint8_t *s_flash;
 static const size_t s_flash_size = 32u * 1024u * 1024u;
@@ -174,7 +228,7 @@ void vTaskDelete(void *handle) { assert(!handle); }
 int xTaskCreateWithCaps(void (*fn)(void *), const char *name, unsigned stack, void *arg,
                         unsigned priority, TaskHandle_t *handle, unsigned caps)
 {
-    assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    assert(caps == (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     *handle = (void *)1;
     return xTaskCreate(fn, name, stack, arg, priority, NULL);
 }
@@ -182,6 +236,23 @@ void vTaskSuspend(void *handle) { assert(!handle); }
 void vTaskDeleteWithCaps(TaskHandle_t handle) { assert(handle == (void *)1); }
 void *heap_caps_malloc(size_t len, unsigned caps) { assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)); return malloc(len); }
 void heap_caps_free(void *ptr) { free(ptr); }
+/* The RSA harness does not load sound. Real owner accounting is exercised by
+ * the assets port suite, linked against orb_memory.c. */
+void *orb_memory_alloc(orb_memory_owner_t owner, size_t bytes)
+{ assert(owner == ORB_MEMORY_SOUND); return malloc(bytes); }
+void orb_memory_free(void *pointer) { free(pointer); }
+size_t heap_caps_get_free_size(unsigned caps) { (void)caps; return 1024 * 1024; }
+size_t heap_caps_get_largest_free_block(unsigned caps) { return heap_caps_get_free_size(caps); }
+size_t heap_caps_get_minimum_free_size(unsigned caps) { return heap_caps_get_free_size(caps); }
+void *orb_fonts_port_alloc(size_t bytes) { return malloc(bytes); }
+void orb_fonts_port_free(void *pointer) { free(pointer); }
+esp_err_t esp_partition_mmap(const esp_partition_t *part, size_t offset, size_t size,
+                            int flags, const void **data, esp_partition_mmap_handle_t *handle)
+{
+    (void)part; (void)offset; (void)size; (void)flags; (void)data; (void)handle;
+    return ESP_FAIL; /* This regression tests reads/signatures, not live font leases. */
+}
+void esp_partition_munmap(esp_partition_mmap_handle_t handle) { (void)handle; assert(false); }
 
 static size_t load(const char *path, uint32_t address, size_t limit)
 {
@@ -196,7 +267,7 @@ static size_t load(const char *path, uint32_t address, size_t limit)
 }
 int main(int argc, char **argv)
 {
-    if (argc < 3 || argc > 4) { fprintf(stderr, "usage: verify_artifacts app.signed.bin assets.signed.bin [legacy|app]\n"); return 2; }
+    if (argc < 3 || argc > 4) { fprintf(stderr, "usage: verify_artifacts app.signed.bin assets.signed.bin [legacy|app|boot]\n"); return 2; }
     s_flash = malloc(s_flash_size);
     assert(s_flash);
     memset(s_flash, 255, s_flash_size);
@@ -204,7 +275,14 @@ int main(int argc, char **argv)
     size_t len = load(argv[2], s_assets.address, s_assets.size);
     orb_assets_info_t info;
     esp_err_t result;
-    if (argc == 4 && strcmp(argv[3], "app") == 0) {
+    if (argc == 4 && strcmp(argv[3], "boot") == 0) {
+        struct timespec start, finish;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        result = orb_assets_init();
+        clock_gettime(CLOCK_MONOTONIC, &finish);
+        double ms = (finish.tv_sec - start.tv_sec) * 1000.0 + (finish.tv_nsec - start.tv_nsec) / 1000000.0;
+        printf("host boot assets: %.3f ms (memory-backed flash, OpenSSL RSA/SHA)\n", ms);
+    } else if (argc == 4 && strcmp(argv[3], "app") == 0) {
         result = esp_secure_boot_verify_signature(s_app.address, app_len - 4096);
     } else if (argc == 4) {
         result = esp_secure_boot_verify_signature(s_assets.address, orb_assets_rd32(s_flash + s_assets.address + 20));

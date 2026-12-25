@@ -112,6 +112,8 @@ static void failures(void)
     }
     initialize(); s_fail_all = true;
     assert(qmi8658_configure(false, false) != ESP_OK && qmi8658_mode() == ORB_IMU_MODE_UNKNOWN);
+    orb_motion_sample_t missing;
+    assert(qmi8658_motion(&missing) == ESP_ERR_INVALID_STATE);
     unsigned n = s_operations;
     assert(qmi8658_configure(false, false) != ESP_OK && s_operations == n);
     s_fail_all = false; s_now += 1000000;

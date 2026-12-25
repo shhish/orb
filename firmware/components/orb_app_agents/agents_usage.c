@@ -170,45 +170,59 @@ void agents_usage_update(agents_state_t *w)
     agents_usage_page(w);
 }
 
-void agents_usage(agents_state_t *w)
+bool agents_usage_step(agents_state_t *w)
 {
-    agents_chrome_clear(w);
-    /* The arc helper's size is 2*radius+width: outer radii 223/197, an
-     * exact 10px bezel inset and 16px clear gap between the two tracks. */
-    w->usage_rings[0] = orb_kit_ring_create(w->page, 218, 10, ORB_KIT_CLAUDE);
-    w->usage_rings[1] = orb_kit_ring_create(w->page, 194, 6, ORB_KIT_CLAUDE);
-    orb_kit_ring_set_formatter(w->usage_rings[0], percent_value, NULL);
-    orb_kit_ring_set_formatter(w->usage_rings[1], weekly_value, NULL);
-
-    w->meter = orb_kit_page_dots_create(w->page, 2);
-    /* HIG §§1/7: both full-size centre pages are retained. Crown and vertical
-     * paging switch visibility and rebind the two retained rings, never rebuild them. */
-    for (unsigned p = 0; p < 2; p++) {
-        lv_obj_t *page = agents_plain(w->page); w->usage_pages[p] = page;
-        lv_obj_set_size(page, 466, 466);
-        w->usage_providers[p] = usage_line(page, ORB_TEXT_HEADLINE, ORB_TEXT_EMPHASIZED,
-            agents_colour(p));
-        lv_label_set_text_static(w->usage_providers[p], agents_provider(p));
-        w->usage_values[p] = usage_line(page, ORB_TEXT_TITLE1, ORB_TEXT_REGULAR | ORB_TEXT_TABULAR, ORB_LABEL);
-        w->usage_resets[p] = usage_line(page, ORB_TEXT_FOOTNOTE2, ORB_TEXT_TABULAR, ORB_KIT_SECONDARY);
-        for (unsigned i = 0; i < 3; i++)
-            w->usage_weeks[p][i] = usage_line(page, ORB_TEXT_FOOTNOTE2, ORB_TEXT_TABULAR, ORB_KIT_SECONDARY);
-        for (unsigned i = 0; i < 2; i++) {
-            lv_obj_t *mark = agents_plain(page); w->usage_marks[p][i] = mark;
+    unsigned phase = w->build_phase++;
+    ORB_ADMISSION_UNIT(w->surface, "agents.usage.step");
+    if (!phase) {
+        agents_chrome_clear(w);
+        /* Preserve both full-size provider pages and the original ring order. */
+        w->usage_rings[0] = orb_kit_ring_create(w->page, 218, 10, ORB_KIT_CLAUDE);
+        w->usage_rings[1] = orb_kit_ring_create(w->page, 194, 6, ORB_KIT_CLAUDE);
+        orb_kit_ring_set_formatter(w->usage_rings[0], percent_value, NULL);
+        orb_kit_ring_set_formatter(w->usage_rings[1], weekly_value, NULL);
+    } else if (phase == 1) w->meter = orb_kit_page_dots_create(w->page, 2);
+    else if (phase < 8) {
+        unsigned p = (phase - 2) / 3, part = (phase - 2) % 3;
+        lv_obj_t *page = w->usage_pages[p];
+        if (!part) {
+            page = w->usage_pages[p] = agents_plain(w->page);
+            lv_obj_set_size(page, 466, 466);
+            w->usage_providers[p] = usage_line(page, ORB_TEXT_HEADLINE, ORB_TEXT_EMPHASIZED, agents_colour(p));
+            lv_label_set_text_static(w->usage_providers[p], agents_provider(p));
+            w->usage_values[p] = usage_line(page, ORB_TEXT_TITLE1, ORB_TEXT_REGULAR | ORB_TEXT_TABULAR, ORB_LABEL);
+        } else if (part == 1) {
+            w->usage_resets[p] = usage_line(page, ORB_TEXT_FOOTNOTE2, ORB_TEXT_TABULAR, ORB_KIT_SECONDARY);
+            for (unsigned i = 0; i < 3; i++)
+                w->usage_weeks[p][i] = usage_line(page, ORB_TEXT_FOOTNOTE2, ORB_TEXT_TABULAR, ORB_KIT_SECONDARY);
+        } else for (unsigned i = 0; i < 2; i++) {
+            lv_obj_t *mark = w->usage_marks[p][i] = agents_plain(page);
             lv_obj_set_size(mark, 16, i ? 6 : 10);
             lv_obj_set_style_radius(mark, LV_RADIUS_CIRCLE, 0);
             lv_obj_set_style_bg_color(mark, agents_colour(p), 0);
             lv_obj_set_style_bg_opa(mark, LV_OPA_COVER, 0);
         }
+    } else if (phase == 8) {
+        w->usage_footer = usage_line(w->page, ORB_TEXT_FOOTNOTE2, ORB_TEXT_EMPHASIZED, ORB_KIT_SECONDARY);
+        usage_line_place(w->usage_footer, orb_fonts_content_size() == ORB_CONTENT_SIZE_AX3 ? 352 : 336);
+    } else if (phase < 11) {
+        unsigned p = phase - 9;
+        orb_usage_page_t page;
+        orb_usage_page(&w->model->usage, p, agents_ready(w), orb_fonts_content_size() == ORB_CONTENT_SIZE_AX3, &page);
+        usage_layout(w, p, page.main != NULL, page.value, page.reset, page.weekly, page.week_reset, page.credits);
+    } else {
+        agents_usage_page(w);
+        orb_usage_page_t page;
+        orb_usage_page(&w->model->usage, w->page_index, agents_ready(w), false, &page);
+        if (page.main) orb_kit_ring_set_arrival(w->usage_rings[0], (int)lrint(page.main->used_percent));
+        if (page.week_ring) orb_kit_ring_set_arrival(w->usage_rings[1], (int)lrint(page.week_ring->used_percent));
+        return true;
     }
-    /* The working count is also inside the inner track, rather than crossing
-     * either ring at six o'clock. Its box obeys the same 16px chord clearance. */
-    w->usage_footer = usage_line(w->page, ORB_TEXT_FOOTNOTE2, ORB_TEXT_EMPHASIZED, ORB_KIT_SECONDARY);
-    usage_line_place(w->usage_footer, orb_fonts_content_size() == ORB_CONTENT_SIZE_AX3 ? 352 : 336);
-    agents_usage_update(w);
-    orb_usage_page_t page;
-    orb_usage_page(&w->model->usage, w->page_index, agents_ready(w), false, &page);
-    if (page.main) orb_kit_ring_set_arrival(w->usage_rings[0], (int)lrint(page.main->used_percent));
-    if (page.week_ring) orb_kit_ring_set_arrival(w->usage_rings[1], (int)lrint(page.week_ring->used_percent));
+    return false;
 }
 
+void agents_usage(agents_state_t *w)
+{
+    w->build_phase = 0;
+    while (!agents_usage_step(w)) {}
+}

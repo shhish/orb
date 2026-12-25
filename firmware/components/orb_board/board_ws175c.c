@@ -20,7 +20,7 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_timer.h"
-#include "esp_lcd_touch_cst9217.h"
+#include "orb_touch_cst9217.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
 #include "freertos/FreeRTOS.h"
@@ -164,10 +164,18 @@ static void IRAM_ATTR lcd_post_cb(spi_transaction_t *t)
 static esp_err_t lcd_drain(void)
 {
     esp_err_t first = ESP_OK;
+    int64_t deadline = esp_timer_get_time() + 3000000;
     while (s_inflight > 0) {
         spi_transaction_t *t = NULL;
-        esp_err_t err = spi_device_get_trans_result(s_lcd, &t, portMAX_DELAY);
-        if (err == ESP_ERR_TIMEOUT) continue; /* Still owned by SPI; never recycle it. */
+        int64_t remaining = deadline - esp_timer_get_time();
+        esp_err_t err = remaining <= 0 ? ESP_ERR_TIMEOUT :
+            spi_device_get_trans_result(s_lcd, &t, pdMS_TO_TICKS((remaining + 999) / 1000));
+        if (err == ESP_ERR_TIMEOUT) {
+            /* Still owned by SPI: park without recycling descriptors or pixels.
+             * The independent supervisor records the fault and panics. */
+            extern _Noreturn void orb_watchdog_display_fault(void);
+            orb_watchdog_display_fault();
+        }
         /* DMA underflow returns INVALID_STATE AND a completed transaction.
          * An invalid driver handle/result is a fatal invariant, not permission
          * to release a buffer that hardware may still be reading. */
@@ -412,10 +420,8 @@ void orb_board_panel_brightness(int pct)
 
 esp_err_t orb_board_touch_new(esp_lcd_touch_handle_t *tp, void (*on_report)(void *arg), void *arg)
 {
-    esp_lcd_panel_io_handle_t io;
-    esp_lcd_panel_io_i2c_config_t io_cfg = ESP_LCD_TOUCH_IO_I2C_CST9217_CONFIG();
-    io_cfg.scl_speed_hz = I2C_HZ;
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(s_i2c, &io_cfg, &io), TAG, "touch io");
+    /* Direct I2C uses one finite deadline; no panel-IO infinite wait. The
+     * local component owns reset/backoff, never the sampling caller. */
     /* Mounted as the panel is: turned half a turn. */
     const esp_lcd_touch_config_t cfg = {
         .x_max = ORB_LCD_W,
@@ -424,7 +430,7 @@ esp_err_t orb_board_touch_new(esp_lcd_touch_handle_t *tp, void (*on_report)(void
         .int_gpio_num = TOUCH_INT,
         .flags = { .mirror_x = 1, .mirror_y = 1 },
     };
-    ESP_RETURN_ON_ERROR(esp_lcd_touch_new_i2c_cst9217(io, &cfg, tp), TAG, "touch");
+    ESP_RETURN_ON_ERROR(orb_touch_cst9217_new(s_i2c, &cfg, tp), TAG, "touch");
     if (!on_report) {
         return ESP_OK;
     }

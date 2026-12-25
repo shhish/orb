@@ -99,6 +99,9 @@ bool orb_fonts_port_read_inflate(void *dst, size_t dst_size, uint32_t offset, si
 done:
     orb_fonts_port_free(input);
     orb_fonts_port_free(d);
+    /* Allocation pressure is retryable. Invalid compressed input (including
+     * Adler-32 failure) revokes the boot stamp and rejects subsequent loads. */
+    if (!ok && input) orb_assets_read_failed();
     return ok;
 }
 

@@ -41,6 +41,7 @@ static void draw_edge(lv_layer_t *layer, lv_obj_t *viewport, lv_area_t area, boo
 static void scroll_edge_event(lv_event_t *e)
 {
     scroll_edge_t *edge = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, orb_ui_reclaim_size(edge, sizeof(*edge)))) return;
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_DELETE) {
         orb_ui_free(edge);

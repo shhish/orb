@@ -78,6 +78,8 @@ class StateStore:
                 session, state="needs_approval", waiting_for="Permission decision"
             )
         previous = self.get(session.id)
+        if previous and previous.first_turn_outcome:
+            session = replace(session, first_turn_outcome=previous.first_turn_outcome)
         if previous and replace(previous, updated_at=session.updated_at) == session:
             self._sessions[session.id] = session
             return session
@@ -129,7 +131,7 @@ class StateStore:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Approval timeout must be positive")
         if self._closed:
-            return Decision("deny", "Agent service is closed")
+            return Decision("deny", "Agent service is closed", "closed")
         session = self.get(session_id)
         if session is None:
             raise AgentError("not_found", "Approval refers to an unknown session")
@@ -197,7 +199,7 @@ class StateStore:
             return False
         request, future = pending
         if not future.done():
-            future.set_result(Decision(decision, message))
+            future.set_result(Decision(decision, message, reason))
         self._emit(
             Event(
                 "approval.resolved",
@@ -256,6 +258,9 @@ class StateStore:
                 replace(
                     session,
                     state="error" if error else "idle",
+                    first_turn_outcome=("error" if error else "done")
+                    if session.origin == "hub-started"
+                    else None,
                     waiting_for=None,
                     question_id=None,
                     last_assistant_message=summary or session.last_assistant_message,
@@ -277,7 +282,13 @@ class StateStore:
         if session:
             self.update(
                 replace(
-                    session, state="error", waiting_for=message, updated_at=utcnow()
+                    session,
+                    state="error",
+                    first_turn_outcome="error"
+                    if session.origin == "hub-started"
+                    else None,
+                    waiting_for=message,
+                    updated_at=utcnow(),
                 )
             )
 

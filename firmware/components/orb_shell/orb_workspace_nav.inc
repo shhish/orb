@@ -1,11 +1,10 @@
-/* UI adapter for orb_nav. Included here so LVGL remains the only owner of
- * settled content; the portable component never knows shell widget types. */
 static bool nav_capture_pixels(orb_workspace_t *w, orb_shell_surface_t surface, unsigned slot)
 {
+    ORB_ADMISSION_UNIT(w->open.surface, slot ? "nav.capture.target_sync" : "nav.capture.source_sync");
     play_sync_selection(w);
     /* Home and Face have local context outside the model epoch. Capture their
      * current source/return once; drag frames read that frozen plane. */
-    bool prepared = surface != w->surface && settings_surface(surface);
+    bool prepared = surface != w->surface && orb_settings_host_surface(surface);
     if (prepared && !settings_prepare(w, surface, true)) return false;
     if (surface == w->surface && (orb_kit_motion_settling(w->page) || w->nav_apps_preview[slot])) {
         orb_kit_motion_interrupt(w->page);
@@ -17,92 +16,41 @@ static bool nav_capture_pixels(orb_workspace_t *w, orb_shell_surface_t surface, 
           (w->nav_kind == ORB_NAV_TRANSITION_IRIS && w->nav_target == ORB_SHELL_SESSION) ||
           w->nav.touch.down)) &&
         w->nav_cached[slot] == surface &&
-        orb_nav_compositor_valid(w->compositor, slot, w->nav_revision)) return true;
-    if (!orb_nav_compositor_capture_begin(w->compositor, slot, w->nav_revision)) return false;
+        nav_cache_valid(w, slot)) return true;
+    if (!orb_nav_compositor_capture_begin(w->compositor, slot, nav_surface_generation(w, surface))) return false;
     /* Apps arrival and final return poses must never share a cache hit. */
     w->nav_apps_preview[slot] = false;
-    orb_workspace_t *fixture = NULL;
     orb_neighbour_t *neighbour = NULL;
     lv_obj_t *page = w->page;
     bool retained_face = surface == ORB_SHELL_FACE && orb_app_faces_retained(orb_app_host_current(w->faces_host));
     if (prepared) {
         page = orb_settings_host_snapshot_begin(w->settings);
     } else if (retained_face) {
-        page = orb_screen_root(orb_app_host_current(w->faces_host));
+        page = orb_neighbour_retained_face(w->faces_host, w->model, w->home, &w->status);
         lv_obj_set_hidden(page, false);
     } else if (surface != w->surface && orb_neighbour_supported(surface)) {
-        neighbour = neighbour_create(w, surface);
-        if (!neighbour) return false;
+        neighbour = neighbour_create(w, surface, false);
+        if (!neighbour) { orb_nav_compositor_invalidate(w->compositor, slot); return false; }
         page = orb_neighbour_page(neighbour);
     } else if (surface != w->surface) {
-        /* A private, short-lived tree renders a neighbour once, never during a
-         * drag. It cannot focus voice, send an answer, or touch the live store. */
-        fixture = workspace_create_preview(lv_obj_get_parent(w->root), w);
-        if (!fixture) return false;
-        lv_async_call_cancel(render_async, fixture);
-        fixture->render_pending = false;
-        fixture->surface = surface;
-        fixture->time_open = surface == ORB_SHELL_TIME;
-        fixture->time = w->time;
-        if (!orb_app_host_clone(&fixture->play_host, w->play_host, true)) { orb_workspace_destroy(fixture); return false; }
-        workspace_time_save(w);
-        if (!orb_app_host_clone(&fixture->time_host, w->time_host, true)) { orb_workspace_destroy(fixture); return false; }
-        if (!orb_app_host_clone(&fixture->home_host, w->home_host, true)) { orb_workspace_destroy(fixture); return false; }
-        if (!agents_context_copy(fixture, &fixture->agents_host, w->agents_host, true)) { orb_workspace_destroy(fixture); return false; }
-        fixture->status = w->status;
-        fixture->silent = w->silent;
-        fixture->nav_applying = true;
-        fixture->contrast = w->contrast;
-        orb_route_location_t place = orb_route_context_read(&w->places[surface]);
-        fixture->page_index = w->face_launch && surface == ORB_SHELL_USAGE ? w->face_usage_page :
-            place.valid ? place.page : 0;
-        orb_apps_view_select(fixture->apps_view, place.valid ? place.focus : orb_apps_view_focus(w->apps_view));
-        fixture->control_volume = w->control_volume;
-        fixture->restore_place = place.valid;
-        fixture->restore_scroll = place.scroll;
-        orb_notification_history_clone_preview(fixture->notifications, w->notifications);
-        snprintf(fixture->session, sizeof(fixture->session), "%s", w->session);
-        fixture->selection = w->selection;
-        fixture->has_selection = w->has_selection;
-        fixture->selection_external = w->selection_external;
-        if (w->idle && (surface == ORB_SHELL_IDLE_SESSIONS || surface == ORB_SHELL_SESSIONS)) {
-            orb_model_idle_snapshot(w->idle);
-            fixture->idle = orb_workspace_payload_alloc(sizeof(*fixture->idle));
-            if (!fixture->idle) { orb_workspace_destroy(fixture); return false; }
-            *fixture->idle = *w->idle;
-        }
-        snprintf(fixture->card, sizeof(fixture->card), "%s",
-            surface == ORB_SHELL_NOTIFICATION_DETAIL && orb_notification_history_detail(w->notifications)[0] ? orb_notification_history_detail(w->notifications) : w->card);
-        render_now(fixture);
-        page = fixture->page;
-        /* Curved row typography feeds its measured size back into layout.
-         * Resolve that bounded dependency before freezing a neighbour. */
-        if (fixture->list) for (unsigned pass = 0; pass < 3; pass++) {
-            lv_obj_update_layout(page);
-            lv_obj_send_event(fixture->list, LV_EVENT_SCROLL, NULL);
-            orb_round_list_update(fixture->list);
-        }
+        /* Reuse the admitted tree after source capture; cancellation restores
+         * nav_origin_state without constructing a throwaway workspace. */
+        if (!w->nav_pending || surface != w->nav_target) { orb_nav_compositor_invalidate(w->compositor, slot); return false; }
+        nav_build_live(w);
+        if (!w->nav_live) { orb_nav_compositor_invalidate(w->compositor, slot); return false; }
+        page = w->page;
     }
-    lv_draw_buf_t draw;
-    bool ok = page && lv_draw_buf_init(&draw, 466, 466, LV_COLOR_FORMAT_RGB565, 932,
-        orb_nav_compositor_pixels(w->compositor, slot), OPEN_PIXELS) == LV_RESULT_OK;
+    bool ok = page != NULL;
     if (ok) {
-        lv_obj_update_layout(page);
         if (surface == ORB_SHELL_APPS)
             w->nav_apps_preview[slot] = orb_apps_arrival_prepare(neighbour ? orb_neighbour_screen(neighbour) : orb_apps_view_current(w->apps_view),
                 !w->nav_back && !w->nav_boundary && surface != w->surface);
         if (surface == ORB_SHELL_HOME && !w->nav_back && (!w->home_host || w->home_fresh_entry))
-            orb_app_home_arrival_snapshot(neighbour ? orb_neighbour_screen(neighbour) :
-                fixture ? home_screen(fixture) : home_screen(w));
-        /* Snapshot rendering bypasses the display refresh's raster preparation.
-         * Without this, a cold curved row falls back to its enlarged source
-         * glyphs instead of the cached scale used on the settled display. */
-        lv_obj_raster_prepare(page);
-        ok = orb_display_capture_snapshot(page, &draw);
+            orb_app_home_arrival_snapshot(neighbour ? orb_neighbour_screen(neighbour) : home_screen(w));
+        ok = orb_neighbour_capture_sync(page, w->compositor, slot);
     }
     if (prepared) orb_settings_host_snapshot_end(w->settings);
     if (retained_face) lv_obj_set_hidden(page, true);
-    if (fixture) orb_workspace_destroy(fixture);
     orb_neighbour_destroy(neighbour);
     if (ok) ok = orb_nav_compositor_capture_complete(w->compositor, slot);
     if (!ok) orb_nav_compositor_invalidate(w->compositor, slot);
@@ -112,102 +60,72 @@ static bool nav_capture_pixels(orb_workspace_t *w, orb_shell_surface_t surface, 
 
 static bool nav_capture(orb_workspace_t *w, orb_shell_surface_t surface, unsigned slot)
 {
-    /* Private neighbours briefly create/show/delete full-size trees. Their
-     * off-screen work must not dirty the visible page after its arrival. */
+    nav_capture_stop(w);
     bool private = surface != w->surface;
-    bool invalidating = lv_display_is_invalidation_enabled(w->display);
     if (private) lv_display_enable_invalidation(w->display, false);
     bool ok = nav_capture_pixels(w, surface, slot);
-    if (private) lv_display_enable_invalidation(w->display, invalidating);
+    if (private) lv_display_enable_invalidation(w->display, true);
     return ok;
 }
 
 static void nav_live_position(orb_workspace_t *w, bool restore)
 {
-    if (!w->nav_live || !w->page) return;
-    int x = w->nav_live_x, y = w->nav_live_y;
-    if (!restore && !orb_ui_reduce_motion() &&
-        (w->nav_kind == ORB_NAV_TRANSITION_SLIDE || w->nav_kind == ORB_NAV_TRANSITION_SHEET)) {
-        float progress = orb_nav_compositor_progress(w->compositor);
-        float p = LV_CLAMP(0.f, progress, 1.f);
-        int sign = w->nav_direction == ORB_NAV_DIRECTION_LEFT || w->nav_direction == ORB_NAV_DIRECTION_UP ? -1 : 1;
-        int incoming = (int)lrintf(progress * 466 * sign) - sign * (466 + (int)lrintf(.06f * 466 * sinf((float)M_PI * p)));
-        if (w->nav_direction == ORB_NAV_DIRECTION_LEFT || w->nav_direction == ORB_NAV_DIRECTION_RIGHT) x += incoming;
-        else y += incoming;
-    }
-    /* Move hit geometry with the cached sheet. Its zero-opacity tree never
-     * draws; the compositor still copies the same immutable screen pixels. */
-    lv_obj_set_style_translate_x(w->page, x, 0);
-    lv_obj_set_style_translate_y(w->page, y, 0);
-}
-
-static float nav_presented_drag(const orb_workspace_t *w, float progress)
-{
-    return w->nav_reverse_prefix + (1 - w->nav_reverse_prefix) * progress;
-}
-
-static float nav_logical_drag(const orb_workspace_t *w, float presentation)
-{
-    return (presentation - w->nav_reverse_prefix) / (1 - w->nav_reverse_prefix);
+    if (!w->nav_live || !w->page || w->nav_native_capture) return;
+    orb_neighbour_live_position(w->page, w->compositor, w->nav_live_x, w->nav_live_y, restore);
+    if (restore) (void)orb_kit_reader_invalidate(w->list);
 }
 
 static bool nav_destination_visible(const orb_workspace_t *w, lv_point_t point)
 {
-    if (orb_ui_reduce_motion()) return true;
-    if (w->nav_boundary) return false;
-    float p = LV_CLAMP(0.f, orb_nav_compositor_progress(w->compositor), 1.f);
-    if (w->nav_kind == ORB_NAV_TRANSITION_IRIS) {
-        float cx = w->nav_token.x + w->nav_token.width * .5f, cy = w->nav_token.y + w->nav_token.height * .5f;
-        float far_x = fmaxf(cx, 465 - cx), far_y = fmaxf(cy, 465 - cy);
-        float initial = fmaxf(w->nav_token.width, w->nav_token.height) * .5f;
-        float amount = w->nav_reverse ? 1 - p : p;
-        float radius = initial + (hypotf(far_x, far_y) + 1 - initial) * amount;
-        bool inside = hypotf(point.x - cx, point.y - cy) <= radius;
-        return w->nav_reverse ? !inside : inside;
-    }
-    if (w->nav_kind == ORB_NAV_TRANSITION_BACK) {
-        return w->nav_direction == ORB_NAV_DIRECTION_RIGHT ? point.x < p * 466 :
-            w->nav_direction == ORB_NAV_DIRECTION_LEFT ? point.x > 466 * (1 - p) :
-            w->nav_direction == ORB_NAV_DIRECTION_DOWN ? point.y < p * 466 : point.y > 466 * (1 - p);
-    }
-    return true;
+    return orb_ui_reduce_motion() || orb_nav_compositor_destination_visible(w->compositor, point.x, point.y);
 }
 
 static void nav_build_live(orb_workspace_t *w)
 {
+    WORKSPACE_ADMISSION("nav.build_live");
+    if (w->nav_live) return;
     orb_shell_open_metrics_t receipt = w->open;
     int64_t started = open_now();
-    w->nav_applying = true;
-    w->nav_speculative = true;
-    if (!settings_prepare(w, w->nav_target, true)) { w->nav_applying = w->nav_speculative = false; return; }
-    if (w->nav_back) orb_nav_back(&w->nav, NULL);
-    navigate(w, w->nav_target, !w->nav_back);
-    lv_async_call_cancel(render_async, w);
-    w->render_pending = false;
+    w->nav_applying = w->nav_speculative = true;
+    if (!w->nav_building) {
+        if (!settings_prepare(w, w->nav_target, true)) { w->nav_applying = w->nav_speculative = false; return; }
+        if (w->nav_back) orb_nav_back(&w->nav, NULL);
+        navigate(w, w->nav_target, !w->nav_back);
+        lv_async_call_cancel(render_async, w);
+        w->render_pending = false;
+        w->nav_building = true;
+    }
+    w->render_retry = false;
     render_now(w);
-    w->nav_speculative = false;
-    w->nav_applying = false;
-    w->nav_live = true;
+    w->nav_speculative = w->nav_applying = false;
+    w->nav_live = !w->render_retry && !w->render_started && !orb_agents_host_build_pending(w->agents_host) && orb_settings_host_ready(w->settings, w->surface);
+    w->nav_building = !w->nav_live;
     w->nav_live_x = lv_obj_get_style_translate_x(w->page, 0);
     w->nav_live_y = lv_obj_get_style_translate_y(w->page, 0);
     receipt.object_us += open_now() - started;
     receipt.max_slice_us = LV_MAX(receipt.max_slice_us, open_now() - started);
     receipt.build_slices++;
-    receipt.content_ready = true;
+    receipt.content_ready = w->nav_live && !w->nav_pending;
     w->open = receipt;
+    if (w->nav_presenting) {
+        lv_obj_set_style_opa(w->page, LV_OPA_TRANSP, 0);
+        lv_obj_move_foreground(w->nav_overlay);
+    }
 }
 
 static void nav_arrived(orb_workspace_t *w, bool fresh)
 {
+    orb_admission_profile_finish(w, "settled");
     w->open.active = false;
     w->open.transition_end_us = open_now();
-    if (w->surface == ORB_SHELL_APPS)
-        orb_apps_arrival_prepare(orb_apps_view_current(w->apps_view), fresh);
-    orb_kit_arrival_complete(w->root, fresh);
+    orb_neighbour_arrival(w->root, w->page,
+        w->surface == ORB_SHELL_APPS ? orb_apps_view_current(w->apps_view) : NULL, fresh);
 }
 
 static void nav_accept(orb_workspace_t *w)
 {
+    orb_neighbour_capture_destroy(w->nav_admission); w->nav_admission = NULL;
+    w->nav_target_touch = false;
     w->nav_local_object = false;
     orb_home_host_departure(w->home_host, w->nav_target,
         !w->fixture && !w->nav_benchmark, &w->home_fresh_entry);
@@ -238,6 +156,12 @@ static void nav_accept(orb_workspace_t *w)
 
 static void nav_cancel(orb_workspace_t *w)
 {
+    orb_admission_profile_finish(w, "cancelled");
+    w->nav_target_touch = false;
+    w->nav_native_capture = false;
+    nav_capture_stop(w);
+    orb_neighbour_capture_destroy(w->nav_admission); w->nav_admission = NULL;
+    if (w->nav_building) { w->nav_live = true; w->nav_building = false; }
     orb_settings_host_cancel_staged(w->settings);
     /* A clicked Home object has already committed its local tree. An
      * interruption retires its visual iris at that endpoint, without replaying
@@ -279,15 +203,16 @@ static void nav_cancel(orb_workspace_t *w)
 
 static void nav_suspend(orb_workspace_t *w)
 {
+    nav_capture_stop(w);
     if (w->nav_pending || w->nav_presenting || w->nav_fallback) {
-        float progress = w->nav_presenting ? nav_logical_drag(w,
+        float progress = w->nav_presenting ? orb_nav_compositor_logical_drag(w->nav_reverse_prefix,
             orb_nav_compositor_progress(w->compositor)) : w->nav_last_drag;
-        bool commit = !w->nav_boundary && progress >= .5f;
+        bool commit = !w->nav_boundary && (w->nav_target == ORB_SHELL_HOME && w->nav_presenting && w->nav_released ? w->nav_commit : progress >= .5f);
         bool restore_scroll = w->nav_live && !commit, backwards = w->nav_back;
         orb_shell_surface_t target = w->nav_target;
         lv_async_call_cancel(nav_prepare_async, w);
-        /* Sleep retires the presentation at its nearest endpoint, without
-         * letting a paused spring or queued capture survive the wake. */
+        /* A released Home route stays committed through its source hold.
+         * Other suspensions still use the nearest visible endpoint. */
         if (commit && w->nav_live) nav_accept(w);
         else {
             nav_cancel(w);
@@ -328,32 +253,133 @@ static void nav_suspend(orb_workspace_t *w)
     if (w->nav_timer) lv_timer_pause(w->nav_timer);
 }
 
+static void nav_present_begin(orb_workspace_t *w)
+{
+    w->nav_presenting = true;
+    /* Skip the round panel's source-identical reverse prefix; preserve the
+     * visible aperture and map finger distance continuously from that point. */
+    w->nav_reverse_prefix = orb_nav_compositor_reverse_iris_round_start(w->compositor);
+    if (w->nav_kind == ORB_NAV_TRANSITION_IRIS) orb_sound_play(w->nav_back ? ORB_SOUND_CLOSE : ORB_SOUND_OPEN);
+    w->opening = false;
+    w->open.active = true;
+    lv_timer_pause(w->open_timer);
+    lv_timer_pause(w->delight_timer);
+    w->nav_overlay = orb_neighbour_overlay_begin(w->root, w->page);
+    orb_nav_compositor_drag(w->compositor, orb_workspace_page_progress(w->nav_pending && w->nav_scaffold, w->nav_reverse_prefix, w->nav_last_drag));
+    nav_live_position(w, false);
+    if (w->nav_released) {
+        orb_nav_compositor_release(w->compositor, w->nav_commit, 0);
+        /* Advance from input time, avoiding an unchanged p=0 frame and another
+         * full panel period, especially during the 150 ms fade. */
+        if (!w->nav_scaffold) orb_nav_compositor_tick(w->compositor, LV_MIN(lv_tick_get() - w->nav_at, 32u));
+    }
+    w->nav_at = lv_tick_get();
+    lv_timer_resume(w->nav_timer);
+    lv_obj_invalidate(w->root);
+}
+
+static orb_nav_admission_reason_t nav_admit_step(orb_workspace_t *w)
+{
+    if (w->nav_benchmark) {
+        w->nav_to = w->nav_boundary ? 0 : 1;
+        if (!nav_capture(w, w->surface, 0)) return ORB_NAV_ADMISSION_SOURCE_CAPTURE;
+        if (!nav_capture(w, w->nav_target, w->nav_to)) return ORB_NAV_ADMISSION_TARGET_CAPTURE;
+        return orb_nav_compositor_begin(w->compositor, w->nav_kind, 0, w->nav_to,
+            w->nav_direction, &w->nav_token, w->nav_reverse, orb_ui_reduce_motion()) ?
+            ORB_NAV_ADMISSION_NONE : ORB_NAV_ADMISSION_COMPOSITOR_BEGIN;
+    }
+    if (w->nav_phase == 4) return ORB_NAV_ADMISSION_BUSY;
+    if (w->nav_phase == 5) return ORB_NAV_ADMISSION_TARGET_CAPTURE;
+    if (!w->nav_phase) {
+        unsigned to = w->nav_boundary ? 0 : 1;
+        for (unsigned slot = 1; !w->nav_boundary && slot < ORB_NAV_SNAPSHOT_SLOTS; slot++)
+            if (w->nav_cached[slot] == w->nav_target && nav_cache_valid(w, slot) &&
+                (w->nav_target != ORB_SHELL_APPS || !w->nav_back || !w->nav_apps_preview[slot])) to = slot;
+        w->nav_to = to;
+        w->nav_phase = 1;
+    }
+    if (w->nav_admission) {
+        ORB_ADMISSION_UNIT(w->nav_target, w->nav_phase == 1 ? "nav.capture.source_band" : "nav.capture.target_band");
+        int result = w->nav_phase == 6 ? orb_neighbour_capture_prepare_step(w->nav_admission) : orb_neighbour_capture_step(w->nav_admission);
+        if (!result) return ORB_NAV_ADMISSION_BUSY;
+        orb_neighbour_capture_destroy(w->nav_admission); w->nav_admission = NULL;
+        if (result < 0) return w->nav_phase == 1 ? ORB_NAV_ADMISSION_SOURCE_CAPTURE : ORB_NAV_ADMISSION_TARGET_CAPTURE;
+        unsigned slot = w->nav_phase == 1 ? 0 : w->nav_to;
+        if (w->nav_phase != 6) w->nav_cached[slot] = w->nav_phase == 1 ? w->nav_source : w->nav_target;
+        w->nav_apps_preview[slot] = false;
+        w->nav_phase++;
+        return ORB_NAV_ADMISSION_BUSY;
+    }
+    if (w->nav_phase == 1) {
+        if (w->nav_cached[0] == w->surface && (w->surface != ORB_SHELL_STACK || orb_nav_compositor_resident(w->compositor, 0, nav_surface_generation(w, w->surface))) &&
+            orb_nav_compositor_retain_source(w->compositor, 0, nav_surface_generation(w, w->surface))) w->nav_phase++;
+        else {
+            orb_kit_motion_interrupt(w->page);
+            w->nav_admission = orb_neighbour_capture_begin(w->page, NULL, w->compositor, 0, nav_surface_generation(w, w->surface));
+            return w->nav_admission ? ORB_NAV_ADMISSION_BUSY : ORB_NAV_ADMISSION_SOURCE_CAPTURE;
+        }
+    }
+    if (!w->nav_presenting) {
+        bool warm = w->nav_cached[w->nav_to] == w->nav_target && nav_cache_valid(w, w->nav_to);
+        if (!warm && w->nav_target == ORB_SHELL_HOME && w->nav_phase != 7) {
+            w->nav_phase = 6;
+            w->nav_admission = orb_neighbour_capture_scene_begin(neighbour_create(w, ORB_SHELL_HOME, true), w->compositor, w->nav_to, nav_surface_generation(w, ORB_SHELL_HOME));
+            return w->nav_admission ? ORB_NAV_ADMISSION_BUSY : ORB_NAV_ADMISSION_TARGET_CAPTURE;
+        }
+        /* A released drag waited on the live source; start its content slide
+         * at the beginning rather than jumping to the old finger offset. */
+        if (w->nav_phase == 7) { w->nav_phase = 2; if (w->nav_released) w->nav_last_drag = 0; w->nav_at = lv_tick_get(); }
+        w->nav_scaffold = !warm;
+        bool ok = warm ? orb_nav_compositor_begin(w->compositor, w->nav_kind, 0, w->nav_to,
+            w->nav_direction, &w->nav_token, w->nav_reverse, orb_ui_reduce_motion()) :
+            orb_nav_compositor_scaffold_begin(w->compositor, w->nav_kind, 0, w->nav_to,
+                nav_surface_generation(w, w->nav_target), w->nav_direction,
+                &w->nav_token, w->nav_reverse, orb_ui_reduce_motion());
+        if (!ok) return ORB_NAV_ADMISSION_COMPOSITOR_BEGIN;
+        nav_present_begin(w);
+        return ORB_NAV_ADMISSION_BUSY;
+    }
+    if (w->nav_phase == 2) {
+        if (!w->nav_scaffold && w->nav_back && !w->nav_first_presented) return ORB_NAV_ADMISSION_BUSY;
+        nav_build_live(w);
+        if (!w->nav_live || (w->surface == ORB_SHELL_HOME && !orb_home_host_prepare_step(w->home_host))) return ORB_NAV_ADMISSION_BUSY;
+        if (!w->nav_scaffold) { w->nav_phase++; return ORB_NAV_ADMISSION_NONE; }
+        if (orb_settings_host_surface(w->surface)) orb_kit_arrival_complete(w->page, false);
+        else orb_kit_material_finish(w->page);
+        if (w->surface == ORB_SHELL_APPS)
+            w->nav_apps_preview[w->nav_to] = orb_apps_arrival_prepare(orb_apps_view_current(w->apps_view), !w->nav_back && !w->nav_boundary);
+        if (w->surface == ORB_SHELL_HOME) orb_home_host_hold(w->home_host, false);
+        if (w->surface == ORB_SHELL_HOME && !w->nav_back) orb_app_home_arrival_admit(home_screen(w));
+        orb_glass_open_subtree(w->page);
+        if (!orb_neighbour_native_begin(w->page, w->nav_overlay, w->compositor, w->nav_to,
+            nav_surface_generation(w, w->nav_target), w->nav_live_x, w->nav_live_y, w->surface == ORB_SHELL_HOME || w->surface == ORB_SHELL_STACK)) return ORB_NAV_ADMISSION_TARGET_CAPTURE;
+        w->nav_native_capture = true; w->nav_phase = 4;
+        return ORB_NAV_ADMISSION_BUSY;
+    }
+    return ORB_NAV_ADMISSION_NONE;
+}
+
 static void nav_prepare_async(void *ctx)
 {
     orb_workspace_t *w = ctx;
     if (!w->nav_pending || !w->shown) return;
+    WORKSPACE_ADMISSION("nav.admit");
     if (w->surface != ORB_SHELL_COMPASS && w->compass) { lv_obj_delete(w->compass); w->compass = NULL; }
-    /* A cold admission is paid once and is separately reported by bench_nav.
-     * At rest, Face's two neighbours are prepared by nav_tick below. */
-    unsigned to = w->nav_boundary ? 0 : 1;
-    for (unsigned slot = 1; !w->nav_boundary && slot < ORB_NAV_SNAPSHOT_SLOTS; slot++)
-        if (w->nav_cached[slot] == w->nav_target &&
-            orb_nav_compositor_valid(w->compositor, slot, w->nav_revision) &&
-            (w->nav_target != ORB_SHELL_APPS || !w->nav_back || !w->nav_apps_preview[slot])) to = slot;
-    w->nav_to = to;
-    bool target_warm = w->nav_cached[to] == w->nav_target &&
-        orb_nav_compositor_valid(w->compositor, to, w->nav_revision) &&
-        (w->nav_target != ORB_SHELL_APPS || !w->nav_back || !w->nav_apps_preview[to]);
-    orb_nav_admission_reason_t failure = ORB_NAV_ADMISSION_NONE;
-#ifdef ESP_PLATFORM
-    if (!orb_display_drain()) failure = ORB_NAV_ADMISSION_DRAIN;
-    else
-#endif
-    if (!nav_capture(w, w->surface, 0)) failure = ORB_NAV_ADMISSION_SOURCE_CAPTURE;
-    else if (!nav_capture(w, w->nav_target, to)) failure = ORB_NAV_ADMISSION_TARGET_CAPTURE;
-    else if (!orb_nav_compositor_begin(w->compositor, w->nav_kind, 0, to,
-        w->nav_direction, &w->nav_token, w->nav_reverse, orb_ui_reduce_motion()))
-        failure = ORB_NAV_ADMISSION_COMPOSITOR_BEGIN;
+    bool home = w->nav_target == ORB_SHELL_HOME;
+    orb_nav_admission_reason_t failure;
+    bool sliced = !w->fixture && !w->nav_benchmark;
+    if (sliced) orb_build_slice_begin();
+    do {
+        if (home && !orb_home_work_more(0, 1)) { failure = ORB_NAV_ADMISSION_BUSY; break; }
+        orb_home_work_charge(1);
+        failure = nav_admit_step(w);
+    } while (home && failure == ORB_NAV_ADMISSION_BUSY && w->nav_phase != 4 && w->nav_phase != 6 &&
+        (!w->nav_presenting || w->nav_scaffold) && orb_home_work_more(11000, 1));
+    if (sliced) orb_home_work_end();
+    if (failure == ORB_NAV_ADMISSION_BUSY) {
+        if (w->nav_presenting && !(home && w->nav_scaffold)) lv_obj_invalidate(w->nav_overlay);
+        return;
+    }
     if (failure != ORB_NAV_ADMISSION_NONE) {
         orb_nav_admission_fail(failure);
         bool released = w->nav_released, commit = released && w->nav_commit;
@@ -376,48 +402,10 @@ static void nav_prepare_async(void *ctx)
         return;
     }
     w->nav_pending = false;
-    /* A button Back already has its destination plane. Rebuilding that tree
-     * here used to postpone the first changed band by ~210ms. Reveal cached
-     * pixels immediately; build its live controls at the committed endpoint.
-     * Interactive sheets keep their existing early hit-target contract. */
-    if (!w->nav_benchmark && !w->nav_boundary &&
-        !(w->nav_released && (w->nav_back || target_warm))) {
-        nav_build_live(w);
-    }
-    /* A warm button entry needs no object work before its first completed
-     * cached frame. Its controls are materialized at the following timer pass;
-     * interactive sheets still construct their hit targets at admission. */
+    lv_obj_set_clickable(w->nav_overlay, false);
+    orb_nav_compositor_seal(w->compositor);
     w->open.content_ready = true;
-    w->nav_presenting = true;
-    /* Rectangle-corner coverage contains a long invisible reverse prefix on
-     * the round panel. Start at its proven source-identical endpoint, keeping
-     * the exact visible aperture/rim and mapping finger distance continuously. */
-    w->nav_reverse_prefix = orb_nav_compositor_reverse_iris_round_start(w->compositor);
-    if (w->nav_kind == ORB_NAV_TRANSITION_IRIS) orb_sound_play(w->nav_back ? ORB_SOUND_CLOSE : ORB_SOUND_OPEN);
-    w->opening = false;
-    w->open.active = true;
-    lv_timer_pause(w->open_timer);
-    lv_timer_pause(w->delight_timer);
-    lv_obj_set_style_opa(w->page, LV_OPA_TRANSP, 0);
-    w->nav_overlay = orb_place_layer_create(w->root);
-    lv_obj_set_size(w->nav_overlay, 466, 466);
-    lv_obj_set_style_bg_color(w->nav_overlay, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(w->nav_overlay, LV_OPA_COVER, 0);
-    /* Only this opaque snapshot plane has no live blur dependency. Clear the
-     * certification before any return to the live tree (HIG §2.2). */
-    orb_display_set_snapshot_transition(true);
-    orb_nav_compositor_drag(w->compositor, nav_presented_drag(w, w->nav_last_drag));
-    nav_live_position(w, false);
-    if (w->nav_released) {
-        orb_nav_compositor_release(w->compositor, w->nav_commit, 0);
-        /* Admission can run at the next refresh timer opportunity. Start from
-         * the input's elapsed time instead of presenting an unchanged p=0
-         * frame and waiting another full period (especially the 150ms fade). */
-        orb_nav_compositor_tick(w->compositor, LV_MIN(lv_tick_get() - w->nav_at, 32u));
-    }
-    w->nav_at = lv_tick_get();
-    lv_timer_resume(w->nav_timer);
-    lv_obj_invalidate(w->root);
+    if (!w->nav_presenting) nav_present_begin(w);
 }
 
 static bool nav_start(orb_workspace_t *w, orb_shell_surface_t destination,
@@ -429,6 +417,8 @@ static bool nav_start(orb_workspace_t *w, orb_shell_surface_t destination,
         orb_nav_admission_fail(ORB_NAV_ADMISSION_WORKSPACE_HOLD);
         return false;
     }
+    home_prewarm_stop(w);
+    nav_capture_stop(w);
     int64_t input_us = open_now();
     /* Finish focus before freezing the launch identity into frame zero. */
     if (kind == ORB_NAV_TRANSITION_IRIS && !backwards) {
@@ -456,12 +446,12 @@ static bool nav_start(orb_workspace_t *w, orb_shell_surface_t destination,
     w->nav_boundary_distance = 0;
     w->nav_first_presented = false;
     w->nav_reverse_prefix = 0;
-    if (kind == ORB_NAV_TRANSITION_IRIS && !backwards) {
-        orb_nav_compositor_invalidate(w->compositor, 1);
-        orb_nav_compositor_invalidate(w->compositor, 2);
-    }
+    if (kind == ORB_NAV_TRANSITION_IRIS && !backwards) orb_nav_compositor_invalidate(w->compositor, 1);
     w->nav_token = token ? *token : (orb_nav_token_rect_t){197, 197, 72, 72};
     w->nav_reverse = backwards && kind == ORB_NAV_TRANSITION_IRIS;
+    w->nav_phase = 0;
+    w->nav_scaffold = w->nav_native_capture = false;
+    w->nav_building = false;
     w->nav_pending = true;
     w->nav_released = !interactive;
     w->nav_commit = !interactive;
@@ -473,12 +463,15 @@ static bool nav_start(orb_workspace_t *w, orb_shell_surface_t destination,
         w->nav_pending = false;
         return false;
     }
+    lv_timer_set_period(w->nav_timer, destination == ORB_SHELL_HOME ? 1 : 16);
     lv_timer_resume(w->nav_timer);
     return true;
 }
 
 static bool nav_button(orb_workspace_t *w, orb_shell_surface_t surface, bool backwards)
 {
+    home_prewarm_stop(w);
+    lv_display_trigger_activity(w->display);
     if (w->nav_applying || w->fixture) return false;
     orb_nav_transition_kind_t kind = backwards ? ORB_NAV_TRANSITION_BACK : ORB_NAV_TRANSITION_SLIDE;
     int side = w->surface == ORB_SHELL_APPS ? ORB_KIT_DISC : 72;
@@ -501,8 +494,8 @@ static bool nav_button(orb_workspace_t *w, orb_shell_surface_t surface, bool bac
 
 static lv_obj_t *nav_scroll_owner(orb_workspace_t *w)
 {
-    return time_screen(w) ? orb_app_time_scroll(time_screen(w)) :
-        home_screen(w) ? orb_app_home_scroll(home_screen(w)) : w->list;
+    return w->surface == ORB_SHELL_TIME && time_screen(w) ? orb_app_time_scroll(time_screen(w)) :
+        w->surface == ORB_SHELL_HOME && home_screen(w) ? orb_app_home_scroll(home_screen(w)) : w->list;
 }
 
 static lv_obj_t *nav_rotary_scroll_owner(orb_workspace_t *w)
@@ -566,7 +559,8 @@ static void nav_rotary_tick(void *ctx)
 static void nav_bind_rotary(orb_workspace_t *w)
 {
     if (!w->compositor) return;
-    if (orb_faces_host_rim(w->faces_host, &w->nav, w->surface)) return;
+    if ((w->surface == ORB_SHELL_FACE || w->surface == ORB_SHELL_OFFLINE) &&
+        orb_faces_host_rim(w->faces_host, &w->nav, w->surface)) return;
     if ((w->surface == ORB_SHELL_CONTROL_CENTER && !w->page_index) ||
         (w->surface == ORB_SHELL_SOUND && orb_settings_host_page_for(w->settings, w->surface) == ORB_SETTINGS_SOUND_VOLUME_PAGE)) {
         int percent = w->surface == ORB_SHELL_SOUND || w->control_volume ? orb_sound_volume() : w->status.brightness;
@@ -591,7 +585,7 @@ static void nav_bind_rotary(orb_workspace_t *w)
             .detent = 1, .units_per_turn = 24};
         orb_nav_rotary_bind(&w->nav, &owner); return;
     }
-    if (time_screen(w)) {
+    if (w->surface == ORB_SHELL_TIME && time_screen(w)) {
         orb_time_rotary_t time;
         if (orb_app_time_rotary(time_screen(w), &time)) {
             orb_nav_rotary_owner_t owner = {.owner = w->surface, .ctx = w,
@@ -603,10 +597,10 @@ static void nav_bind_rotary(orb_workspace_t *w)
         }
     }
     /* Adjustable Home accessories use a framework value lease. */
-    if (orb_app_host_rim(w->home_host)) return;
+    if (w->surface == ORB_SHELL_HOME && orb_app_host_rim(w->home_host)) return;
     /* Embedded Home detail owns its native rim, including hold-to-unlock
      * cancellation. A system volume owner must not capture that contact. */
-    if (home_screen(w) && !orb_app_home_scroll(home_screen(w))) {
+    if (w->surface == ORB_SHELL_HOME && home_screen(w) && !orb_app_home_scroll(home_screen(w))) {
         orb_nav_rotary_unbind(&w->nav, w->nav.rotary.owner.owner);
         return;
     }
@@ -648,47 +642,17 @@ static void nav_compass_deleted(lv_event_t *event)
 
 static void nav_compass_show(orb_workspace_t *w)
 {
-    if (w->compass) return;
-    if (w->surface == ORB_SHELL_COMPASS) {
-        /* The four destinations are the heading; a generic page title would
-         * overlap Settings at twelve o'clock (Design 1.0 Compass). */
-        if (w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
+    if (!w->compass) {
+        if (w->surface == ORB_SHELL_COMPASS && w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
+        w->compass_selection = ORB_NAV_COMPASS_CANCEL;
     }
-    w->compass_selection = ORB_NAV_COMPASS_CANCEL;
-    w->compass = orb_place_layer_create(w->surface == ORB_SHELL_COMPASS ? w->page : w->root);
-    /* The explicit compatibility route parents this to the page. Staged
-     * navigation can delete that ancestor before nav_cancel/nav_suspend. */
-    lv_obj_add_event_cb(w->compass, nav_compass_deleted, LV_EVENT_DELETE, w);
-    lv_obj_set_size(w->compass, 466, 466);
-    lv_obj_set_style_bg_color(w->compass, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(w->compass, LV_OPA_COVER, 0);
-    const char *names[] = {"Settings", "Agents", "Play", "Home"};
-    const int x[] = {233, 384, 233, 82}, y[] = {76, 220, 364, 220};
-    const orb_shell_surface_t surfaces[] = {ORB_SHELL_SETTINGS, ORB_SHELL_AGENTS, ORB_SHELL_PLAY, ORB_SHELL_HOME};
-    bool ax = orb_fonts_content_size() == ORB_CONTENT_SIZE_AX3;
-    /* Navigation only. The former decorative clock crossed the side discs
-     * at AX3 (HIG §§3/4); leave the selector's centre clear. */
-    for (unsigned i = 0; i < 4; i++) {
-        int cx = ax && (i == 1 || i == 3) ? (i == 1 ? 365 : 101) : x[i];
-        lv_color_t color = design_accent(w, orb_system_surface_accent(surfaces[i]));
-        lv_obj_t *b = orb_kit_disc_create(w->compass, ORB_KIT_DISC_STANDARD,
-            ORB_KIT_ACCENT_FILL, color, orb_system_surface_icon(surfaces[i]));
-        lv_obj_set_pos(b, cx - ORB_KIT_DISC / 2, y[i] - ORB_KIT_DISC / 2);
-        /* Explicit entry has no held origin and grows from the centre;
-         * a held Compass uses the finger. Layout and targets stay fixed. */
-        if (w->surface == ORB_SHELL_COMPASS) orb_kit_pop_in_arrival_from(b,
-            w->nav.touch.down ? (int32_t)w->nav.touch.start_x : 233,
-            w->nav.touch.down ? (int32_t)w->nav.touch.start_y : 233);
-        else orb_kit_pop_in_from(b, (int32_t)w->nav.touch.start_x, (int32_t)w->nav.touch.start_y);
-        lv_obj_set_user_data(b, (void *)(intptr_t)surfaces[i]);
-        lv_obj_set_event_bubble(b, true);
-        lv_obj_add_event_cb(b, clicked_event, LV_EVENT_CLICKED, w);
-        orb_kit_page_label(w->compass, names[i], ORB_TEXT_FOOTNOTE2, true, cx, y[i] + ORB_KIT_DISC / 2,
-              ax ? 146 : 130, 1, ORB_LABEL);
-    }
-    lv_obj_t *point = orb_place_layer_create(w->compass); lv_obj_set_size(point, 24, 24);
-    lv_obj_set_pos(point, 221, 221); lv_obj_set_style_radius(point, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(point, ORB_LABEL, 0); lv_obj_set_style_bg_opa(point, LV_OPA_COVER, 0);
+    const lv_color_t colors[] = {design_accent(w, orb_system_surface_accent(ORB_SHELL_SETTINGS)),
+        design_accent(w, orb_system_surface_accent(ORB_SHELL_AGENTS)), design_accent(w, orb_system_surface_accent(ORB_SHELL_PLAY)),
+        design_accent(w, orb_system_surface_accent(ORB_SHELL_HOME))};
+    orb_workspace_compass_admit(&w->compass, w->surface == ORB_SHELL_COMPASS ? w->page : w->root,
+        &w->compass_build, w->surface, colors, w->nav.touch.down,
+        (lv_point_t){w->nav.touch.start_x, w->nav.touch.start_y}, clicked_event, nav_compass_deleted, w,
+        !w->fixture && !w->nav_benchmark);
     w->suppress_click = w->surface != ORB_SHELL_COMPASS;
 }
 
@@ -774,7 +738,7 @@ static void nav_drag(orb_workspace_t *w, orb_nav_event_t event)
         lv_obj_set_style_translate_y(w->page, y, 0);
     }
     if (w->nav_presenting) {
-        orb_nav_compositor_drag(w->compositor, nav_presented_drag(w, w->nav_last_drag));
+        orb_nav_compositor_drag(w->compositor, orb_workspace_page_progress(w->nav_pending && w->nav_scaffold, w->nav_reverse_prefix, w->nav_last_drag));
         nav_live_position(w, false);
         lv_obj_invalidate(w->nav_overlay);
     }
@@ -814,7 +778,7 @@ static void nav_handle(orb_workspace_t *w, orb_nav_event_t event)
         w->nav_local_back = (faces_screen(w) && orb_app_faces_mode(faces_screen(w)) != ORB_FACES_FACE) ||
             orb_app_time_local_back(time_screen(w)) ||
             orb_app_home_can_back(home_screen(w)) ||
-            (settings_surface(w->surface) && orb_settings_host_page_for(w->settings, w->surface));
+            (orb_settings_host_surface(w->surface) && orb_settings_host_page_for(w->settings, w->surface));
     }
     if (w->nav_local_back) {
         w->suppress_click = true;
@@ -857,7 +821,7 @@ static void nav_handle(orb_workspace_t *w, orb_nav_event_t event)
         for (unsigned i = 0; i < 4; i++) {
             /* Each identity disc is followed by its caption. */
             lv_obj_t *disc = lv_obj_get_child(w->compass, (int)i * 2);
-            orb_kit_disc_set_focus(disc, event.selection == positions[i]);
+            if (disc) orb_kit_disc_set_focus(disc, event.selection == positions[i]);
         }
         if (event.type == ORB_NAV_EVENT_END || event.type == ORB_NAV_EVENT_CANCEL) {
             if (event.commit || w->surface != ORB_SHELL_COMPASS) {
@@ -904,22 +868,83 @@ static void nav_handle(orb_workspace_t *w, orb_nav_event_t event)
     nav_drag(w, event);
 }
 
-/* Keep the existing nav clock only until shared finite effects have a final
- * source pose; a named wait never holds up cache admission. */
-static bool nav_final_pose_ready(orb_workspace_t *w)
+static void nav_game_mode(void *context, bool entering)
 {
-    if (!orb_kit_motion_settling(w->page)) return true;
-    w->nav_apps_preview[0] = true;
-    orb_nav_compositor_invalidate(w->compositor, 0);
-    return false;
+    orb_workspace_t *w = context;
+    if (entering) {
+        home_prewarm_stop(w);
+        orb_home_host_cancel_presentation(w->home_host);
+        nav_cancel(w);
+        orb_nav_compositor_suspend(w->compositor);
+        lv_timer_pause(w->nav_timer);
+    } else {
+        w->nav_warm.quiet_at = lv_tick_get();
+        lv_timer_resume(w->nav_timer);
+        lv_timer_ready(w->nav_timer);
+    }
+}
+
+static void nav_capture_stop(orb_workspace_t *w)
+{
+    if (orb_home_host_cancel_capture(w->home_host)) w->nav_local_object = false;
+    orb_neighbour_warm_cancel(&w->nav_warm);
+    orb_nav_compositor_set_game_hook(w->compositor, nav_game_mode, w);
+}
+
+static void nav_capture_warm_begin(orb_workspace_t *w, orb_shell_surface_t surface, unsigned slot)
+{
+    lv_display_enable_invalidation(w->display, false);
+    bool retained_face = surface == ORB_SHELL_FACE && orb_app_faces_retained(orb_app_host_current(w->faces_host));
+    orb_neighbour_t *scene = surface == w->surface || retained_face ? NULL : neighbour_create(w, surface, true);
+    lv_obj_t *page = scene ? orb_neighbour_page(scene) : w->page;
+    if (retained_face) page = orb_neighbour_retained_face(w->faces_host, w->model, w->home, &w->status);
+    if (surface == w->surface || scene || retained_face)
+        orb_neighbour_warm_capture(&w->nav_warm, page, scene, w->compositor, surface, slot,
+            nav_surface_generation(w, surface), w->nav_surface_revision[surface], &w->snapshots, w->nav_cached[slot]);
+    lv_display_enable_invalidation(w->display, true);
+}
+static void nav_capture_warm_step(orb_workspace_t *w)
+{
+    if (orb_neighbour_warm_step(&w->nav_warm, nav_surface_generation(w, w->nav_warm.surface), 0, 0) > 0) {
+        w->nav_cached[w->nav_warm.slot] = w->nav_warm.surface;
+        w->nav_apps_preview[w->nav_warm.slot] = false;
+    }
+}
+
+static void nav_warm_tick(orb_workspace_t *w, lv_timer_t *timer, uint32_t now)
+{
+    /* Quiet admission never builds or draws during a drag. */
+    if (orb_nav_compositor_suspended(w->compositor) || w->nav_local_object) return;
+    if (!w->nav_presenting && !w->nav_pending && !w->nav.touch.down &&
+        (!w->nav_input || lv_indev_get_state(w->nav_input) != LV_INDEV_STATE_PRESSED) && !w->open.active &&
+        !w->opening && !w->render_pending && !w->nav_benchmark && w->page &&
+        !w->nav.rotary.flinging && !orb_round_list_scroll_active(nav_scroll_owner(w)) &&
+        (!nav_scroll_owner(w) || !lv_obj_is_scrolling(nav_scroll_owner(w)))) {
+        if (!orb_neighbour_final_pose(w->page, w->compositor, w->nav_cached[0] == w->surface, &w->nav_apps_preview[0]) ||
+            now - w->nav_warm.quiet_at < 400) return;
+        (void)orb_nav_compositor_reacquire(w->compositor);
+        if (w->nav_warm.job) { nav_capture_warm_step(w); return; }
+        bool valid[] = {nav_cache_valid(w, 0), nav_cache_valid(w, 1), true};
+        orb_shell_surface_t surface;
+        int slot = orb_neighbour_warm_candidate(&w->nav, w->surface, w->nav_cached, valid, w->nav_apps_preview, &surface);
+        if (slot >= 0) {
+            if (!orb_neighbour_warm_due(&w->nav_warm, (unsigned)slot, surface,
+                nav_surface_generation(w, surface), w->nav_surface_revision[surface], now)) return;
+            nav_capture_warm_begin(w, surface, (unsigned)slot);
+        } else lv_timer_pause(timer);
+    } else if (!w->nav_presenting && !w->nav_pending && !w->nav.touch.down &&
+               !w->nav.rotary.flinging && !w->open.active && !w->opening && !w->render_pending &&
+               (!w->list || !lv_obj_is_scrolling(w->list)))
+        lv_timer_pause(timer);
 }
 
 static void nav_tick(lv_timer_t *timer)
 {
     orb_workspace_t *w = lv_timer_get_user_data(timer);
+    lv_timer_set_period(timer, w->nav_pending && w->nav_target == ORB_SHELL_HOME ? 1 : 16);
     uint32_t now = lv_tick_get(), dt = now - w->nav_at;
     w->nav_at = now;
-    if (!w->shown || !w->display_active) { lv_timer_pause(timer); return; }
+    if (!w->shown || !w->display_active) { nav_capture_stop(w); lv_timer_pause(timer); return; }
 
     if (!w->nav_benchmark && w->nav.touch.down && w->nav_input) {
         lv_point_t point; lv_indev_get_point(w->nav_input, &point);
@@ -929,6 +954,11 @@ static void nav_tick(lv_timer_t *timer)
         if (w->nav.touch.down) nav_handle(w, orb_nav_touch(&w->nav, ORB_NAV_TOUCH_TICK,
             point.x, point.y, now, false, false));
     }
+    if (w->nav_target_touch) {
+        if (w->nav_input && lv_indev_get_state(w->nav_input) == LV_INDEV_STATE_PRESSED) return;
+        nav_accept(w);
+    }
+    if (w->nav_pending && (w->nav_phase || w->nav_target == ORB_SHELL_HOME)) nav_prepare_async(w);
     orb_nav_tick(&w->nav, now);
     if (!w->nav.touch.down && !w->nav.rotary.flinging) {
         orb_round_list_scroll_finish(nav_scroll_owner(w));
@@ -936,16 +966,23 @@ static void nav_tick(lv_timer_t *timer)
         orb_app_host_rim_finish(w->home_host, true);
     }
     if (w->nav_presenting) {
-        if (w->nav_first_presented && !w->nav_live && !w->nav_back &&
+        if (!w->nav_pending && w->nav_first_presented && !w->nav_live && !w->nav_back &&
             !w->nav_benchmark && !w->nav_boundary) {
             nav_build_live(w);
             lv_obj_set_style_opa(w->page, LV_OPA_TRANSP, 0);
         }
-        bool changed = orb_nav_compositor_tick(w->compositor, dt);
+        /* Cold admission holds the complete source until the prepared native
+         * frame has filled the destination plane. No blank scaffold moves. */
+        bool changed = !(w->nav_pending && w->nav_scaffold) && orb_nav_compositor_tick(w->compositor, dt);
         nav_live_position(w, false);
         if (changed) lv_obj_invalidate(w->nav_overlay);
         if (w->nav_released && !orb_nav_compositor_active(w->compositor)) {
+            if (w->nav_pending) return;
             bool commit = orb_nav_compositor_committed(w->compositor);
+            if (commit && !w->nav_live && !w->nav_boundary && !w->nav_benchmark) {
+                nav_build_live(w);
+                if (!w->nav_live) return;
+            }
             if (commit) orb_home_host_departure(w->home_host, w->nav_target,
                 !w->fixture && !w->nav_benchmark, &w->home_fresh_entry);
             if (commit && w->nav_live && w->nav_source == ORB_SHELL_TIME && w->nav_target != ORB_SHELL_TIME)
@@ -998,42 +1035,32 @@ static void nav_tick(lv_timer_t *timer)
             delight_wake(w);
         }
     }
-    /* Warm neighbours are captured only while settled; no timer repaints an
-     * unchanged screen, and a drag never constructs content. */
-    if (!w->nav_presenting && !w->nav_pending && !w->nav.touch.down && !w->open.active &&
-        !w->opening && !w->render_pending && !w->nav_benchmark && w->page &&
-        !w->nav.rotary.flinging && !orb_round_list_scroll_active(nav_scroll_owner(w)) &&
-        (!nav_scroll_owner(w) || !lv_obj_is_scrolling(nav_scroll_owner(w)))) {
-        orb_nav_back_entry_t previous;
-        if (!nav_final_pose_ready(w)) return;
-        bool warm_back = orb_nav_back_peek(&w->nav, &previous) && previous.id != w->surface;
-        bool back_valid = false;
-        for (unsigned slot = 1; slot < ORB_NAV_SNAPSHOT_SLOTS; slot++)
-            back_valid |= warm_back && w->nav_cached[slot] == previous.id && !w->nav_apps_preview[slot] &&
-                orb_nav_compositor_valid(w->compositor, slot, w->nav_revision);
-        if (w->nav_cached[0] != w->surface || !orb_nav_compositor_valid(w->compositor, 0, w->nav_revision))
-            nav_capture(w, w->surface, 0);
-        else if (warm_back && !back_valid) nav_capture(w, previous.id, 1);
-        else if (w->surface == ORB_SHELL_FACE && !orb_nav_compositor_valid(w->compositor, 1, w->nav_revision))
-            nav_capture(w, ORB_SHELL_AGENTS, 1);
-        else if (w->surface == ORB_SHELL_FACE && !orb_nav_compositor_valid(w->compositor, 2, w->nav_revision))
-            nav_capture(w, ORB_SHELL_HOME, 2);
-        else if (!w->nav.rotary.flinging) lv_timer_pause(timer);
-    } else if (!w->nav_presenting && !w->nav_pending && !w->nav.touch.down &&
-               !w->nav.rotary.flinging && !w->open.active && !w->opening && !w->render_pending &&
-               (!w->list || !lv_obj_is_scrolling(w->list)))
-        lv_timer_pause(timer);
+    if (w->nav.touch.down || (w->nav_input && lv_indev_get_state(w->nav_input) == LV_INDEV_STATE_PRESSED) ||
+        w->nav.rotary.flinging || w->nav_pending || w->nav_presenting ||
+        w->open.active || w->opening || w->render_pending ||
+        orb_round_list_scroll_active(nav_scroll_owner(w)) ||
+        (nav_scroll_owner(w) && lv_obj_is_scrolling(nav_scroll_owner(w)))) nav_capture_stop(w);
+    nav_warm_tick(w, timer, now);
 }
 
 static void gesture(lv_event_t *e)
 {
     orb_workspace_t *w = lv_event_get_user_data(e);
-    if (lv_event_get_code(e) == LV_EVENT_PRESSED) orb_kit_motion_interrupt(w->root);
+    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+        home_prewarm_stop(w);
+        nav_capture_stop(w);
+        orb_kit_motion_interrupt(w->root);
+    }
     if (w->fixture || !w->compositor || !w->display_active) return;
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
     lv_point_t p; lv_indev_get_point(indev, &p);
     lv_event_code_t code = lv_event_get_code(e);
+
+    if (w->nav_target_touch && code != LV_EVENT_PRESSED) {
+        if (hypotf(p.x - w->nav.touch.start_x, p.y - w->nav.touch.start_y) >= 10) w->suppress_click = true;
+        return;
+    }
     if (code != LV_EVENT_PRESSED && indev == w->nav_input) {
         float dx = p.x - w->nav.touch.start_x, dy = p.y - w->nav.touch.start_y;
         /* Object events precede CLICKED, while the navigation timer may run
@@ -1044,8 +1071,9 @@ static void gesture(lv_event_t *e)
     /* Widget PRESS_LOST is not touch cancellation. The system recognizer
      * samples the indev until physical lift, even after leaving that widget. */
     if (code != LV_EVENT_PRESSED) return;
+    if (w->nav_pending && !w->nav_presenting) { w->suppress_click = true; lv_indev_wait_release(indev); return; }
     w->nav_input = indev;
-    w->suppress_click = false;
+    w->suppress_click = w->nav_pending;
     if (workspace_level(w) && lv_event_get_target_obj(e) == workspace_level(w)) {
         /* The kit slider owns its visible stroke. A second relative rim
          * owner would move the value twice during one contact. */
@@ -1058,20 +1086,25 @@ static void gesture(lv_event_t *e)
     if (w->nav_presenting) {
         lv_obj_t *hit = lv_event_get_target_obj(e);
         bool revealed = nav_destination_visible(w, p);
-        if (!revealed && hit != w->root && hit != w->page && lv_obj_is_clickable(hit)) {
+        if (!revealed && hit != w->root && hit != w->page && hit != w->nav_overlay && lv_obj_is_clickable(hit)) {
             w->suppress_click = true;
             lv_indev_wait_release(indev);
         }
-        if (w->nav_released && w->nav_live && revealed && hit != w->root && hit != w->page && lv_obj_is_clickable(hit)) {
+        if (!w->nav_pending && w->nav_released && w->nav_live && revealed && hit != w->root && hit != w->page && hit != w->nav_overlay && lv_obj_is_clickable(hit)) {
             /* Do not make a button wait for an animation. Its target tree
              * already exists, and the current dispatch remains valid. */
-            nav_accept(w);
+            /* Freeze presentation through CLICKED: accepting during DOWN
+             * moves the row away from its finger before its hit-test guard. */
+            w->nav_target_touch = true;
+            w->nav.touch.start_x = p.x; w->nav.touch.start_y = p.y;
+            orb_nav_compositor_drag(w->compositor, orb_nav_compositor_progress(w->compositor));
+            return;
         } else {
             /* Keep the current planes and position (HIG §6). The finger
              * takes over velocity; an unmoved lift retains the target. */
             float presentation = orb_nav_compositor_progress(w->compositor);
             w->nav_drag_origin = w->nav_boundary ? w->nav_boundary_distance / 466.f :
-                nav_logical_drag(w, presentation);
+                orb_nav_compositor_logical_drag(w->nav_reverse_prefix, presentation);
         }
     }
     /* The Face gallery owns holds; other blank content stays content (Design 2.0). */
@@ -1101,7 +1134,7 @@ static void gesture(lv_event_t *e)
         else if (w->nav_target == ORB_SHELL_CONTROL_CENTER) owner = ORB_NAV_GESTURE_CONTROL;
         if (orb_nav_touch_resume(&w->nav, owner, w->nav_drag_origin, w->nav_commit)) {
             w->nav_released = false;
-            orb_nav_compositor_drag(w->compositor, nav_presented_drag(w, w->nav_drag_origin));
+            orb_nav_compositor_drag(w->compositor, orb_workspace_page_progress(w->nav_pending && w->nav_scaffold, w->nav_reverse_prefix, w->nav_drag_origin));
         }
     }
     nav_handle(w, event);

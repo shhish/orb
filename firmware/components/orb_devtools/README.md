@@ -19,6 +19,7 @@ scripts/orb-dev.sh press boot hold       # synthetic listening-feedback preview,
 scripts/orb-dev.sh profile 400           # LVGL ftrace, when the built-in profiler is enabled
 scripts/orb-dev.sh bench_open apps       # Face → Apps; run first to retain its cold visit
 scripts/orb-dev.sh bench_open play       # Apps → Play (also dot, agents, back)
+scripts/orb-dev.sh bench_launch marble   # Play picker → launch game, measure & exit (beads, orbit, ring-snake, pop)
 scripts/orb-dev.sh bench_game marble 16000 # also beads, orbit, ring-snake, pop
 scripts/orb-dev.sh bench_nav slide-left 16000 # real cached shell navigation
 ```
@@ -331,6 +332,31 @@ spring duration plus one measured panel interval and internal minimum at least
 completion against their sum. A missing/stale TE sample is zero and produces
 `transition_pass:null`, never a fabricated panel interval. Host tests do not
 establish those targets.
+
+`bench_launch marble|beads|orbit|ring-snake|pop` measures the owner's path into
+a game: it navigates to the Play picker, selects the game, drains the display
+and sends the picker art (`view->art[1]`) the same `LV_EVENT_CLICKED` a tap
+reaches, so registry admission, app start, task creation and view construction
+all run as in production. Timing starts at that activation and excludes the
+touch poll in front of it (at most one 10 ms sample). Saved scores and the
+Marble garden are read as in a real launch; benchmark mode only suppresses
+every score and garden write.
+
+The emitted `@@ORBDEV LAUNCH` receipt reports:
+- `game=<name>`
+- `input_to_first_changed_band_us`: activation to the first changed display band
+- `input_to_first_changed_frame_us`: activation to the first complete changed frame
+- `input_to_first_game_frame_us`: activation to the game's first presented pose
+- `transition_end_us`: activation to the settled game presentation
+- `draw_us`, `frames`: draw time and completed display frames during the launch
+- `alloc_failures`: font and glass-mask allocation failures during the launch
+- `internal_low`, `dma_low`, `psram_low`: lowest free memory sampled every 5 ms
+  during the whole run (the heap's own minimum is since boot)
+
+Once the game is active and its first frame is presented, it exits the game the
+way the Back button does, emits a `@@ORBDEV LAUNCH_BACK` receipt ending on the
+Play picker, restores the prior screen if the benchmark started elsewhere, and
+emits `@@ORBDEV OK bench_launch <name>`.
 
 For a lead-owned same-source before/after run, set `ORB_BENCH_VERSION` to the
 current dev-feed version (these USB experiment images must never be published).

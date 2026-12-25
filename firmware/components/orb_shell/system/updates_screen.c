@@ -6,13 +6,17 @@
 #include "orb_kit_effects.h"
 #include "orb_kit_pages.h"
 #include "orb_page.h"
+#include "orb_screen_build.h"
 #include "orb_input.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-typedef struct { lv_obj_t *list; } updates_state_t;
+typedef struct {
+    lv_obj_t *title, *list, *version, *detail, *check;
+    orb_updates_model_t model;
+} updates_state_t;
 
 static void clicked(lv_event_t *event)
 {
@@ -28,52 +32,94 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     (void)args;
     updates_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
+    unsigned chunk = 0;
     lv_obj_set_clickable(root, false);
     lv_obj_set_event_bubble(root, true);
-    orb_updates_model_t model = {0};
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context, ORB_SHELL_UPDATES, &projection) &&
-        projection.model && projection.model->data && projection.model->size == sizeof(model))
-        memcpy(&model, projection.model->data, sizeof(model));
-    lv_obj_t *title = orb_kit_rim_title_create(root, "Updates", ORB_KIT_CODEX);
-    lv_obj_t *disc = orb_kit_disc_create(root, ORB_KIT_DISC_STANDARD,
-        ORB_KIT_ACCENT_FILL, ORB_KIT_CODEX, ORB_ICON_UPLOAD);
-    if (!title || !disc) return false;
-    lv_obj_set_pos(disc, 193, 84); lv_obj_set_clickable(disc, false);
-    char version[64];
-    const char *start = model.firmware_version;
-    if (*start == 'v') start++;
-    unsigned length = 0;
-    while ((start[length] >= '0' && start[length] <= '9') || start[length] == '.') length++;
-    if (length && start[length - 1] != '.') snprintf(version, sizeof(version), "Orb %.*s", length, start);
-    else snprintf(version, sizeof(version), "Orb development");
-    orb_kit_page_label(root, version, ORB_TEXT_TITLE3, true, 233, 184, 340, 1, ORB_LABEL);
-    state->list = orb_kit_detail_page(root, &(orb_kit_detail_page_config_t){
-        .top = 242, .height = 84, .system = true, .arc = true});
-    if (!state->list) return false;
-    orb_kit_paragraph(state->list, !model.online ? "Connect your Mac to check for updates." :
-        model.pending ? "Checking for updates…" :
-        model.result[0] ? model.result : "Check for software from your Mac.",
-        ORB_TEXT_FOOTNOTE2, false, 0, ORB_KIT_SECONDARY, true);
-    orb_kit_breathe_since(lv_obj_get_child(state->list, -1), model.online && model.pending, model.wait_started);
-    lv_obj_set_style_text_opa(state->list, ORB_KIT_SECONDARY_OPA, 0);
-    lv_obj_t *check = orb_kit_button_primary_create(root, "Check now", ORB_KIT_CODEX);
-    if (!check) return false;
-    lv_obj_update_layout(check);
-    lv_obj_set_pos(check, 233 - lv_obj_get_width(check) / 2, 380 - lv_obj_get_height(check) / 2);
-    lv_obj_set_user_data(check, (void *)(intptr_t)ORB_SYSTEM_CHECK_UPDATE);
-    lv_obj_set_event_bubble(check, true);
-    lv_obj_add_event_cb(check, clicked, LV_EVENT_CLICKED, instance);
-    if (!model.online || model.pending) lv_obj_add_state(check, LV_STATE_DISABLED);
-    orb_screen_page_bind(instance, state->list, title);
+    if (orb_screen_build_first(instance)) {
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context, ORB_SHELL_UPDATES, &projection) &&
+            projection.model && projection.model->data && projection.model->size == sizeof(state->model))
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+    }
+    orb_updates_model_t model = state->model;
+    ORB_SCREEN_BUILD(instance, chunk, 10) {
+            state->title = orb_kit_rim_title_create(root, "Updates", ORB_KIT_CODEX);
+            if (!state->title) return false;
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 6) {
+        lv_obj_t *disc = orb_kit_disc_create(root, ORB_KIT_DISC_STANDARD,
+            ORB_KIT_ACCENT_FILL, ORB_KIT_CODEX, ORB_ICON_UPLOAD);
+        if (!disc) return false;
+        lv_obj_set_pos(disc, 193, 84); lv_obj_set_clickable(disc, false);
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 4) {
+        char version[64];
+        const char *start = model.firmware_version;
+        if (*start == 'v') start++;
+        unsigned length = 0;
+        while ((start[length] >= '0' && start[length] <= '9') || start[length] == '.') length++;
+        if (length && start[length - 1] != '.') snprintf(version, sizeof(version), "Orb %.*s", length, start);
+        else snprintf(version, sizeof(version), "Orb development");
+        state->version = orb_kit_page_label(root, version, ORB_TEXT_TITLE3, true, 233, 184, 340, 1, ORB_LABEL);
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 3) {
+        state->list = orb_kit_detail_page(root, &(orb_kit_detail_page_config_t){
+            .top = 242, .height = 84, .system = true, .arc = true});
+        if (!state->list) return false;
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 5) {
+        orb_kit_paragraph(state->list, !model.online ? "Connect your Mac to check for updates." :
+            model.pending ? "Checking for updates…" :
+            model.result[0] ? model.result : "Check for software from your Mac.",
+            ORB_TEXT_FOOTNOTE2, false, 0, ORB_KIT_SECONDARY, true);
+        state->detail = lv_obj_get_child(state->list, -1);
+        orb_kit_breathe_since(state->detail, model.online && model.pending, model.wait_started);
+        lv_obj_set_style_text_opa(state->list, ORB_KIT_SECONDARY_OPA, 0);
+    }
+    ORB_SCREEN_BUILD(instance, chunk, 7) {
+        lv_obj_t *check = state->check = orb_kit_button_primary_create(root, "Check now", ORB_KIT_CODEX);
+        if (!check) return false;
+        lv_obj_update_layout(check);
+        lv_obj_set_pos(check, 233 - lv_obj_get_width(check) / 2, 380 - lv_obj_get_height(check) / 2);
+        lv_obj_set_user_data(check, (void *)(intptr_t)ORB_SYSTEM_CHECK_UPDATE);
+        lv_obj_set_event_bubble(check, true);
+        lv_obj_add_event_cb(check, clicked, LV_EVENT_CLICKED, instance);
+        if (!model.online || model.pending) lv_obj_add_state(check, LV_STATE_DISABLED);
+        state->model = model;
+        orb_screen_page_bind(instance, state->list, state->title);
+    }
     return true;
 }
 
 static void update(orb_screen_instance_t *instance, const orb_screen_update_t *value)
 {
-    /* Status publication still schedules the original outer full render. */
-    (void)instance; (void)value;
+    updates_state_t *state = orb_screen_state(instance);
+    if (!value->model || value->model->size != sizeof(orb_updates_model_t)) return;
+    const orb_updates_model_t *model = value->model->data;
+    if (!memcmp(&state->model, model, sizeof(*model))) return;
+    state->model = *model;
+    char version[64];
+    const char *start = model->firmware_version;
+    if (*start == 'v') start++;
+    unsigned length = 0;
+    while ((start[length] >= '0' && start[length] <= '9') || start[length] == '.') length++;
+    if (length && start[length - 1] != '.') snprintf(version, sizeof(version), "Orb %.*s", length, start);
+    else snprintf(version, sizeof(version), "Orb development");
+    if (strcmp(lv_label_get_text(state->version), version)) lv_label_set_text(state->version, version);
+    const char *text = !model->online ? "Connect your Mac to check for updates." :
+        model->pending ? "Checking for updates…" : model->result[0] ? model->result : "Check for software from your Mac.";
+    if (strcmp(lv_label_get_text(state->detail), text)) {
+        lv_label_set_text(state->detail, text);
+        lv_obj_set_width(state->detail, lv_obj_get_width(state->list) - 12);
+        orb_kit_label_balance(state->detail);
+    }
+    orb_kit_breathe_since(state->detail, model->online && model->pending, model->wait_started);
+    if (!model->online || model->pending) {
+        lv_obj_remove_state(state->check, LV_STATE_HOVERED | LV_STATE_FOCUSED);
+        lv_obj_add_state(state->check, LV_STATE_DISABLED);
+    }
+    else lv_obj_remove_state(state->check, LV_STATE_DISABLED);
 }
 static void destroy(orb_screen_instance_t *instance) { (void)instance; }
 static bool save(const orb_screen_instance_t *instance, orb_screen_context_t *context, size_t capacity)

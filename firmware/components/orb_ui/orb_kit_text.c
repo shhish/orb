@@ -148,6 +148,7 @@ static void balance_apply(lv_obj_t *label, kit_balance_t *state);
 static void balance_event(lv_event_t *event)
 {
     kit_balance_t *state = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, orb_ui_reclaim_size(state, sizeof(*state)))) return;
     lv_event_code_t code = lv_event_get_code(event);
     if (code == LV_EVENT_DELETE) orb_ui_free(state);
     else if (!state->updating && (code == LV_EVENT_SIZE_CHANGED || code == LV_EVENT_STYLE_CHANGED))
@@ -461,16 +462,21 @@ void orb_kit_reader_fades(lv_obj_t *reader, int32_t *top, int32_t *bottom)
     }
 }
 
+bool orb_kit_reader_invalidate(lv_obj_t *reader)
+{
+    for (unsigned i = 0; i < KIT_SNAP_READERS; i++) {
+        if (s_snap[i].reader != reader || !reader) continue;
+        s_snap[i].dirty = true;
+        return true;
+    }
+    return false;
+}
+
 void orb_kit_reader_snap(lv_obj_t *reader)
 {
-    if (!reader) return;
-    /* This fork's label setters emit no text-change event. Repeat this call
-     * after changing label text so cached ink updates even at a fixed size. */
-    for (unsigned i = 0; i < KIT_SNAP_READERS; i++) {
-        if (s_snap[i].reader != reader) continue;
-        s_snap[i].dirty = true;
-        return;
-    }
+    /* Label setters emit no text-change event; repeated calls refresh ink at
+     * a fixed size. Admission only invalidates existing readers, not lists. */
+    if (!reader || orb_kit_reader_invalidate(reader)) return;
     lv_display_t *display = lv_obj_get_display(reader);
     if (display && display != s_snap_display) {
         if (s_snap_display) lv_display_remove_event_cb_with_user_data(s_snap_display, snap_run, NULL);

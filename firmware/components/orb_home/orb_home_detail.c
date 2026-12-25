@@ -312,6 +312,8 @@ static void wake(orb_home_detail_t *v)
 static void deleted(lv_event_t *event)
 {
     orb_home_detail_t *v = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, sizeof(*v) + lv_mem_get_size(v->timer))) return;
+    if (lv_event_get_code(event) != LV_EVENT_DELETE) return;
     lv_timer_delete(v->timer);
     orb_home_payload_destroy(v,sizeof(*v)-sizeof(v->snapshot),sizeof(v->snapshot));
 }
@@ -335,7 +337,7 @@ orb_home_detail_t *orb_home_detail_create(lv_obj_t *parent, const char *id, cons
     v->timer = lv_timer_create(timer_tick,16,v);
     if (!v->timer) { lv_obj_delete(v->root); orb_home_payload_destroy(v,sizeof(*v)-sizeof(v->snapshot),sizeof(v->snapshot)); return NULL; }
     lv_timer_pause(v->timer);
-    lv_obj_add_event_cb(v->root,deleted,LV_EVENT_DELETE,v);
+    lv_obj_add_event_cb(v->root,deleted,LV_EVENT_ALL,v);
     orb_home_detail_poll(v);
     if (!v->content) orb_home_detail_build(v);
     return v;
@@ -384,7 +386,7 @@ void orb_home_detail_poll(orb_home_detail_t *v)
     bool failed_now = v->snapshot.error[0] && !strcmp(v->snapshot.error_id,v->id);
     if (failed_now && !failed_before) {
         v->failure_visible = true; v->failure_at = lv_tick_get(); wake(v);
-        if (pending_before || v->content) orb_sound_play(ORB_SOUND_FAILED);
+        if ((pending_before || v->content) && lv_obj_is_visible(v->root)) orb_sound_play(ORB_SOUND_FAILED);
     } else if (!failed_now) v->failure_visible = false;
     if (v->page == 2 && scenes_before != scene_signature(&v->snapshot)) {
         const orb_home_accessory_t *current = orb_home_find(&v->snapshot,v->id);
@@ -412,7 +414,8 @@ void orb_home_detail_poll(orb_home_detail_t *v)
     v->available = available;
     if (a) v->accessory = *a;
     if (a && a->kind == ORB_HOME_LOCK && pending_before && !a->pending &&
-        !failed && orb_home_detail_ready(&v->snapshot) && (a->state.present & ORB_HOME_LOCKED))
+        !failed && orb_home_detail_ready(&v->snapshot) && (a->state.present & ORB_HOME_LOCKED) &&
+        lv_obj_is_visible(v->root))
         orb_sound_play(ORB_SOUND_DONE);
     if (rebuild) orb_home_detail_build(v);
     else orb_home_detail_refresh(v,true);
@@ -525,4 +528,9 @@ void orb_home_detail_system_navigation(orb_home_detail_t *v, bool enabled)
     hold_cancel(v);
     v->system_navigation = enabled;
     v->system_touch = false;
+}
+
+void orb_home_detail_suspend(orb_home_detail_t *v)
+{
+    if (v) lv_timer_pause(v->timer);
 }

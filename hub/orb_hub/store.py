@@ -141,6 +141,12 @@ class Store:
             (json.dumps(state), now_ms(), device_id),
         )
 
+    def latest_battery(self, device_id: str):
+        return self._db.execute(
+            "SELECT pct, usb FROM battery_samples WHERE device_id = ? AND pct >= 0 ORDER BY at DESC LIMIT 1",
+            (device_id,),
+        ).fetchone()
+
     def record_battery(
         self,
         device_id: str,

@@ -39,7 +39,7 @@ typedef struct {
 
 typedef struct {
     uint64_t raw_at_ms, down_at_ms, release_at_ms;
-    bool raw, held, hold_sent, pending_short, second_press, consumed;
+    bool raw, held, hold_sent, pending_short, second_press, consumed, double_enabled;
 } orb_button_state_t;
 
 typedef struct {
@@ -54,6 +54,9 @@ typedef struct {
 } orb_buttons_t;
 
 void orb_buttons_init(orb_buttons_t *buttons);
+/* Defaults: PWR has a distinct double action, BOOT releases SHORT immediately.
+ * Set between gestures if a context introduces a distinct double action. */
+void orb_buttons_set_double_enabled(orb_buttons_t *buttons, orb_button_t button, bool enabled);
 /* pressed_mask uses bit 0=PWR, bit 1=BOOT, matching ORB_BTN_* on the board.
  * Replay captured GPIO edges in order, then service debounce/gesture deadlines;
  * no periodic poll is needed without a contact or pending gesture. */

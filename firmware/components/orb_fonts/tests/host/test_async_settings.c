@@ -3,6 +3,7 @@
 #include "orb_fonts.h"
 #include "orb_kit.h"
 #include "orb_ui.h"
+#include "orb_glass_cache.h"
 #include "sim_display.h"
 #include "../../../orb_ui/orb_ui_private.h"
 #define ESP_PLATFORM 1
@@ -273,11 +274,23 @@ int xTaskCreateWithCaps(void (*entry)(void *), const char *name, unsigned stack,
 TaskHandle_t xTaskGetCurrentTaskHandle(void) { return s_running; }
 void xTaskNotifyGive(TaskHandle_t task) { assert(task == &s_main_identity); s_notifications++; }
 
+/* B2 restores geometry through idle slots, after the font commit releases its
+ * UI ownership. Keep charging the settled visible working set in this fixture. */
+static void settle_glass(void)
+{
+    for (unsigned i = 0; i < 16; i++) { lv_tick_inc(16); lv_timer_handler(); }
+}
+
 static void work(void)
 {
     assert(s_notifications);
     s_notifications = 0;
+    orb_glass_build_stats_t masks_before, masks_after;
+    orb_glass_build_stats(&masks_before);
     s_running = &s_main_identity; orb_fonts_service(); s_running = &s_ui_identity;
+    orb_glass_build_stats(&masks_after);
+    assert(masks_after.builds == masks_before.builds); /* restoration is lookup-only */
+    if (s_required_masks) settle_glass();
     if (s_deferred_raster) {
         lv_obj_raster_prepare(s_deferred_raster);
         assert(lv_obj_raster_ready(s_deferred_raster)); /* after old-font retirement */
@@ -590,6 +603,9 @@ int main(int argc, char **argv)
     assert(orb_fonts_preload_default() == ORB_FONTS_OK); /* pointer-table OOM can retry */
     s_boot_loading = false;
     assert(sim_display_create()); orb_ui_init(NULL);
+    /* This ownership fixture has synthetic queued layers; it does not run a
+     * panel refresh. Idle geometry preparation must not submit those layers. */
+    lv_display_delete_refr_timer(lv_display_get_default());
     orb_fonts_set_cache_callbacks(orb_glass_cache_suspend, orb_glass_cache_resume);
     lv_obj_t *root = lv_screen_active();
     orb_glass_cache_prewarm();
@@ -599,13 +615,31 @@ int main(int argc, char **argv)
         lv_obj_set_size(control, shapes[i][0], shapes[i][1]);
         orb_glass_apply(control, ORB_GLASS_REGULAR, lv_color_white());
         if (i < 2) orb_glass_kit_press(control, 0);
-        if (i == 1) lv_obj_set_hidden(control, true); /* hidden controls keep leases too */
+        if (i == 1) lv_obj_set_hidden(control, true); /* hidden controls release their leases */
     }
     orb_glass_cache_suspend(); orb_glass_cache_clear(); orb_glass_cache_resume();
     orb_glass_build_stats_t masks;
     orb_glass_build_stats(&masks);
-    assert(masks.bytes > 200000); /* every original visible/hidden lease restored */
-    s_required_masks = masks.bytes;
+    assert(masks.entries == 0 && masks.bytes < 8192); /* no synchronous rebuild */
+    size_t mask_table_bytes = masks.bytes;
+    settle_glass();
+    orb_glass_build_stats(&masks);
+    size_t mask_count = orb_glass_masks_inventory(NULL, 0);
+    assert(mask_count == masks.entries && mask_count >= 3); /* visible rest + lazy press sizes */
+    orb_glass_mask_info_t *mask_inventory = calloc(mask_count, sizeof(*mask_inventory));
+    assert(mask_inventory);
+    assert(orb_glass_masks_inventory(mask_inventory, mask_count) == mask_count);
+    /* Compact payloads depend on occupied spans, not dense plane dimensions.
+     * Derive the restoration charge from real residents plus the retained table. */
+    s_required_masks = mask_table_bytes;
+    for (size_t i = 0; i < mask_count; i++) {
+        assert(mask_inventory[i].bytes > 0);
+        s_required_masks += mask_inventory[i].bytes;
+    }
+    free(mask_inventory);
+    assert(masks.bytes == s_required_masks);
+    printf("mask inventory: entries=%zu table=%zu payload=%zu total=%zu\n",
+        mask_count, mask_table_bytes, s_required_masks - mask_table_bytes, s_required_masks);
     s_deferred_raster = lv_obj_create(root);
     lv_obj_set_size(s_deferred_raster, 100, 50);
     lv_obj_set_raster(s_deferred_raster, true);

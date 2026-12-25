@@ -138,7 +138,7 @@ static void face_down(void)
     pose(&t, 180, 1);
     orb_power_snapshot_t s = orb_power_get_snapshot(&t.power);
     CHECK(s.face_down && s.silent && !s.panel_on && s.state == ORB_POWER_SLEEP);
-    CHECK(!orb_power_wake(&t.power, ORB_POWER_WAKE_TOUCH, t.next_ms).accepted);
+    CHECK(!orb_power_wake(&t.power, ORB_POWER_WAKE_ATTENTION, t.next_ms).accepted);
     CHECK(!orb_power_imu_sample(&t.power, NAN, 0, 0, t.next_ms));
     t.next_ms += 50;
     CHECK(t.power.motion.face_down);

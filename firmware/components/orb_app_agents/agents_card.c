@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "agents_internal.h"
 
 int agents_mono_command(lv_obj_t *chip, const char *command)
@@ -25,46 +27,59 @@ void agents_nested_rows_scroll(lv_event_t *event)
         lv_obj_send_event(lv_event_get_user_data(event), LV_EVENT_SCROLL, NULL);
 }
 
-/* Choice rows share the card's reading viewport. Grant scopes are risky:
- * neutral grey with one unlock symbol, never provider-tinted (review #3). */
-int agents_options(agents_state_t *w, lv_obj_t *area, const orb_card_t *c,
-                          bool grants, int y, int skip, int second_skip)
+/* Choice rows keep their original reading flow. Preparing each source follows
+ * row creation, so neither an extra grant nor a long question is a giant unit. */
+static void options(agents_state_t *w, const orb_card_t *c, bool grants, int skip, int second_skip)
 {
-    lv_obj_t *choices = agents_plain(area);
-    unsigned count = c->options_count - (skip >= 0) - (second_skip >= 0);
-    lv_obj_set_pos(choices, 0, y + 12);
-    lv_obj_set_size(choices, 466, count * 84);
+    orb_build_plan_t *plan = orb_screen_build_plan(w->instance);
+    ORB_BUILD_PART(plan) {
+        w->card_choices = agents_plain(w->card_area);
+        unsigned count = c->options_count - (skip >= 0) - (second_skip >= 0);
+        lv_obj_set_pos(w->card_choices, 0, w->card_y + 12);
+        lv_obj_set_size(w->card_choices, 466, count * 84);
+    }
     const orb_session_t *session = agents_target(w, c->session);
     for (unsigned i = 0; i < c->options_count; i++) {
         if ((int)i == skip || (int)i == second_skip) continue;
-        orb_kit_row_config_t config = {.title = c->options[i].label,
-            .glyph = grants ? ORB_ICON_LOCK_OPEN : ORB_ICON_CHAT,
-            .accent = grants || !session ? ORB_KIT_GREY : agents_colour(session->agent)};
-        lv_obj_t *row = orb_kit_row_create(choices, &config);
-        lv_obj_set_user_data(row, (void *)(intptr_t)(ACT_OPTION + i));
-        lv_obj_set_event_bubble(row, true);
-        lv_obj_add_event_cb(row, agents_clicked, LV_EVENT_CLICKED, w);
-        if (!agents_ready(w)) orb_kit_row_set_enabled(row, false);
+        ORB_BUILD_PART(plan) {
+            lv_obj_t *row = orb_kit_row_create(w->card_choices, &(orb_kit_row_config_t){
+                .title = c->options[i].label, .glyph = grants ? ORB_ICON_LOCK_OPEN : ORB_ICON_CHAT,
+                .accent = grants || !session ? ORB_KIT_GREY : agents_colour(session->agent)});
+            lv_obj_set_user_data(row, (void *)(intptr_t)(ACT_OPTION + i));
+            lv_obj_set_event_bubble(row, true);
+            lv_obj_add_event_cb(row, agents_clicked, LV_EVENT_CLICKED, w);
+            if (!agents_ready(w)) orb_kit_row_set_enabled(row, false);
+        }
     }
-    orb_kit_list_apply(choices);
-    lv_obj_add_event_cb(area, agents_nested_rows_scroll, LV_EVENT_SCROLL, choices);
-    /* Shared AX rows can grow beyond their minimum cadence. Keep the
-     * following context after the resolved row group, never over its ink. */
-    lv_obj_update_layout(choices);
-    return lv_obj_get_y(choices) + lv_obj_get_height(choices);
+    ORB_BUILD_PART(plan) {
+        if (plan && orb_build_active()) orb_kit_list_apply_deferred(w->card_choices);
+        else orb_kit_list_apply(w->card_choices);
+        lv_obj_add_event_cb(w->card_area, agents_nested_rows_scroll, LV_EVENT_SCROLL, w->card_choices);
+        lv_obj_update_layout(w->card_choices);
+        w->card_y = lv_obj_get_y(w->card_choices) + lv_obj_get_height(w->card_choices);
+    }
+    (void)orb_screen_kit_prepare(plan, w->card_choices, NULL);
 }
 
-/* Review #28: a selected card that left the model uses the status template,
- * titled by its source rather than a guessed card kind. Final states end on Done. */
 void agents_card_gone(agents_state_t *w, const orb_notification_record_t *recent)
 {
-    agents_chrome_clear(w);
-    if (recent && recent->source[0])
-        w->heading = orb_kit_rim_title_create(w->page, recent->source, ORB_KIT_SECONDARY);
-    orb_card_gone_t gone = orb_card_gone(w->model, w->card, agents_ready(w)); /* Review #14: Expired is final. */
+    orb_build_plan_t *plan = orb_screen_build_plan(w->instance);
+    ORB_BUILD_PART(plan) {
+        agents_chrome_clear(w);
+        if (recent && recent->source[0])
+            w->heading = orb_kit_rim_title_create_lazy(w->page, recent->source, ORB_KIT_SECONDARY);
+    }
+    orb_card_gone_t gone = orb_card_gone(w->model, w->card, agents_ready(w));
     bool final = !strcmp(gone.title, "Expired") || !strcmp(gone.title, "Canceled");
-    agents_status(w, gone.glyph, gone.title, gone.detail, final);
-    if (final) agents_capsule(w, "Done", ACT_RESULT_DONE, 233, 380, false, ORB_KIT_GREY);
+    if (!orb_screen_kit_state(plan, w->page, &w->agent_empty, &w->state_phase, &(orb_kit_state_config_t){
+        .glyph = gone.glyph, .title = gone.title, .detail = gone.detail,
+        .secondary = ORB_KIT_SECONDARY, .secondary_opa = ORB_KIT_SECONDARY_OPA,
+        .top = 88, .bottom = final ? 292 : 378,
+    })) return;
+    ORB_BUILD_PART(plan) {
+        agents_state_wait(w, w->agent_empty, gone.title, 0);
+        if (final) agents_capsule(w, "Done", ACT_RESULT_DONE, 233, 380, false, ORB_KIT_GREY);
+    }
 }
 
 void agents_card_result(agents_state_t *w, const orb_card_t *c, const orb_notification_record_t *receipt)
@@ -74,120 +89,138 @@ void agents_card_result(agents_state_t *w, const orb_card_t *c, const orb_notifi
     orb_result_copy_t copy = orb_answer_result(queued, resolved, resolved ? &receipt->result : &none);
     char identity[ORB_MODEL_CARD_ID_MAX + 12];
     snprintf(identity, sizeof(identity), "result:%s", c ? c->id : w->card);
-    /* Try again only where the live card can still take a fresh answer. */
     agents_result(w, &copy, receipt ? receipt->decision : NULL,
-                  resolved ? receipt->result.answer.text : NULL, ORB_SHELL_CARD, identity,
-                  agents_ready(w));
+        resolved ? receipt->result.answer.text : NULL, ORB_SHELL_CARD, identity, agents_ready(w));
 }
 
-/* HIG §§7/9: the exact request stays above equal-status neutral Deny/Allow
- * capsules with no default, tint, timer or synthetic grant. Extra grant
- * scopes follow the command as neutral rows in the same reading flow. */
-lv_obj_t *agents_approval_review(agents_state_t *w, const orb_card_t *c, int deny, int allow)
+static void approval_review(agents_state_t *w, const orb_card_t *c, int deny, int allow)
 {
+    orb_build_plan_t *plan = orb_screen_build_plan(w->instance);
     unsigned extras = c->options_count - (deny >= 0) - (allow >= 0);
-    lv_obj_t *denial = deny >= 0 ? agents_capsule(w, "Deny", ACT_OPTION + deny, 233, 380, false, ORB_KIT_GREY) : NULL;
-    lv_obj_t *permission = allow >= 0 ? agents_capsule(w, c->options[allow].label, ACT_OPTION + allow,
-                                                       233, 380, false, ORB_KIT_GREY) : NULL;
-    int top = denial && permission ? agents_pair(denial, permission) : 380 - ORB_KIT_SECONDARY_H / 2;
-    int reading_top = agents_ready(w) ? 112 : 148;
-    lv_obj_t *area = agents_reading(w, extras ? 0 : 60, reading_top,
-                                   extras ? 466 : 346, top - 12 - reading_top);
-    lv_obj_t *content = area;
-    if (extras) {
-        content = agents_plain(area); lv_obj_set_width(content, 346); lv_obj_set_pos(content, 60, 0);
+    ORB_BUILD_PART(plan) {
+        w->card_bottom = deny >= 0 ? agents_capsule(w, "Deny", ACT_OPTION + deny, 233, 380, false, ORB_KIT_GREY) : NULL;
     }
-    /* Risk context is reviewable in full, including a long title. */
-    int y = agents_orb_kit_paragraph(content, c->title, ORB_TEXT_HEADLINE, true, 0, ORB_LABEL, true) + 12;
-    lv_obj_t *chip = agents_plain(content);
-    lv_obj_set_width(chip, 310); lv_obj_set_pos(chip, 18, y);
-    /* The command is plain content, never a bespoke action capsule. */
-    int h = agents_mono_command(chip, c->body[0] ? c->body : c->detail);
-    lv_obj_set_height(chip, h); y += h + 10;
-    if (c->body[0] && c->detail[0])
-        y = agents_orb_kit_paragraph(content, c->detail, ORB_TEXT_FOOTNOTE2, false, y, ORB_KIT_SECONDARY, true);
-    if (c->reply && agents_ready(w))
-        y = agents_orb_kit_paragraph(content, "Hold BOOT to talk", ORB_TEXT_FOOTNOTE2, false, y + 8, ORB_KIT_SECONDARY, true);
-    if (extras) {
-        lv_obj_set_height(content, y);
-        agents_options(w, area, c, true, y, deny, allow);
+    ORB_BUILD_PART(plan) {
+        w->card_other = allow >= 0 ? agents_capsule(w, c->options[allow].label, ACT_OPTION + allow,
+            233, 380, false, ORB_KIT_GREY) : NULL;
     }
-    orb_kit_scroll_arc_attach(area);
-    agents_reading_restore(w, area, ORB_SHELL_CARD, c->id);
-    return denial ? denial : permission;
+    ORB_BUILD_PART(plan) {
+        int top = w->card_bottom && w->card_other ? agents_pair(w->card_bottom, w->card_other) : 380 - ORB_KIT_SECONDARY_H / 2;
+        int reading_top = agents_ready(w) ? 112 : 148;
+        w->card_area = agents_reading(w, extras ? 0 : 60, reading_top, extras ? 466 : 346, top - 12 - reading_top);
+        w->card_content = w->card_area;
+        if (extras) {
+            w->card_content = agents_plain(w->card_area);
+            lv_obj_set_width(w->card_content, 346); lv_obj_set_pos(w->card_content, 60, 0);
+        }
+    }
+    ORB_BUILD_PART(plan) {
+        w->card_y = agents_orb_kit_paragraph(w->card_content, c->title, ORB_TEXT_HEADLINE, true, 0, ORB_LABEL, true) + 12;
+    }
+    ORB_BUILD_PART(plan) {
+        w->card_chip = agents_plain(w->card_content);
+        lv_obj_set_width(w->card_chip, 310); lv_obj_set_pos(w->card_chip, 18, w->card_y);
+        int height = agents_mono_command(w->card_chip, c->body[0] ? c->body : c->detail);
+        lv_obj_set_height(w->card_chip, height); w->card_y += height + 10;
+    }
+    ORB_BUILD_PART(plan) {
+        if (c->body[0] && c->detail[0])
+            w->card_y = agents_orb_kit_paragraph(w->card_content, c->detail, ORB_TEXT_FOOTNOTE2, false, w->card_y, ORB_KIT_SECONDARY, true);
+    }
+    ORB_BUILD_PART(plan) {
+        if (c->reply && agents_ready(w))
+            w->card_y = agents_orb_kit_paragraph(w->card_content, "Hold BOOT to talk", ORB_TEXT_FOOTNOTE2, false, w->card_y + 8, ORB_KIT_SECONDARY, true);
+        if (extras) lv_obj_set_height(w->card_content, w->card_y);
+    }
+    if (extras) {
+        options(w, c, true, deny, allow);
+        if (plan && plan->yielded) return;
+    }
+    ORB_BUILD_PART(plan) {
+        orb_kit_scroll_arc_attach(w->card_area);
+        agents_reading_restore(w, w->card_area, ORB_SHELL_CARD, c->id);
+        if (!w->card_bottom) w->card_bottom = w->card_other;
+    }
 }
 
-/* Review #26: a question leads with its choices, right under the title, so
- * the first one is visible at rest at every text size; its context follows.
- * The cancel role is Dismiss (glossary §3.4: Deny is for approvals). */
-lv_obj_t *agents_question_review(agents_state_t *w, const orb_card_t *c, int cancel)
+static void question_review(agents_state_t *w, const orb_card_t *c, int cancel)
 {
+    orb_build_plan_t *plan = orb_screen_build_plan(w->instance);
     bool message = c->kind == ORB_CARD_MESSAGE || c->kind == ORB_CARD_ATTENTION;
     bool fixed_cancel = cancel >= 0 && !(message && c->reply);
-    lv_obj_t *bottom = NULL;
-    if (fixed_cancel) bottom = agents_capsule(w, "Dismiss", ACT_OPTION + cancel, 233, 380, false, ORB_KIT_GREY);
-    if (message && c->reply) bottom = agents_capsule(w, "Reply", ACT_REPLY, 233, 380, false, ORB_KIT_GREY);
-    lv_obj_t *area = agents_reading(w, 0, 140, 466, bottom ? 190 : 266);
-    lv_obj_t *question = agents_plain(area);
-    lv_obj_set_pos(question, 60, 0); lv_obj_set_width(question, 346);
-    int y = agents_orb_kit_paragraph(question, c->title, ORB_TEXT_HEADLINE, true, 0, ORB_LABEL, true);
-    /* A long question must not consume the first choice's reading lane.
-     * Keep its complete title with the context below the options. */
-    bool long_title = y > 96;
-    if (long_title) {
-        lv_obj_clean(question);
-        y = agents_orb_kit_paragraph(question, "Choose an option", ORB_TEXT_HEADLINE, true, 0, ORB_LABEL, true);
+    ORB_BUILD_PART(plan) {
+        w->card_bottom = NULL;
+        if (fixed_cancel) w->card_bottom = agents_capsule(w, "Dismiss", ACT_OPTION + cancel, 233, 380, false, ORB_KIT_GREY);
+        if (message && c->reply) w->card_bottom = agents_capsule(w, "Reply", ACT_REPLY, 233, 380, false, ORB_KIT_GREY);
     }
-    lv_obj_set_height(question, y);
-    y = agents_options(w, area, c, false, y, fixed_cancel ? cancel : -1, -1) + 4;
-    if (long_title || c->body[0] || c->detail[0]) {
-        lv_obj_t *context = agents_plain(area);
-        lv_obj_set_pos(context, 60, y); lv_obj_set_width(context, 346);
-        int z = 0;
-        if (long_title) z = agents_orb_kit_paragraph(context, c->title, ORB_TEXT_HEADLINE, true, z, ORB_LABEL, true);
-        if (c->body[0]) z = agents_orb_kit_paragraph(context, c->body, ORB_TEXT_CAPTION1, false, z, ORB_LABEL, true);
-        if (c->detail[0])
-            z = agents_orb_kit_paragraph(context, c->detail, ORB_TEXT_FOOTNOTE2, false, z + 4, ORB_KIT_SECONDARY, true);
-        lv_obj_set_height(context, z);
+    ORB_BUILD_PART(plan) {
+        w->card_area = agents_reading(w, 0, 140, 466, w->card_bottom ? 190 : 266);
+        w->card_content = agents_plain(w->card_area);
+        lv_obj_set_pos(w->card_content, 60, 0); lv_obj_set_width(w->card_content, 346);
+        w->card_y = agents_orb_kit_paragraph(w->card_content, c->title, ORB_TEXT_HEADLINE, true, 0, ORB_LABEL, true);
+        w->card_long = w->card_y > 96;
+        if (w->card_long) {
+            lv_obj_clean(w->card_content);
+            w->card_y = agents_orb_kit_paragraph(w->card_content, "Choose an option", ORB_TEXT_HEADLINE, true, 0, ORB_LABEL, true);
+        }
+        lv_obj_set_height(w->card_content, w->card_y);
     }
-    orb_kit_scroll_arc_attach(area);
-    agents_reading_restore(w, area, ORB_SHELL_CARD, c->id);
-    return bottom;
+    options(w, c, false, fixed_cancel ? cancel : -1, -1);
+    if (plan && plan->yielded) return;
+    ORB_BUILD_PART(plan) {
+        w->card_y += 4;
+        if (w->card_long || c->body[0] || c->detail[0]) {
+            w->card_context = agents_plain(w->card_area);
+            lv_obj_set_pos(w->card_context, 60, w->card_y); lv_obj_set_width(w->card_context, 346);
+            int z = 0;
+            if (w->card_long) z = agents_orb_kit_paragraph(w->card_context, c->title, ORB_TEXT_HEADLINE, true, z, ORB_LABEL, true);
+            if (c->body[0]) z = agents_orb_kit_paragraph(w->card_context, c->body, ORB_TEXT_CAPTION1, false, z, ORB_LABEL, true);
+            if (c->detail[0]) z = agents_orb_kit_paragraph(w->card_context, c->detail, ORB_TEXT_FOOTNOTE2, false, z + 4, ORB_KIT_SECONDARY, true);
+            lv_obj_set_height(w->card_context, z);
+        }
+        orb_kit_scroll_arc_attach(w->card_area);
+        agents_reading_restore(w, w->card_area, ORB_SHELL_CARD, c->id);
+    }
 }
 
-bool agents_approval(agents_state_t *w, const orb_card_t *c)
+static void approval(agents_state_t *w, const orb_card_t *c)
 {
-    /* Stack owns its own pager. Detailed approval/question review is wholly
-     * kit-backed here, including resolved receipts; it never falls through to
-     * the old card controls in the workspace. */
-
-    /* Home owns its event presentation. Agent/MCP messages use the same kit
-     * reader and explicit option boundary as questions, including Dismiss. */
-
+    ORB_ADMISSION_UNIT(w->surface, "agents.card");
+    orb_build_plan_t *plan = orb_screen_build_plan(w->instance);
     const orb_notification_record_t *receipt = w->receipt;
     bool has_receipt = receipt && (receipt->queued || receipt->resolved);
-    /* card.cancel retires the live prompt after a successful answer too.
-     * Its retained authoritative receipt must outrank the missing-card state. */
-    if (!c && !has_receipt && w->surface == ORB_SHELL_CARD) { agents_card_gone(w, receipt); return true; }
-    if (!c && !has_receipt) return false;
-    agents_chrome_clear(w);
+    if (!c && !has_receipt && w->surface == ORB_SHELL_CARD) {
+        agents_card_gone(w, receipt);
+        if (plan && plan->yielded) return;
+        (void)orb_screen_kit_prepare(plan, NULL, w->heading);
+        return;
+    }
     const orb_session_t *session = c ? agents_target(w, c->session) : NULL;
     lv_color_t colour = session ? agents_colour(session->agent) : ORB_KIT_GREY;
-    w->heading = orb_kit_rim_title_create(w->page, session ? session->title :
-                                         !c && receipt ? receipt->source :
-                                         c && c->kind == ORB_CARD_APPROVAL ? "Approval" :
-                                         c && c->kind == ORB_CARD_MESSAGE ? "Message" : "Question", colour);
-    if (has_receipt || (c && c->answered)) { agents_card_result(w, c, receipt); return true; }
-    bool approval = c->kind == ORB_CARD_APPROVAL;
+    ORB_BUILD_PART(plan) {
+        agents_chrome_clear(w);
+        w->heading = orb_kit_rim_title_create_lazy(w->page, session ? session->title :
+            !c && receipt ? receipt->source : c && c->kind == ORB_CARD_APPROVAL ? "Approval" :
+            c && c->kind == ORB_CARD_MESSAGE ? "Message" : "Question", colour);
+    }
+    if (has_receipt || (c && c->answered)) {
+        agents_card_result(w, c, receipt);
+        if (plan && plan->yielded) return;
+        (void)orb_screen_kit_prepare(plan, NULL, w->heading);
+        return;
+    }
+    bool is_approval = c->kind == ORB_CARD_APPROVAL;
     int deny = -1, allow = -1;
     for (unsigned i = 0; i < c->options_count; i++) {
         if (c->options[i].role == ORB_OPTION_CANCEL || !strcmp(c->options[i].id, "deny")) deny = i;
         else if (allow < 0) allow = i;
     }
-    lv_obj_t *bottom_control = approval ? agents_approval_review(w, c, deny, allow) :
-        agents_question_review(w, c, deny);
-    /* Review #12: offline, the review stays readable, its controls dim and the shared caption says why. */
-    if (!agents_ready(w)) orb_kit_status_caption_create(w->page, orb_agents_unavailable(w->model->online, false), 100);
+    if (is_approval) approval_review(w, c, deny, allow);
+    else question_review(w, c, deny);
+    if (plan && plan->yielded) return;
+    ORB_BUILD_PART(plan) {
+        if (!agents_ready(w)) orb_kit_status_caption_create(w->page, orb_agents_unavailable(w->model->online, false), 100);
+    }
     unsigned index = 0, count = 0;
     for (unsigned i = 0; i < w->model->card_count; i++) {
         const orb_card_t *pending = &w->model->cards[i];
@@ -195,22 +228,28 @@ bool agents_approval(agents_state_t *w, const orb_card_t *c)
         if (!strcmp(pending->id, c->id)) index = count;
         count++;
     }
-    if (count > 1 && (approval || c->kind == ORB_CARD_CHOICE)) {
-        lv_obj_t *position = orb_kit_page_dots_create(w->page, count);
-        orb_kit_page_dots_set_active(position, index, colour);
-        /* Dots use a full-screen presentation wrapper. Its hit target must
-         * stay on their bottom chord, or it swallows Allow/Deny above it. */
-        lv_obj_t *target = agents_plain(w->page);
-        int width = (int)count * 14 + 38;
-        lv_obj_set_size(target, width, 46);
-        lv_obj_set_pos(target, (466 - width) / 2, 396);
-        lv_obj_set_clickable(target, true);
-        lv_obj_set_user_data(target, (void *)(intptr_t)ACT_APPROVAL_NEXT);
-        lv_obj_set_event_bubble(target, true);
-        orb_kit_press_apply(target);
-        lv_obj_add_event_cb(target, agents_clicked, LV_EVENT_CLICKED, w);
-        /* The dots' accessible hit areas never steal a Cancel edge. */
-        if (bottom_control) lv_obj_move_foreground(bottom_control);
+    ORB_BUILD_PART(plan) {
+        if (count > 1 && (is_approval || c->kind == ORB_CARD_CHOICE)) {
+            lv_obj_t *position = orb_kit_page_dots_create(w->page, count);
+            orb_kit_page_dots_set_active(position, index, colour);
+            lv_obj_t *target = agents_plain(w->page);
+            int width = (int)count * 14 + 38;
+            lv_obj_set_size(target, width, 46); lv_obj_set_pos(target, (466 - width) / 2, 396);
+            lv_obj_set_clickable(target, true);
+            lv_obj_set_user_data(target, (void *)(intptr_t)ACT_APPROVAL_NEXT);
+            lv_obj_set_event_bubble(target, true);
+            orb_kit_press_apply(target);
+            lv_obj_add_event_cb(target, agents_clicked, LV_EVENT_CLICKED, w);
+            if (w->card_bottom) lv_obj_move_foreground(w->card_bottom);
+        }
     }
+    (void)orb_screen_kit_prepare(plan, NULL, w->heading);
+}
+
+bool agents_approval(agents_state_t *w, const orb_card_t *c)
+{
+    bool receipt = w->receipt && (w->receipt->queued || w->receipt->resolved);
+    if (!c && !receipt && w->surface != ORB_SHELL_CARD) return false;
+    approval(w, c);
     return true;
 }

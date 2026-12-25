@@ -1461,7 +1461,7 @@ lv_delete_dsc_t * lv_obj_add_delete_cb(lv_obj_t * obj, lv_delete_cb_t cb, void *
     dsc->cb = cb;
     dsc->user_data = user_data;
 
-    lv_event_dsc_t * event_dsc = lv_obj_add_event_cb(obj, call_delete_cb, LV_EVENT_DELETE, dsc);
+    lv_event_dsc_t * event_dsc = lv_obj_add_event_cb(obj, call_delete_cb, LV_EVENT_ALL, dsc);
     if(!event_dsc) {
         lv_free(dsc);
         return NULL;
@@ -2231,6 +2231,8 @@ static void call_delete_cb(lv_event_t * e)
     LV_ASSERT(e != NULL);
     lv_obj_t * obj = lv_event_get_target_obj(e);
     lv_delete_dsc_t * dsc = lv_event_get_user_data(e);
+    if(lv_event_reclaim(e, lv_mem_get_size(dsc))) return;
+    if(lv_event_get_code(e) != LV_EVENT_DELETE) return;
 #if !LV_USE_ASSERT
     LV_UNUSED(obj);
 #endif

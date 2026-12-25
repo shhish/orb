@@ -1,6 +1,7 @@
 #include "orb_kit_motion.h"
 #include "orb_faces_host.h"
 #include "orb_sound.h"
+#include "orb_build.h"
 
 #include <math.h>
 
@@ -35,7 +36,7 @@ bool orb_faces_host_attach(orb_app_host_t *host, lv_obj_t *page)
     /* A fresh presenter starts from its own empty snapshot, then receives the
      * current summary at the original construction tail. Never seed it with
      * the host's summary from a previous lifetime. */
-    return orb_app_host_set_model(host, NULL, 0) && orb_app_host_attach(host, page);
+    return (orb_build_active() || orb_app_host_set_model(host, NULL, 0)) && orb_app_host_attach(host, page);
 }
 
 void orb_faces_host_update(orb_app_host_t *host, const orb_faces_snapshot_t *snapshot)
@@ -107,4 +108,13 @@ void orb_faces_host_motion(lv_obj_t *root, orb_screen_instance_t *face, bool act
     if (!active) orb_app_faces_active(face, false, save);
     orb_kit_motion_set_active(root, active && shown);
     if (active) orb_app_faces_active(face, true, save);
+}
+
+bool orb_faces_host_attach_seeded(orb_app_host_t *host, lv_obj_t *page, const orb_faces_snapshot_t *snapshot)
+{
+    if (orb_build_active()) {
+        orb_app_faces_model_t model = {.snapshot = *snapshot};
+        (void)orb_app_host_set_model(host, &model, sizeof(model));
+    }
+    return orb_faces_host_attach(host, page);
 }

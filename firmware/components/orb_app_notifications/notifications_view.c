@@ -1,6 +1,7 @@
 /* HIG §§1/2/5/7: unchanged matte notification content and neutral actions;
  * source identity is content, while the shell retains navigation policy. */
 #include "orb_notifications_view.h"
+#include "orb_build.h"
 #include "orb_kit_pages.h"
 #include "orb_memory.h"
 
@@ -10,6 +11,15 @@
 
 struct orb_notifications_view {
     unsigned age;
+    orb_notification_history_t *build_history;
+    uint32_t build_now;
+    char age_ids[ORB_NOTIFICATION_HISTORY_COUNT][ORB_MODEL_CARD_ID_MAX + 1];
+    bool ready, detail;
+    orb_build_plan_t plan;
+    lv_obj_t *target, *content, *actions, *empty;
+    orb_notifications_page_t page;
+    unsigned empty_phase;
+    int y;
     lv_obj_t *ages[ORB_NOTIFICATION_HISTORY_COUNT];
 };
 
@@ -25,12 +35,22 @@ orb_notifications_view_t *orb_notifications_view_create(void)
 
 void orb_notifications_view_destroy(orb_notifications_view_t *view)
 {
+    orb_notifications_view_reset(view);
     orb_memory_free(view);
 }
 
 void orb_notifications_view_reset(orb_notifications_view_t *view)
 {
-    if (view) memset(view->ages, 0, sizeof(view->ages));
+    if (view) {
+        orb_notification_history_destroy(view->build_history);
+        *view = (orb_notifications_view_t){0};
+    }
+}
+
+void orb_notifications_view_reset_page(orb_notifications_view_t *view, lv_obj_t *page)
+{
+    /* A departing list can coexist with a staged detail using this owner. */
+    if (view && view->target == page) orb_notifications_view_reset(view);
 }
 
 lv_color_t orb_notifications_source_colour(const orb_notification_source_t *source)
@@ -98,16 +118,18 @@ static unsigned age(const orb_notification_history_t *history, uint32_t now)
 bool orb_notifications_view_tick(orb_notifications_view_t *view,
     const orb_notification_history_t *history, bool detail, uint32_t now)
 {
-    if (!view) return false;
+    if (!view || !view->ready || view->detail != detail) return false;
     unsigned current = age(history, now);
     if (view->age == current) return false;
     view->age = current;
     bool changed = false;
-    for (unsigned i = 0; i < orb_notification_history_count(history); i++) {
+    for (unsigned i = 0; i < ORB_NOTIFICATION_HISTORY_COUNT; i++) {
         lv_obj_t *received = view->ages[i];
         if (!received) continue;
         char text[32];
-        elapsed(orb_notification_history_at(history, i), text, sizeof(text), now);
+        const orb_notification_record_t *recent = orb_notification_history_find(history, view->age_ids[i]);
+        if (!recent) continue;
+        elapsed(recent, text, sizeof(text), now);
         if (!detail) orb_kit_row_set_live_value(received, text, "888 min ago");
         else {
             char reading[48]; notification_reading_text(reading, sizeof(reading), text);
@@ -132,17 +154,18 @@ static void header(const orb_notifications_view_config_t *config,
     orb_notifications_page_t *page, const char *title)
 {
     if (page->title) lv_obj_delete(page->title);
-    page->title = orb_kit_rim_title_create(config->page, title, ORB_KIT_SECONDARY);
+    page->title = orb_kit_rim_title_create_lazy(config->page, title, ORB_KIT_SECONDARY);
     if (page->title_glyph) { lv_obj_delete(page->title_glyph); page->title_glyph = NULL; }
 }
 
-static void empty(const orb_notifications_view_config_t *config)
+static void empty(orb_notifications_view_t *view, const orb_notifications_view_config_t *config)
 {
-    orb_kit_state_create(config->page, &(orb_kit_state_config_t){
-        .glyph = ORB_ICON_BELL, .title = "No notifications", .detail = "New updates appear here",
-        .secondary = ORB_KIT_SECONDARY, .secondary_opa = ORB_KIT_SECONDARY_OPA,
-        .top = 88, .bottom = 378,
-    });
+    for (unsigned i = 0; i < 3; i++) ORB_BUILD_PART(&view->plan) {
+        (void)orb_kit_state_create_step(config->page, &(orb_kit_state_config_t){
+            .glyph = ORB_ICON_BELL, .title = "No notifications", .detail = "New updates appear here",
+            .secondary = ORB_KIT_SECONDARY, .secondary_opa = ORB_KIT_SECONDARY_OPA,
+            .top = 88, .bottom = 378}, &view->empty, &view->empty_phase);
+    }
 }
 
 static lv_obj_t *row(const orb_notifications_view_config_t *config, lv_obj_t *list,
@@ -177,50 +200,127 @@ static orb_notifications_page_t page_from(const orb_notifications_view_config_t 
         .navigation = config->navigation};
 }
 
-orb_notifications_page_t orb_notifications_view_list(orb_notifications_view_t *view,
-    const orb_notifications_view_config_t *config)
+static bool begin(orb_notifications_view_t *view, const orb_notifications_view_config_t *config)
 {
-    orb_notifications_page_t page = page_from(config);
-    view->age = age(config->history, config->now);
+    if (!orb_build_active() || view->target != config->page) {
+        /* The held source and candidate may coexist, but none of the source's
+         * live handles belong to this new target. Freeze age updates until
+         * its complete tree can be committed by the host. */
+        orb_notifications_view_reset(view);
+        view->target = config->page;
+        view->plan = (orb_build_plan_t){0};
+        view->page = page_from(config);
+        view->empty = NULL; view->empty_phase = 0;
+    }
+    if (!view->build_history) {
+        view->build_history = orb_notification_history_create();
+        if (!view->build_history) return false;
+        orb_notification_history_clone(view->build_history, config->history);
+        view->build_now = config->now;
+    }
+    orb_build_plan_begin(&view->plan);
+    return view->build_history != NULL;
+}
+
+static void build_list(orb_notifications_view_t *view, const orb_notifications_view_config_t *config)
+{
+    orb_notifications_page_t *page = &view->page;
     unsigned count = orb_notification_history_count(config->history);
-    if (!count) { header(config, &page, "Notifications"); empty(config); return page; }
-    if (page.title) { lv_obj_delete(page.title); page.title = NULL; }
-    if (page.title_glyph) { lv_obj_delete(page.title_glyph); page.title_glyph = NULL; }
-    if (page.navigation) { lv_obj_delete(page.navigation); page.navigation = NULL; }
-    page.title = orb_kit_rim_title_create(config->page, "Notifications", ORB_KIT_SECONDARY);
-    page.viewport = orb_kit_list_page(config->page, &(orb_kit_list_page_config_t){.top = 88, .height = 340});
-    /* Review #7/#33: newest rests below the same shared scroll fade. */
-    lv_obj_set_style_pad_top(page.viewport, ORB_KIT_LIST_INSET, 0);
-    page.curved = true;
+    ORB_BUILD_PART(&view->plan) {
+        view->age = age(config->history, config->now);
+        if (page->title) { lv_obj_delete(page->title); page->title = NULL; }
+        if (page->title_glyph) { lv_obj_delete(page->title_glyph); page->title_glyph = NULL; }
+        if (count && page->navigation) { lv_obj_delete(page->navigation); page->navigation = NULL; }
+        page->title = orb_kit_rim_title_create_lazy(config->page, "Notifications", ORB_KIT_SECONDARY);
+    }
+    if (!count) { empty(view, config); return; }
+    ORB_BUILD_PART(&view->plan) {
+        page->viewport = orb_kit_list_page(config->page, &(orb_kit_list_page_config_t){.top = 88, .height = 340});
+        lv_obj_set_style_pad_top(page->viewport, ORB_KIT_LIST_INSET, 0);
+        page->curved = true;
+    }
     unsigned shown = 0;
     for (unsigned slot = 0; slot < count; slot++) {
         unsigned index = count - 1 - slot;
         const orb_notification_record_t *recent = orb_notification_history_at(config->history, index);
         if (orb_notification_history_cleared(config->history, recent->id)) continue;
-        const orb_notification_source_t *source = orb_notification_source(recent->source);
-        lv_obj_t *item = row(config, page.viewport, recent->title, source->name, source->glyph,
-            orb_notifications_source_colour(source), config->actions.recent + (int)index);
-        if (recent->received_known) {
-            char text[24]; elapsed(recent, text, sizeof(text), config->now);
-            orb_kit_row_set_live_value(item, text, "888 min");
-            view->ages[index] = item;
-        }
         shown++;
+        ORB_BUILD_PART(&view->plan) {
+            const orb_notification_source_t *source = orb_notification_source(recent->source);
+            lv_obj_t *item = row(config, page->viewport, recent->title, source->name, source->glyph,
+                orb_notifications_source_colour(source), config->actions.recent + (int)index);
+            view->ages[index] = item;
+            snprintf(view->age_ids[index], sizeof(view->age_ids[index]), "%s", recent->id);
+        }
+        ORB_BUILD_PART(&view->plan) {
+            if (recent->received_known) {
+                char text[24]; elapsed(recent, text, sizeof(text), config->now);
+                orb_kit_row_set_live_value(view->ages[index], text, "888 min");
+            } else view->ages[index] = NULL;
+        }
     }
     if (!shown) {
-        lv_obj_delete(page.viewport); page.viewport = NULL;
-        empty(config);
-        if (orb_notification_history_can_undo(config->history)) undo_action(config);
-        return page;
+        ORB_BUILD_PART(&view->plan) { lv_obj_delete(page->viewport); page->viewport = NULL; }
+        empty(view, config); if (view->plan.yielded) return;
+        ORB_BUILD_PART(&view->plan) { if (orb_notification_history_can_undo(config->history)) undo_action(config); }
+        return;
     }
-    row(config, page.viewport, "Clear all", "", ORB_ICON_X, ORB_KIT_GREY, config->actions.clear);
-    if (orb_notification_history_can_undo(config->history))
-        row(config, page.viewport, "Undo clear", "", ORB_ICON_UNDO, ORB_KIT_GREY, config->actions.undo);
-    lv_obj_set_style_pad_bottom(page.viewport, 120, 0);
-    orb_kit_list_apply(page.viewport);
-    orb_kit_scroll_arc_attach(page.viewport);
-    lv_obj_add_event_cb(page.viewport, config->scrolled, LV_EVENT_SCROLL, config->context);
-    return page;
+    ORB_BUILD_PART(&view->plan) { row(config, page->viewport, "Clear all", "", ORB_ICON_X, ORB_KIT_GREY, config->actions.clear); }
+    ORB_BUILD_PART(&view->plan) {
+        if (orb_notification_history_can_undo(config->history))
+            row(config, page->viewport, "Undo clear", "", ORB_ICON_UNDO, ORB_KIT_GREY, config->actions.undo);
+    }
+    ORB_BUILD_PART(&view->plan) {
+        lv_obj_set_style_pad_bottom(page->viewport, 120, 0);
+        if (orb_build_active()) orb_kit_list_apply_deferred(page->viewport);
+        else orb_kit_list_apply(page->viewport);
+    }
+    ORB_BUILD_PART(&view->plan) {
+        orb_kit_scroll_arc_attach(page->viewport);
+        lv_obj_add_event_cb(page->viewport, config->scrolled, LV_EVENT_SCROLL, config->context);
+    }
+}
+
+static void prepare(orb_notifications_view_t *view)
+{
+    ORB_BUILD_PART(&view->plan) {
+        if (orb_build_active()) orb_build_cost(ORB_BUILD_RASTER);
+        if (!orb_kit_rim_prepare_step(view->page.title)) {
+            orb_build_plan_repeat(&view->plan); return;
+        }
+    }
+    ORB_BUILD_PART(&view->plan) {
+        if (orb_build_active()) orb_build_cost(ORB_BUILD_ROW_RASTER);
+        if (!orb_round_list_admit_step_now(view->page.viewport)) {
+            orb_build_plan_repeat(&view->plan); return;
+        }
+    }
+}
+
+static bool finish(orb_notifications_view_t *view)
+{
+    if (view->plan.yielded) return false;
+    if (!orb_build_active()) {
+        while (!orb_kit_rim_prepare_step(view->page.title)) {}
+        while (!orb_round_list_admit_step_now(view->page.viewport)) {}
+    } else prepare(view);
+    if (view->plan.yielded) return false;
+    view->ready = true;
+    orb_notification_history_destroy(view->build_history);
+    view->build_history = NULL;
+    return true;
+}
+
+orb_notifications_page_t orb_notifications_view_list(orb_notifications_view_t *view,
+    const orb_notifications_view_config_t *config)
+{
+    if (!begin(view, config)) return (orb_notifications_page_t){0};
+    orb_notifications_view_config_t frozen = *config;
+    frozen.history = view->build_history; frozen.now = view->build_now;
+    view->detail = false; build_list(view, &frozen);
+    if (orb_build_active()) (void)finish(view);
+    else while (!finish(view)) { orb_build_plan_begin(&view->plan); }
+    return view->page;
 }
 
 static void nested_rows_scroll(lv_event_t *event)
@@ -230,7 +330,7 @@ static void nested_rows_scroll(lv_event_t *event)
         lv_obj_send_event(lv_event_get_user_data(event), LV_EVENT_SCROLL, NULL);
 }
 
-static void actions(const orb_notifications_view_config_t *config, lv_obj_t *area, int y,
+static void actions(orb_notifications_view_t *view, const orb_notifications_view_config_t *config, lv_obj_t *area, int y,
     const orb_card_t *card, const orb_session_t *session, const char *source)
 {
     struct { const char *title, *glyph; int action; } items[4];
@@ -242,10 +342,14 @@ static void actions(const orb_notifications_view_config_t *config, lv_obj_t *are
     else if (!strcmp(source, "Updates"))
         items[count++] = (typeof(items[0])){"Open Updates", ORB_ICON_DOWNLOAD, config->actions.updates};
     items[count++] = (typeof(items[0])){"Dismiss", ORB_ICON_X, config->actions.dismiss};
-    lv_obj_t *rows = plain(area);
-    lv_obj_set_pos(rows, 0, y + 12);
-    lv_obj_set_size(rows, 466, count * 84);
-    for (unsigned i = 0; i < count; i++) {
+    ORB_BUILD_PART(&view->plan) {
+        view->actions = plain(area);
+        lv_obj_t *rows = view->actions;
+        lv_obj_set_pos(rows, 0, y + 12);
+        lv_obj_set_size(rows, 466, count * 84);
+    }
+    for (unsigned i = 0; i < count; i++) ORB_BUILD_PART(&view->plan) {
+        lv_obj_t *rows = view->actions;
         lv_obj_t *item = orb_kit_row_create(rows, &(orb_kit_row_config_t){
             .title = items[i].title, .glyph = items[i].glyph, .accent = ORB_KIT_GREY});
         lv_obj_set_user_data(item, (void *)(intptr_t)items[i].action);
@@ -256,10 +360,14 @@ static void actions(const orb_notifications_view_config_t *config, lv_obj_t *are
             (!(config->model->online && config->model->synced) || (session && !session->can_message)))
             orb_kit_row_set_enabled(item, false);
     }
-    orb_kit_list_apply(rows);
-    lv_obj_add_event_cb(area, nested_rows_scroll, LV_EVENT_SCROLL, rows);
-    orb_kit_scroll_arc_attach(area);
-    config->restore(config->context, area, config->card);
+    ORB_BUILD_PART(&view->plan) {
+        lv_obj_t *rows = view->actions;
+        if (orb_build_active()) orb_kit_list_apply_deferred(rows);
+        else orb_kit_list_apply(rows);
+        lv_obj_add_event_cb(area, nested_rows_scroll, LV_EVENT_SCROLL, rows);
+        orb_kit_scroll_arc_attach(area);
+        config->restore(config->context, area, config->card);
+    }
 }
 
 static const orb_card_t *selected_card(const orb_notifications_view_config_t *config)
@@ -276,13 +384,10 @@ static const orb_session_t *card_session(const orb_notifications_view_config_t *
     return NULL;
 }
 
-orb_notifications_page_t orb_notifications_view_detail(orb_notifications_view_t *view,
+static void build_detail(orb_notifications_view_t *view,
     const orb_notifications_view_config_t *config)
 {
-    orb_notifications_page_t page = page_from(config);
-    view->age = age(config->history, config->now);
-    if (page.title) { lv_obj_delete(page.title); page.title = NULL; }
-    if (page.navigation) { lv_obj_delete(page.navigation); page.navigation = NULL; }
+    orb_notifications_page_t *page = &view->page;
     const orb_card_t *card = selected_card(config);
     const orb_notification_record_t *recent = orb_notification_history_find(config->history, config->card);
     unsigned count = orb_notification_history_count(config->history);
@@ -292,10 +397,16 @@ orb_notifications_page_t orb_notifications_view_detail(orb_notifications_view_t 
     const orb_session_t *session = card_session(config, card);
     const orb_notification_source_t *source = orb_notification_card_source(config->model, card, recent);
     /* Review #30: the rim names the source, as the long look's sash does. */
-    header(config, &page, source->name);
-    lv_obj_t *identity = orb_kit_disc_create(config->page, ORB_KIT_DISC_KIND_ROW,
-        ORB_KIT_ACCENT_FILL, orb_notifications_source_colour(source), source->glyph);
-    lv_obj_set_pos(identity, 213, 80); lv_obj_set_clickable(identity, false);
+    ORB_BUILD_PART(&view->plan) {
+        view->age = age(config->history, config->now);
+        if (page->navigation) { lv_obj_delete(page->navigation); page->navigation = NULL; }
+        header(config, page, source->name);
+    }
+    ORB_BUILD_PART(&view->plan) {
+        lv_obj_t *identity = orb_kit_disc_create(config->page, ORB_KIT_DISC_KIND_ROW,
+            ORB_KIT_ACCENT_FILL, orb_notifications_source_colour(source), source->glyph);
+        lv_obj_set_pos(identity, 213, 80); lv_obj_set_clickable(identity, false);
+    }
     char title[130], received[32] = "", body[ORB_MODEL_TEXT_MAX * 2 + 1];
     notification_reading_text(title, sizeof(title), card ? card->title : recent ? recent->title : "Notification unavailable");
     notification_reading_text(body, sizeof(body), card && card->body[0] ? card->body : recent ? recent->state : "No details");
@@ -304,22 +415,55 @@ orb_notifications_page_t orb_notifications_view_detail(orb_notifications_view_t 
         notification_reading_text(received, sizeof(received), text);
     }
     /* HIG §7: content and neutral actions share one long-look reading scroll. */
-    page.viewport = orb_kit_detail_page(config->page, &(orb_kit_detail_page_config_t){
-        .top = 128, .height = 300, .system = true, .arc = true});
-    lv_obj_set_pos(page.viewport, 0, 128); lv_obj_set_width(page.viewport, 466);
-    lv_obj_set_clickable(page.viewport, true);
-    lv_obj_set_scrollbar_mode(page.viewport, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_t *content = plain(page.viewport);
-    lv_obj_set_pos(content, 60, 0); lv_obj_set_width(content, 346);
-    int y = 0;
-    if (received[0]) {
-        y = orb_kit_paragraph(content, received, ORB_TEXT_FOOTNOTE2, false, 0, ORB_KIT_SECONDARY, true);
-        for (unsigned i = 0; i < count; i++) if (orb_notification_history_at(config->history, i) == recent)
-            view->ages[i] = lv_obj_get_child(content, 0);
+    ORB_BUILD_PART(&view->plan) {
+        page->viewport = orb_kit_detail_page(config->page, &(orb_kit_detail_page_config_t){
+            .top = 128, .height = 300, .system = true, .arc = true});
+        lv_obj_set_pos(page->viewport, 0, 128); lv_obj_set_width(page->viewport, 466);
+        lv_obj_set_clickable(page->viewport, true);
+        lv_obj_set_scrollbar_mode(page->viewport, LV_SCROLLBAR_MODE_OFF);
     }
-    y = orb_kit_paragraph(content, title, ORB_TEXT_HEADLINE, true, y, ORB_LABEL, true) + 2;
-    y = orb_kit_paragraph(content, body, ORB_TEXT_FOOTNOTE2, false, y, ORB_KIT_SECONDARY, true);
-    lv_obj_set_height(content, y);
-    actions(config, page.viewport, y, card, session, source->name);
-    return page;
+    ORB_BUILD_PART(&view->plan) {
+        view->content = plain(page->viewport);
+        lv_obj_t *content = view->content;
+        lv_obj_set_pos(content, 60, 0); lv_obj_set_width(content, 346);
+        view->y = 0;
+    }
+    ORB_BUILD_PART(&view->plan) {
+        lv_obj_t *content = view->content;
+        int y = 0;
+        if (received[0]) {
+            y = orb_kit_paragraph(content, received, ORB_TEXT_FOOTNOTE2, false, 0, ORB_KIT_SECONDARY, true);
+            for (unsigned i = 0; i < count; i++) if (orb_notification_history_at(config->history, i) == recent) {
+                view->ages[i] = lv_obj_get_child(content, 0);
+                snprintf(view->age_ids[i], sizeof(view->age_ids[i]), "%s", recent->id);
+            }
+        }
+        view->y = y;
+    }
+    ORB_BUILD_PART(&view->plan) {
+        view->y = orb_kit_paragraph(view->content, title, ORB_TEXT_HEADLINE, true, view->y, ORB_LABEL, true) + 2;
+    }
+    ORB_BUILD_PART(&view->plan) {
+        view->y = orb_kit_paragraph(view->content, body, ORB_TEXT_FOOTNOTE2, false, view->y, ORB_KIT_SECONDARY, true);
+        lv_obj_set_height(view->content, view->y);
+    }
+    actions(view, config, page->viewport, view->y, card, session, source->name);
+
+}
+
+orb_notifications_page_t orb_notifications_view_detail(orb_notifications_view_t *view,
+    const orb_notifications_view_config_t *config)
+{
+    if (!begin(view, config)) return (orb_notifications_page_t){0};
+    orb_notifications_view_config_t frozen = *config;
+    frozen.history = view->build_history; frozen.now = view->build_now;
+    view->detail = true; build_detail(view, &frozen);
+    if (orb_build_active()) (void)finish(view);
+    else while (!finish(view)) { orb_build_plan_begin(&view->plan); }
+    return view->page;
+}
+
+bool orb_notifications_view_owns_page(const orb_notifications_view_t *view, const lv_obj_t *page)
+{
+    return view && view->ready && view->target == page;
 }

@@ -50,7 +50,7 @@ static void endpoints_and_slide(void)
     assert(orb_nav_compositor_committed(c)); raster(c, out);
     assert(out[5] == 0x2005);
     orb_nav_compositor_stats_t stats; orb_nav_compositor_stats(c, &stats);
-    assert(stats.snapshot_bytes == PIXELS * 6 && stats.captures == 2 && stats.frames == 3);
+    assert(stats.snapshot_bytes == PIXELS * 4 && stats.captures == 2 && stats.frames == 3);
     orb_nav_compositor_cancel(c);
     assert(orb_nav_compositor_swap(c, 0, 1));
     assert(orb_nav_compositor_pixels(c, 0)[5] == 0x2005);
@@ -88,10 +88,11 @@ static void allocation_lifecycle(void)
     assert(!orb_nav_compositor_capture_begin(c, 1, 17));
     assert(orb_nav_compositor_valid(c, 0, 17));
     pool.allowed = 3; capture(c, 1, 0x2000);
-    /* A sheet needs the spare background: OOM must keep both originals valid. */
-    assert(!orb_nav_compositor_begin(c, ORB_NAV_TRANSITION_SHEET, 0, 1,
+    /* A sheet now needs only the two originals, even with no spare allocation. */
+    assert(orb_nav_compositor_begin(c, ORB_NAV_TRANSITION_SHEET, 0, 1,
                                      ORB_NAV_DIRECTION_UP, NULL, false, false));
-    assert(!orb_nav_compositor_active(c));
+    assert(orb_nav_compositor_active(c));
+    orb_nav_compositor_cancel(c);
     assert(orb_nav_compositor_valid(c, 0, 17) && orb_nav_compositor_valid(c, 1, 17));
     unsigned attempts = pool.attempts;
     for (unsigned cycle = 0; cycle < 20; cycle++) {
@@ -119,12 +120,12 @@ static void prepared_invalidation_retires_transition(void)
         assert(orb_nav_compositor_begin(c, kinds[i], 0, 1,
             ORB_NAV_DIRECTION_LEFT, NULL, false, false));
         orb_nav_compositor_drag(c, .5f);
-        orb_nav_compositor_invalidate(c, 2);
+        orb_nav_compositor_invalidate(c, 0);
         assert(!orb_nav_compositor_active(c));
         assert(!orb_nav_compositor_tick(c, 16));
         /* A replacement capture must not overwrite pixels still being read
          * by an iris/layer transition which consumed that prepared plane. */
-        capture(c, 2, 0x3000);
+        capture(c, 0, 0x3000);
         assert(!orb_nav_compositor_active(c));
         assert(orb_nav_compositor_begin(c, kinds[i], 0, 1,
             ORB_NAV_DIRECTION_LEFT, NULL, false, false));
@@ -242,7 +243,7 @@ static void boundary_bounce(void)
     assert(out[8 * SIDE + 4] == 0x1000 + 8 * SIDE);
     assert(out[8 * SIDE + 15] == 0x1000 + 8 * SIDE + 11);
     orb_nav_compositor_stats_t stats; orb_nav_compositor_stats(c, &stats);
-    assert(stats.snapshot_bytes == PIXELS * 6); /* All planes were reserved at create. */
+    assert(stats.snapshot_bytes == PIXELS * 4); /* Both planes were reserved at create. */
     /* Even an erroneous commit request cannot cross an absent map edge. */
     orb_nav_compositor_release(c, true, 1);
     for (unsigned frame = 0; frame < 100 && orb_nav_compositor_active(c); frame++)
@@ -329,7 +330,7 @@ static void sheet_and_reduced_motion(void)
     /* 40% white quantizes to RGB565 12/25/12 (polish #4: a receded place). */
     assert(out[4 * SIDE + 4] == ((12 << 11) | (25 << 5) | 12));
     orb_nav_compositor_stats_t stats; orb_nav_compositor_stats(c, &stats);
-    assert(stats.snapshot_bytes == PIXELS * 6);
+    assert(stats.snapshot_bytes == PIXELS * 4);
     assert(!orb_nav_compositor_valid(c, 2, 0));
     orb_nav_compositor_cancel(c);
     assert(orb_nav_compositor_begin(c, ORB_NAV_TRANSITION_SHEET, 0, 1,
@@ -411,11 +412,11 @@ static void prepared_return_lifetime(void)
     orb_nav_compositor_stats(c, &stats);
     assert(stats.background_prepares == 2 && stats.background_hits == 1);
     orb_nav_compositor_cancel(c);
-    capture(c, 2, 0x4000);
+    assert(!orb_nav_compositor_capture_begin(c, 2, 17));
     assert(orb_nav_compositor_begin(c, ORB_NAV_TRANSITION_IRIS, 0, 1,
         ORB_NAV_DIRECTION_RIGHT, &token, true, false));
     orb_nav_compositor_stats(c, &stats);
-    assert(stats.background_prepares == 3);
+    assert(stats.background_prepares == 2);
     orb_nav_compositor_destroy(c);
 }
 
@@ -544,7 +545,21 @@ static void layer_is_whole_slab(void)
             bool horizontal = cases[i].direction == ORB_NAV_DIRECTION_LEFT || cases[i].direction == ORB_NAV_DIRECTION_RIGHT;
             int ox = horizontal ? offset : 0, oy = horizontal ? 0 : offset;
             const uint16_t *moving = orb_nav_compositor_pixels(c, sheet ? 1 : 0);
-            const uint16_t *prepared = orb_nav_compositor_pixels(c, 2);
+            uint16_t prepared[side * side];
+            const uint16_t *background = orb_nav_compositor_pixels(c, sheet ? 0 : 1);
+            for (int by = 0; by < side; by++) for (int bx = 0; bx < side; bx++) {
+                float center = (side - 1) * .5f, scale = sheet ? .92f : .96f;
+                int sx = (int)lroundf((bx - center) / scale + center);
+                int sy = (int)lroundf((by - center) / scale + center);
+                uint16_t value = sx < 0 || sy < 0 || sx >= side || sy >= side ? 0 : background[sy * side + sx];
+                if (sheet) {
+                    unsigned r = ((value >> 11) * 102 + 128) >> 8;
+                    unsigned g = (((value >> 5) & 63) * 102 + 128) >> 8;
+                    unsigned b = ((value & 31) * 102 + 128) >> 8;
+                    value = (uint16_t)((r << 11) | (g << 5) | b);
+                }
+                prepared[by * side + bx] = value;
+            }
             for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
                 int sx = x - ox, sy = y - oy;
                 if (sx < 0 || sx >= side || sy < 0 || sy >= side) {
@@ -560,8 +575,79 @@ static void layer_is_whole_slab(void)
     orb_nav_compositor_destroy(c);
 }
 
+static void provisional_patches_match_static_planes(void)
+{
+    static const struct { orb_nav_transition_kind_t kind; bool reverse; } cases[] = {
+        {ORB_NAV_TRANSITION_IRIS, false}, {ORB_NAV_TRANSITION_IRIS, true},
+        {ORB_NAV_TRANSITION_BACK, false}, {ORB_NAV_TRANSITION_SHEET, false},
+        {ORB_NAV_TRANSITION_SLIDE, false},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        orb_nav_compositor_t *actual = orb_nav_compositor_create(SIDE, SIDE);
+        orb_nav_compositor_t *expected = orb_nav_compositor_create(SIDE, SIDE);
+        capture(actual, 0, 0x1000); capture(expected, 0, 0x1000); capture(expected, 1, 0x2000);
+        orb_nav_token_rect_t token = {4, 5, 4, 4};
+        assert(orb_nav_compositor_begin(expected, cases[i].kind, 0, 1,
+            ORB_NAV_DIRECTION_RIGHT, &token, cases[i].reverse, false));
+        assert(orb_nav_compositor_scaffold_begin(actual, cases[i].kind, 0, 1, 17,
+            ORB_NAV_DIRECTION_RIGHT, &token, cases[i].reverse, false));
+        assert(!orb_nav_compositor_patch_begin(actual, 0, 17));
+        assert(orb_nav_compositor_patch_begin(actual, 1, 17));
+        const uint16_t *source = orb_nav_compositor_pixels(expected, 1);
+        for (unsigned y = 0; y < SIDE; y += 4)
+            assert(orb_nav_compositor_live_band(actual, 1, 0, y, SIDE, 4,
+                source + y * SIDE, SIDE * 2, false));
+        assert(orb_nav_compositor_capture_end(actual, 1));
+        assert(orb_nav_compositor_resident(actual, 1, 17));
+        assert(!orb_nav_compositor_resident(actual, 1, 18));
+        orb_nav_compositor_drag(actual, .37f); orb_nav_compositor_drag(expected, .37f);
+        uint16_t a[PIXELS], b[PIXELS]; raster(actual, a); raster(expected, b);
+        assert(!memcmp(a, b, sizeof(a)));
+        orb_nav_compositor_stats_t stats; orb_nav_compositor_stats(actual, &stats);
+        assert(stats.snapshot_bytes == PIXELS * 4); /* Existing two planes only. */
+        orb_nav_compositor_cancel(actual);
+        assert(!orb_nav_compositor_valid(actual, 1, 17)); /* Partial/unsealed pixels never become a warm cache. */
+        assert(!orb_nav_compositor_resident(actual, 1, 17));
+        orb_nav_compositor_destroy(actual); orb_nav_compositor_destroy(expected);
+    }
+}
+
+static void game_plane_lifecycle(void)
+{
+    pool_t pool = {.allowed = 2};
+    orb_nav_compositor_t *c = orb_nav_compositor_create_with_allocator(SIDE, SIDE,
+        pool_allocate, pool_release, &pool);
+    capture(c, 0, 0x1000); capture(c, 1, 0x2000);
+    uint16_t *retained = orb_nav_compositor_pixels(c, 0);
+    orb_nav_compositor_game_mode(true);
+    assert(pool.live == PIXELS * 2 && pool.frees == 1);
+    assert(orb_nav_compositor_pixels(c, 0) == retained);
+    assert(orb_nav_compositor_valid(c, 0, 17));
+    assert(!orb_nav_compositor_pixels(c, 1));
+    assert(!orb_nav_compositor_content_present(c, 1));
+    assert(!orb_nav_compositor_capture_begin(c, 1, 18));
+    unsigned attempts = pool.attempts;
+    orb_nav_compositor_game_mode(false);
+    assert(pool.attempts == attempts); /* No allocation on exit. */
+    assert(!orb_nav_compositor_reacquire(c)); /* OOM: still no stale content. */
+    assert(!orb_nav_compositor_begin(c, ORB_NAV_TRANSITION_IRIS, 0, 1,
+        ORB_NAV_DIRECTION_LEFT, NULL, false, false));
+    pool.allowed = pool.attempts + 1;
+    assert(orb_nav_compositor_reacquire(c));
+    assert(!orb_nav_compositor_valid(c, 1, 17));
+    assert(!orb_nav_compositor_retain_source(c, 1, 17));
+    /* Navigation beating quiet reacquisition admits and fills through B1b. */
+    assert(orb_nav_compositor_scaffold_begin(c, ORB_NAV_TRANSITION_IRIS, 0, 1,
+        18, ORB_NAV_DIRECTION_LEFT, NULL, false, false));
+    orb_nav_compositor_cancel(c);
+    orb_nav_compositor_destroy(c);
+    assert(!pool.live);
+}
+
 int main(void)
 {
+    game_plane_lifecycle();
+    provisional_patches_match_static_planes();
     endpoints_and_slide(); iris_and_partial(); sheet_and_reduced_motion(); cancellation_and_capture();
     allocation_lifecycle(); glyph_ride(); scanout_windows(); boundary_bounce(); iris_isolation();
     prepared_return_lifetime();

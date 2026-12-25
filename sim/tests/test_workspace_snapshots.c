@@ -76,6 +76,7 @@ static orb_workspace_t *create_live(void)
         .clock_time = "10:09", .clock_date = "Thursday 29"};
     orb_workspace_update(live, &status);
     advance(live, NULL, 1200);
+    nav_capture_stop(live); /* These tests isolate explicit generation owners. */
     CHECK(live->snapshots.model->references == 1 && live->snapshots.home->references == 1);
     return live;
 }
@@ -83,7 +84,7 @@ static orb_workspace_t *create_live(void)
 static orb_workspace_t *create_preview(orb_workspace_t *live)
 {
     size_t before = workspace_bytes();
-    orb_workspace_t *preview = workspace_create_preview(lv_screen_active(), live);
+    orb_workspace_t *preview = workspace_create(lv_screen_active(), NULL, NULL, NULL, NULL, NULL, live);
     CHECK(preview && preview->fixture);
     CHECK(preview->model == live->model && preview->home == live->home);
     CHECK(preview->snapshots.model == live->snapshots.model && preview->snapshots.home == live->snapshots.home);
@@ -216,14 +217,14 @@ static void failed_constructor(void)
     size_t before = workspace_bytes();
     for (unsigned timer = 1; timer <= 2; timer++) {
         s_fail_timer = timer;
-        CHECK(!workspace_create_preview(lv_screen_active(), live));
+        CHECK(!workspace_create(lv_screen_active(), NULL, NULL, NULL, NULL, NULL, live));
         CHECK(live->snapshots.model->references == 1 && live->snapshots.home->references == 1);
         CHECK(workspace_bytes() == before);
     }
     CHECK(s_failures == 2);
     s_fail_size = sizeof(payload_header_t) + sizeof(orb_workspace_t);
     s_fail_allocations = 1;
-    CHECK(!workspace_create_preview(lv_screen_active(), live));
+    CHECK(!workspace_create(lv_screen_active(), NULL, NULL, NULL, NULL, NULL, live));
     CHECK(s_failures == 3 && workspace_bytes() == before);
     CHECK(live->snapshots.model->references == 1 && live->snapshots.home->references == 1);
     orb_workspace_t *preview = create_preview(live);

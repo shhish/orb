@@ -19,9 +19,15 @@ orb_agents_host_t *orb_agents_host_create(bool preview, const orb_agents_host_co
 void orb_agents_host_destroy(orb_agents_host_t *host);
 orb_screen_instance_t *orb_agents_host_current(orb_agents_host_t *host);
 bool orb_agents_host_attach(orb_agents_host_t *host, lv_obj_t *page, orb_screen_id_t screen);
+/* B1b admission: bounded covered constructor steps per frame, with transactional
+ * context restoration/commit. The ordinary attach remains synchronous. */
+int orb_agents_host_admit(orb_agents_host_t *host, lv_obj_t *page, orb_screen_id_t screen, bool sliced);
+bool orb_agents_host_build_pending(const orb_agents_host_t *host);
 bool orb_agents_host_detach_page(orb_agents_host_t *host, lv_obj_t *page);
 /* False asks the shell for its existing deferred full render. */
 bool orb_agents_host_refresh(orb_agents_host_t *host);
 /* Both hosts keep their own workspace callbacks. Only opaque value contexts
  * are copied; no projection, pointer, command or presentation is replayed. */
 bool orb_agents_host_clone_contexts(orb_agents_host_t *destination, orb_agents_host_t *source);
+
+bool orb_agents_host_refresh_mode(orb_agents_host_t *, bool defer_structure);

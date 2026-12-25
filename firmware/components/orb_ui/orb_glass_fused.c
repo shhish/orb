@@ -2,6 +2,7 @@
  * halo, before this control is drawn. Every band consumes that immutable map.
  * There is no full-resolution capture or reconstructed material in PSRAM. */
 #include "orb_glass_fused.h"
+#include "include/lvgl/core/lv_refr_profile.h"
 
 #include <string.h>
 #ifdef ESP_PLATFORM
@@ -190,6 +191,7 @@ static void filter_line(uint8_t *p, int32_t count, int32_t step, unsigned intens
 
 static bool prepare_internal(orb_glass_fused_t *map, lv_obj_t *obj, const lv_area_t *shape, int32_t radius)
 {
+    LV_REFR_PROFILE_SCOPE(LV_REFR_PROF_GLASS_BUILD, obj);
     uint64_t started = lv_draw_sw_profile_stage_begin();
     source_t *sources = internal_alloc(sizeof(*sources) * SOURCES);
     if (!sources) return false;
@@ -319,7 +321,7 @@ static void quantize_table(uint16_t *quant, unsigned tint, const unsigned tint_r
 
 static bool draw_internal(const orb_glass_fused_t *map, lv_draw_task_t *task,
                           const lv_draw_blur_dsc_t *dsc, const lv_area_t *shape,
-                          const lv_draw_buf_t *dark, const lv_draw_buf_t *rim,
+                          const orb_glass_plane_t *dark, const orb_glass_plane_t *rim,
                           int32_t shadow_pad, lv_opa_t amount)
 {
     lv_layer_t *layer = task->target_layer;
@@ -328,7 +330,7 @@ static bool draw_internal(const orb_glass_fused_t *map, lv_draw_task_t *task,
     lv_area_t clip;
     if (!lv_area_intersect(&clip, shape, &task->clip_area) || !lv_area_intersect(&clip, &clip, &layer->buf_area)) return true;
     int32_t width = lv_area_get_width(&clip), shape_w = lv_area_get_width(shape);
-    if (width > 466 || shape_w != (int32_t)rim->header.w || lv_area_get_height(shape) != (int32_t)rim->header.h) return false;
+    if (width > 466 || shape_w != (int32_t)rim->w || lv_area_get_height(shape) != (int32_t)rim->h) return false;
     /* One scanline of the shared PSRAM masks is staged internally. Full-output
      * reconstruction, tint, SDF edge/rim, coverage and Bayer write are fused. */
     size_t scratch_bytes = ((width * 3 + 1) & ~1) + map->width * 3 * sizeof(uint16_t) + 3 * 256 * sizeof(uint16_t);
@@ -358,8 +360,8 @@ static bool draw_internal(const orb_glass_fused_t *map, lv_draw_task_t *task,
         if (lv_draw_sw_mask_apply(masks, coverage, clip.x1, y, width) == LV_DRAW_SW_MASK_RES_TRANSP)
             memset(coverage, 0, width);
         int32_t my = y - shape->y1, mx = clip.x1 - shape->x1;
-        memcpy(dark_row, dark->data + (my + shadow_pad) * dark->header.stride + mx + shadow_pad, width);
-        memcpy(rim_row, rim->data + my * rim->header.stride + mx, width);
+        orb_glass_plane_read(dark, my + shadow_pad, mx + shadow_pad, width, dark_row);
+        orb_glass_plane_read(rim, my, mx, width, rim_row);
         int32_t fy = LV_CLAMP(0, ((2 * (y - map->sample.y1) + 1 - map->factor) * 128) / map->factor,
                               (map->height - 1) * 256);
         const uint8_t *top = map->pixels + (fy >> 8) * map->width * 3;
@@ -421,7 +423,7 @@ static bool draw_internal(const orb_glass_fused_t *map, lv_draw_task_t *task,
 
 bool orb_glass_fused_draw(const orb_glass_fused_t *map, lv_draw_task_t *task,
                           const lv_draw_blur_dsc_t *dsc, const lv_area_t *shape,
-                          const lv_draw_buf_t *dark, const lv_draw_buf_t *rim,
+                          const orb_glass_plane_t *dark, const orb_glass_plane_t *rim,
                           int32_t shadow_pad, lv_opa_t amount)
 {
     bool drawn = draw_internal(map, task, dsc, shape, dark, rim, shadow_pad, amount);

@@ -8,6 +8,8 @@
 #include "lvgl.h"
 #include "orb_demo.h"
 #include "orb_ui.h"
+#include "orb_glass_cache.h"
+#include "../../firmware/components/orb_ui/orb_ui_private.h"
 #include "sim_display.h"
 #include "include/lvgl/draw/lv_draw_sw_profile.h"
 #include "src/draw/sw/lv_draw_sw_blur_cache_private.h"
@@ -89,6 +91,43 @@ static int compare(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* Cold UI callback costs, kept separate from steady-state DRAW timing. */
+static void cold_masks(void)
+{
+    orb_glass_build_stats_t before, after;
+    orb_glass_build_stats(&before);
+    double start = seconds(CLOCK_MONOTONIC);
+    lv_obj_t *obj = lv_button_create(lv_screen_active());
+    lv_obj_remove_style_all(obj);
+    lv_obj_set_size(obj, 217, 64);
+    lv_obj_set_pos(obj, 100, 200);
+    orb_glass_apply(obj, ORB_GLASS_REGULAR, ORB_GRAY);
+    orb_glass_kit_press(obj, 0);
+    double construct = (seconds(CLOCK_MONOTONIC) - start) * 1e3;
+    start = seconds(CLOCK_MONOTONIC);
+    lv_obj_set_size(obj, 229, 67);
+    orb_glass_kit_resize(obj);
+    double resize = (seconds(CLOCK_MONOTONIC) - start) * 1e3;
+    orb_glass_cache_suspend();
+    start = seconds(CLOCK_MONOTONIC);
+    orb_glass_cache_resume();
+    double resume = (seconds(CLOCK_MONOTONIC) - start) * 1e3;
+    orb_glass_build_stats(&after);
+    printf("cold masks: construct_ms=%.3f resize_ms=%.3f resume_ms=%.3f synchronous_builds=%u\n",
+           construct, resize, resume, after.builds - before.builds);
+    for (unsigned i = 0; i < 16; i++) { s_now += 16; lv_timer_handler(); }
+    orb_glass_build_stats(&after);
+    orb_glass_cache_stats_t cache;
+    orb_glass_cache_stats(&cache);
+    printf("deferred masks: builds=%u max_build_ms=%.3f worst_slice_ms=%.3f\n",
+           after.builds - before.builds, after.max_build_us / 1000., cache.worst_slice_us / 1000.);
+    lv_obj_delete(obj);
+    orb_glass_cache_clear();
+    orb_glass_cache_prewarm();
+    orb_glass_build_stats(&after);
+    printf("prewarm masks: bytes=%zu entries=%u\n", after.bytes, after.entries);
+}
+
 int main(void)
 {
     lv_init();
@@ -98,7 +137,7 @@ int main(void)
     lv_draw_sw_blur_cache_config_t cache = {.budget_bytes = 192 * 1024};
     if (lv_draw_sw_blur_cache_configure(&cache) != LV_RESULT_OK) return 1;
     orb_ui_init(NULL);
-    orb_glass_cache_prewarm();
+    cold_masks();
     /* Firmware preserves its live screen during a benchmark. Fill all three
      * leases here too, so host profiling cannot hide inactive-owner starvation. */
     lv_obj_t *saved = lv_screen_active();

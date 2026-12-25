@@ -1,10 +1,16 @@
 #include "orb_screen_private.h"
+#include "orb_screen_build.h"
 
 #include <string.h>
 
 static orb_screen_instance_t *candidate_slot(orb_router_t *router)
 {
-    return router->current == &router->instances[0] ? &router->instances[1] : &router->instances[0];
+    for (unsigned i = 0; i < sizeof(router->instances) / sizeof(*router->instances); i++) {
+        orb_screen_instance_t *slot = &router->instances[i];
+        if (slot != router->current && !orb_screen_alive(slot)) return slot;
+    }
+    orb_build_defer();
+    return NULL;
 }
 
 static bool prepare(orb_router_t *router, orb_screen_id_t id, const orb_screen_args_t *args,
@@ -77,8 +83,8 @@ void orb_router_destroy(orb_router_t *router)
 {
     if (!router) return;
     orb_router_cancel_staged(router);
-    orb_screen_destroy(&router->instances[0]);
-    orb_screen_destroy(&router->instances[1]);
+    for (unsigned i = 0; i < sizeof(router->instances) / sizeof(*router->instances); i++)
+        orb_screen_destroy(&router->instances[i]);
     orb_context_store_clear(&router->contexts);
     memset(router, 0, sizeof(*router));
 }
@@ -221,29 +227,46 @@ bool orb_router_stage(orb_router_t *router, orb_screen_registry_t *registry,
     if (!orb_router_can_depart(router)) return false;
     orb_screen_args_t defaults = {0};
     if (!args) args = &defaults;
-    orb_screen_data_t *source = orb_screen_data(router->current);
-    bool same = restore_context && source && route_matches(&router->route, id, args);
-    /* can_depart already refreshed the source's reserved scratch record.
-     * Preparing a replacement needs no extra context allocation or save. */
     orb_screen_instance_t *candidate = candidate_slot(router);
     const orb_screen_descriptor_t *descriptor = orb_screen_registry_find(registry, id);
     if (!orb_screen_create(candidate, host, descriptor, parent, args, host->config.preview)) return false;
     orb_screen_visibility(candidate, ORB_VISIBILITY_COVERED);
-    bool ready = stage_update(router, candidate);
-    if (ready && same)
-        ready = orb_screen_restore(candidate, source->context, source->descriptor->context_bytes);
-    else if (ready && restore_context) {
-        const orb_context_entry_t *entry = context_entry(&router->contexts, id, args);
-        if (entry) ready = orb_screen_restore(candidate, entry->context, orb_memory_size(entry->context));
-    }
-    if (!ready || !orb_screen_ui_admitted(orb_screen_data(candidate))) {
-        orb_screen_destroy(candidate);
-        return false;
-    }
     router->staged = candidate;
     router->staged_parent = parent;
     router->staged_route = (orb_route_entry_t){.id = id, .args = *args};
+    router->staged_restore = restore_context;
+    router->staged_ready = false;
+    if (!orb_screen_build_pending(candidate) && orb_router_resume_staged(router) < 0) {
+        orb_router_cancel_staged(router);
+        return false;
+    }
     return true;
+}
+
+int orb_router_resume_staged(orb_router_t *router)
+{
+    if (!router || !orb_screen_alive(router->staged)) return -1;
+    if (router->staged_ready) return orb_screen_build_resume(router->staged);
+    bool restoring = orb_screen_restore_pending(router->staged);
+    int result = orb_screen_build_resume(router->staged);
+    if (result <= 0) return result;
+    /* Resume already completed the retained restore request. Reapplying it
+     * here would restart presenters with their own structural restore job. */
+    if (restoring) { router->staged_ready = true; return 1; }
+    orb_screen_instance_t *candidate = router->staged;
+    const orb_route_entry_t *route = &router->staged_route;
+    orb_screen_data_t *source = orb_screen_data(router->current);
+    bool ready = orb_screen_restore_pending(candidate) || stage_update(router, candidate);
+    if (ready && router->staged_restore && source && route_matches(&router->route, route->id, &route->args))
+        ready = orb_screen_restore(candidate, source->context, source->descriptor->context_bytes);
+    else if (ready && router->staged_restore) {
+        const orb_context_entry_t *entry = context_entry(&router->contexts, route->id, &route->args);
+        if (entry) ready = orb_screen_restore(candidate, entry->context, orb_memory_size(entry->context));
+    }
+    if (!ready || !orb_screen_ui_admitted(orb_screen_data(candidate))) return -1;
+    if (orb_screen_restore_pending(candidate)) return 0;
+    router->staged_ready = true;
+    return 1;
 }
 
 static bool stage_navigation(const orb_router_t *router, orb_nav_t *nav)
@@ -271,7 +294,8 @@ static bool stage_reparent(orb_screen_instance_t *candidate, lv_obj_t *parent)
 
 bool orb_router_commit_staged(orb_router_t *router, lv_obj_t *parent)
 {
-    if (!router || !parent || !orb_screen_alive(router->staged) || !source_can_close(router)) return false;
+    if (!router || !parent || !orb_screen_alive(router->staged) || !source_can_close(router) || !router->staged_ready ||
+        orb_screen_build_pending(router->staged) || orb_screen_restore_pending(router->staged)) return false;
     orb_nav_t proposed;
     if (!stage_navigation(router, &proposed)) return false;
     orb_screen_instance_t *candidate = router->staged;
@@ -282,8 +306,11 @@ bool orb_router_commit_staged(orb_router_t *router, lv_obj_t *parent)
         (void)stage_reparent(candidate, provisional);
         return false;
     }
-    if (orb_screen_alive(router->current) &&
-        !orb_context_store_close_route(&router->contexts, router->current, &router->route.args)) {
+    bool held = orb_build_active() && router->host->config.hold_staged_source &&
+        orb_screen_alive(router->current) && lv_obj_get_parent(orb_screen_root(router->current)) != parent;
+    if (orb_screen_alive(router->current) && !(held ?
+        orb_context_store_hold_route(&router->contexts, router->current, &router->route.args) :
+        orb_context_store_close_route(&router->contexts, router->current, &router->route.args))) {
         (void)stage_reparent(candidate, provisional);
         return false;
     }

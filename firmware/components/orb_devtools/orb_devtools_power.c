@@ -1,5 +1,6 @@
 #include "orb_devtools_power.h"
 #include "orb_light_sleep.h"
+#include "orb_link_traffic.h"
 #include "orb_power_board.h"
 #include "orb_board.h"
 #include "orb_display.h"
@@ -21,6 +22,20 @@ void orb_devtools_power_report(FILE *out, orb_devtools_power_printf_fn output)
         (unsigned)orb_power_board_poll_period(), (unsigned long long)(counters.frames - last_frames),
         (unsigned long long)counters.frames);
     last_frames = counters.frames;
+    /* Diagnostic buffers are data, kept off the bounded command stack. */
+    orb_link_traffic_t *traffic = heap_caps_malloc(ORB_LINK_TRAFFIC_TYPES * sizeof(*traffic),
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint64_t interval_ms;
+    size_t types = traffic ? orb_link_traffic_sample(traffic, ORB_LINK_TRAFFIC_TYPES, &interval_ms) : 0;
+    for (size_t i = 0; i < types; ++i) {
+        const orb_link_traffic_t *t = &traffic[i];
+        if (!t->messages_rx && !t->messages_tx) continue;
+        output("@@ORBDEV POWER traffic=%s interval_ms=%llu rx_msg_min=%.1f rx_bytes_min=%.1f tx_msg_min=%.1f tx_bytes_min=%.1f\n",
+            t->type, (unsigned long long)interval_ms,
+            t->messages_rx * 60000.0 / interval_ms, t->bytes_rx * 60000.0 / interval_ms,
+            t->messages_tx * 60000.0 / interval_ms, t->bytes_tx * 60000.0 / interval_ms);
+    }
+    heap_caps_free(traffic);
     /* The 4 KiB command stack also carries the Wi-Fi output path. */
     orb_board_brightness_write_t *writes = heap_caps_malloc(48 * sizeof(*writes), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     size_t n = writes ? orb_board_brightness_history(writes, 48) : 0;

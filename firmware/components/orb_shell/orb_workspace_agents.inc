@@ -1,6 +1,4 @@
-/* Compatibility boundary for the migrated Agents descriptors. The workspace
- * keeps outer navigation/voice policy; immutable generations are borrowed only
- * for the synchronous projection callback, including read-only previews. */
+/* Agents borrows immutable workspace generations for each projection, including read-only previews. */
 static bool agents_project(void *context, orb_screen_id_t screen, orb_app_agents_model_t *model)
 {
     orb_workspace_t *w = context;
@@ -87,14 +85,15 @@ static void agents_dot_discover(orb_workspace_t *w)
         orb_model_idle_more();
 }
 
-static void agents_adapter(orb_workspace_t *w)
+static bool agents_adapter(orb_workspace_t *w)
 {
     workspace_chrome_clear(w);
     if (w->surface == ORB_SHELL_DOT) agents_dot_discover(w);
     if (!w->fixture && w->idle && (w->surface == ORB_SHELL_SESSIONS || w->surface == ORB_SHELL_IDLE_SESSIONS))
         orb_model_idle_snapshot(w->idle);
     if (!w->agents_host) w->agents_host = agents_host_create(w, w->fixture);
-    if (!orb_agents_host_attach(w->agents_host, w->page, w->surface)) return;
+    if (orb_agents_host_admit(w->agents_host, w->page, w->surface,
+            (orb_build_active() || w->nav_building || w->opening) && !w->fixture && !w->nav_benchmark) <= 0) return false;
     orb_screen_instance_t *screen = agents_screen(w);
     w->list = orb_screen_page_viewport(screen);
     w->heading = orb_screen_page_title(screen);
@@ -106,13 +105,15 @@ static void agents_adapter(orb_workspace_t *w)
     if (w->surface == ORB_SHELL_USAGE) w->page_index = orb_app_agents_usage_page(screen);
     agents_focus_sync(w);
     if (w->surface == ORB_SHELL_AGENTS || w->surface == ORB_SHELL_SESSION) voice_focus(w);
+    return true;
 }
 
 static bool agents_refresh(orb_workspace_t *w)
 {
     if (!agents_screen(w) || orb_screen_descriptor(agents_screen(w))->id != w->surface) return false;
     if (w->surface == ORB_SHELL_DOT) agents_dot_discover(w);
-    bool retained = orb_agents_host_refresh(w->agents_host);
+    bool retained = orb_agents_host_refresh_mode(w->agents_host, structure_busy(w));
+    w->list = orb_screen_page_viewport(agents_screen(w));
     agents_focus_sync(w);
     return retained;
 }

@@ -1,7 +1,8 @@
+#include "include/lvgl/core/lv_refr_profile.h"
 /*
  * Liquid Glass (docs/hig.md §2.2). Per frame, a glass control is LVGL's
  * backdrop blur of what's beneath, tinted as the blur writes it (an Orb patch
- * to LVGL: no extra pass), plus two 8-bit masks blended over it: a black one
+ * to LVGL: no extra pass), plus two exact sparse alpha masks: a black one
  * holding the soft shadow outside and the darkened inner edge, and the lit
  * rim. The masks are drawn
  * from signed distance fields once per shape size (orb_glass_sdf.c) and kept
@@ -11,9 +12,6 @@
  */
 #include <math.h>
 #include <string.h>
-#ifdef ESP_PLATFORM
-#include "orb_memory.h"
-#endif
 
 #include "orb_glass_sdf.h"
 #include "orb_glass_masks.h"
@@ -26,75 +24,20 @@
 #include "src/misc/lv_area_private.h"
 
 #define MAX_GLASS 16
-#define MASK_ENTRIES 32
-#define MASK_BUDGET (640u * 1024u)
-#define BLUR_RADIUS ORB_PT(16)   /* with LV_BLUR_QUALITY_SPEED: every third pixel, blurred */
-#define SHADOW_SIGMA ORB_PT(4)    /* blur 8 pt */
-#define SHADOW_OFF_Y ORB_PT(2)
-#define SHADOW_PAD (5 * SHADOW_SIGMA / 2 + SHADOW_OFF_Y)   /* 2.5 sigma: the rest is under 1 % */
-#define SHADOW_OPA 46             /* 18 %: enough over content, without a heavy dark fringe */
-#define EDGE_OPA 46               /* 18 % black: the darkened edge of the 27 releases */
-
-/* The masks for one size of one shape: `dark` is padded by SHADOW_PAD all round. */
-typedef struct {
-    int32_t w, h, rest_w, rest_h;
-    unsigned refs;
-    uint64_t used;
-    size_t bytes;
-    lv_draw_buf_t dark, rim;
-    orb_rim_px_t *rim_px;
-#if defined(CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS) && CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS
-    uint16_t *dark_spans, *rim_spans;
-#endif
-    int rim_n;
-    float lit_deg, lit_amt;       /* the light the rim was drawn for */
-} masks_t;
-
-typedef struct {
-    lv_obj_t *obj;
-    orb_glass_kind_t kind;
-    lv_color_t tint;
-    int32_t w, h;                 /* at rest */
-    float swell;                  /* 0 at rest, 1 fully pressed */
-    float amount, target, start_amount;
-    orb_delight_spring_t material;
-    lv_obj_t *material_owner;     /* parent that holds the material clock */
-    lv_opa_t rest_opa, rest_text_opa, tint_opa;
-    bool material_started, material_reduced, kit_press;
-    unsigned mask_failed;
-    unsigned suspended_steps;
-    uint8_t *backdrop;
-    size_t backdrop_capacity;
-    lv_area_t backdrop_area;
-    bool backdrop_ready;
-#if defined(CONFIG_ORB_RENDER_FUSED_GLASS) && CONFIG_ORB_RENDER_FUSED_GLASS
-    orb_glass_fused_t fused;
-    bool fused_attempted, fused_ready, fused_drawn;
-#endif
-    masks_t *sizes[SWELL_STEPS];
-} glass_t;
+#define BLUR_RADIUS ORB_PT(16)
+typedef orb_glass_masks_t masks_t;
+#include "orb_glass_private.h"
 
 static glass_t *s_glass[MAX_GLASS];
 static int s_count;
 static orb_glass_preference_t s_preference = ORB_GLASS_PREFERENCE_DEFAULT;
 static float s_light_deg = 270;   /* LVGL angles: 0 at 3 o'clock, clockwise; 270 is up */
 static float s_light_amt = 0.5f;  /* 0..1, how far the device leans */
-static orb_glass_build_stats_t s_build_stats;
-static masks_t *s_masks;
-static size_t s_mask_bytes;
-#ifndef ESP_PLATFORM
-static uint64_t s_mask_clock;
-#endif
-static uint64_t mask_touch(void)
-{
-#ifdef ESP_PLATFORM
-    return orb_memory_cache_touch();
-#else
-    return ++s_mask_clock;
-#endif
-}
+static uint32_t s_fallback_draws;
 static lv_timer_t *s_prepare_timer;
 static bool s_cache_suspended;
+static int32_t s_pending_w, s_pending_h;
+static int s_pending_step;
 
 static void set_tint(glass_t *g);
 
@@ -122,34 +65,8 @@ orb_glass_preference_t orb_glass_preference(void) { return s_preference; }
 void orb_glass_build_stats(orb_glass_build_stats_t *out)
 {
     if (!out) return;
-    *out = s_build_stats;
-    out->bytes = s_mask_bytes;
-    out->entries = 0;
-    if (s_masks) for (unsigned i = 0; i < MASK_ENTRIES; i++) out->entries += s_masks[i].bytes != 0;
-}
-
-static void masks_free(masks_t *m)
-{
-    orb_glass_masks_buffer_free(&m->dark);
-    orb_glass_masks_buffer_free(&m->rim);
-    orb_ui_free(m->rim_px);
-#if defined(CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS) && CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS
-    orb_ui_free(m->dark_spans);
-    orb_ui_free(m->rim_spans);
-#endif
-    memset(m, 0, sizeof(*m));
-}
-
-static void relight(masks_t *m)
-{
-    if (!m->rim.data || (m->lit_deg == s_light_deg && m->lit_amt == s_light_amt)) {
-        return;
-    }
-    float lx, ly;
-    orb_glass_masks_light_vector(s_light_deg, &lx, &ly);
-    orb_sdf_rim_light(m->rim.data, m->w, m->rim_px, m->rim_n, lx, ly, s_light_amt);
-    m->lit_deg = s_light_deg;
-    m->lit_amt = s_light_amt;
+    orb_glass_masks_stats(out);
+    out->fallback_draws = s_fallback_draws;
 }
 
 static int swell_step(const glass_t *g)
@@ -157,267 +74,249 @@ static int swell_step(const glass_t *g)
     return orb_ui_reduce_motion() ? 0 : (int)(g->swell * (SWELL_STEPS - 1) + 0.5f);
 }
 
-/* Capsule radius=min(w,h)/2 and the AA/shadow recipe are fixed by HIG §2.2.
- * Rest size belongs in the key: the shadow caster stays still during swell.
- * Tint, object identity, location and IMU light do not change geometry. */
-static masks_t *mask_lookup(int32_t w, int32_t h, int step)
+static void release_mask(glass_t *g)
 {
-    if (!s_masks) return NULL;
-    int32_t mw, mh;
-    orb_glass_masks_size(w, h, step, &mw, &mh);
-    for (unsigned i = 0; i < MASK_ENTRIES; i++) {
-        masks_t *m = &s_masks[i];
-        if (m->rim.data && m->w == mw && m->h == mh && m->rest_w == w && m->rest_h == h) {
-            m->used = mask_touch();
-            return m;
+    if (g->mask) g->mask->refs--;
+    g->mask = NULL;
+}
+
+static bool mask_matches_state(glass_t *g, int32_t w, int32_t h)
+{
+    return g->mask && g->mask->w == w && g->mask->h == h &&
+        g->mask->rest_w == g->w && g->mask->rest_h == g->h;
+}
+
+static void release_hidden_leases(void)
+{
+    /* orb_memory calls this under the UI lock. No style writes, preparation
+     * or cache admission here: eviction can happen while drawing a snapshot. */
+    for (int i = 0; i < s_count; i++) {
+        glass_t *g = s_glass[i];
+        int32_t w, h;
+        orb_glass_masks_size(g->w, g->h, g->kit_press ? -swell_step(g) : swell_step(g), &w, &h);
+        if (g->mask && ((!g->admission && !lv_obj_is_visible(g->obj)) || !mask_matches_state(g, w, h))) release_mask(g);
+    }
+}
+
+/* This is also run before cache admission/eviction, not just from DRAW: a
+ * hidden parent or a replaced active screen sends no event to its children. */
+static void request_masks(glass_t *g)
+{
+    bool visible = !s_cache_suspended && (g->admission || orb_glass_reveal_pending(g->obj) || lv_obj_is_visible(g->obj));
+    if (visible != g->visible) g->mask_failed = 0;
+    g->visible = visible;
+    int32_t w, h;
+    int step = swell_step(g);
+    orb_glass_masks_size(g->w, g->h, g->kit_press ? -step : step, &w, &h);
+    if (g->mask && (!visible || !mask_matches_state(g, w, h))) release_mask(g);
+    if (!visible) return;
+    if (g->kit_press && (g->prepared_steps | g->mask_failed) != (1u << SWELL_STEPS) - 1 && s_prepare_timer)
+        lv_timer_resume(s_prepare_timer);
+    if (g->mask) return;
+    g->mask = orb_glass_masks_lookup(g->w, g->h, g->kit_press ? -step : step);
+    if (g->mask) { g->mask->refs++; g->prepared_steps |= 1u << step; }
+    else if (!(g->mask_failed & (1u << step)) && s_prepare_timer) {
+        g->prepared_steps &= ~(1u << step);
+        orb_glass_masks_defer();
+        lv_timer_resume(s_prepare_timer);
+    }
+}
+
+static void sync_masks(void)
+{
+    for (int i = 0; i < s_count; i++) {
+        glass_t *g = s_glass[i];
+        masks_t *before = g->mask;
+        request_masks(g);
+        if (g->mask != before) {
+            set_tint(g);
+            if (g->visible) lv_obj_invalidate(g->obj);
+        }
+    }
+}
+
+static bool preparation_idle(void)
+{
+    for (lv_indev_t *input = lv_indev_get_next(NULL); input; input = lv_indev_get_next(input))
+        if (lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED || lv_indev_get_scroll_obj(input)) return false;
+    /* Native navigation/scroll animations get the frame budget first. Kit
+     * material clocks can safely keep showing their established flat fallback. */
+    return lv_anim_count_running() == 0;
+}
+
+/* The bounded queue is the live owner registry (MAX_GLASS), with one shared
+ * geometry in flight. It contains no object pointers that can outlive DELETE.
+ * Rest geometry always precedes a lazily requested press-state variant. */
+static bool needs_shape(glass_t *g, int step)
+{
+    if (g->mask_failed & (1u << step)) return false;
+    if (orb_glass_masks_lookup(g->w, g->h, g->kit_press ? -step : step)) {
+        g->prepared_steps |= 1u << step;
+        return false;
+    }
+    return true;
+}
+
+static glass_t *next_shape(int *step)
+{
+    for (int pass = -1; pass < 3; pass++) for (int i = 0; i < s_count; i++) {
+        glass_t *g = s_glass[i];
+        if (!g->visible || (pass == -1 && !g->admission) || (pass == 2 && g->admission)) continue;
+        int active = swell_step(g);
+        int first = pass == 2 ? 1 : pass == 1 ? active : 0;
+        int end = pass == 2 ? SWELL_STEPS : first + 1;
+        if (pass == 2 && (!g->kit_press || !(g->prepared_steps & 1))) continue;
+        if (pass == 0 && active && (g->prepared_steps & 1)) continue;
+        for (int k = first; k < end; k++) {
+            if (pass == 2 && (g->prepared_steps & (1u << k))) continue;
+            if (!needs_shape(g, k)) continue;
+            *step = k;
+            return g;
         }
     }
     return NULL;
 }
 
-static void mask_drop(masks_t *m)
+static bool job_wanted(void)
 {
-    s_mask_bytes -= m->bytes;
-#ifdef ESP_PLATFORM
-    orb_memory_release(ORB_MEMORY_MASKS, m->bytes);
-#endif
-    masks_free(m);
+    for (int i = 0; i < s_count; i++) {
+        glass_t *g = s_glass[i];
+        if (!g->visible) continue;
+        int step = swell_step(g);
+        if (orb_glass_masks_matches(g->w, g->h, 0) ||
+            orb_glass_masks_matches(g->w, g->h, g->kit_press ? -step : step)) return true;
+        if (g->kit_press) for (int k = 1; k < SWELL_STEPS; k++)
+            if (!(g->prepared_steps & (1u << k)) &&
+                orb_glass_masks_matches(g->w, g->h, -k)) return true;
+    }
+    return false;
+}
+
+static void prepare_masks(lv_timer_t *timer)
+{
+    uint64_t started = orb_glass_masks_clock_us();
+    /* Timer callbacks run after the previous renderer has joined its workers.
+     * No draw-task buffer can be evicted merely because a press has ended. */
+    orb_glass_masks_draw_done();
+    sync_masks();
+    bool revealing = orb_glass_reveal_tick();
+    if (orb_glass_masks_pending() && !job_wanted()) orb_glass_masks_cancel();
+    bool admission = false;
+    for (int i = 0; i < s_count; i++) admission |= s_glass[i]->admission || orb_glass_reveal_pending(s_glass[i]->obj);
+    if (!admission && !preparation_idle()) {
+        orb_glass_masks_defer();
+        orb_glass_masks_record_slice(started);
+        return;
+    }
+    int step = 0;
+    glass_t *owner = next_shape(&step);
+    if (!orb_glass_masks_pending()) {
+        if (!owner) {
+            if (!revealing) lv_timer_pause(timer);
+            orb_glass_masks_record_slice(started);
+            return;
+        }
+        if (!orb_glass_masks_begin(owner->w, owner->h, owner->kit_press ? -step : step)) {
+            owner->mask_failed |= 1u << step;
+            orb_glass_masks_record_slice(started);
+            return;
+        }
+        s_pending_w = owner->w;
+        s_pending_h = owner->h;
+        s_pending_step = owner->kit_press ? -step : step;
+    }
+    /* Begin/allocate/generate/publish are individually resumable. Never start
+     * a second shape in the same callback, even on a fast host. */
+    bool finished = orb_glass_masks_slice();
+    if (finished) {
+        /* A denied geometry is not retried every tick. Visibility, resize and
+         * explicit cache restoration provide fresh admission opportunities. */
+        bool ready = orb_glass_masks_lookup(s_pending_w, s_pending_h, s_pending_step) != NULL;
+        for (int i = 0; i < s_count; i++) {
+            glass_t *g = s_glass[i];
+            if (g->w != s_pending_w || g->h != s_pending_h ||
+                (s_pending_step && g->kit_press != (s_pending_step < 0))) continue;
+            unsigned bit = 1u << (s_pending_step < 0 ? -s_pending_step : s_pending_step);
+            g->prepared_steps |= bit;
+            if (!ready) g->mask_failed |= bit;
+        }
+        sync_masks();
+    }
+    orb_glass_masks_record_slice(started);
+}
+
+/* Admission is an explicit lease for an inactive snapshot subtree. The
+ * bounded B2 worker remains the sole generator; this API never drains it. */
+bool orb_glass_request_subtree(lv_obj_t *root, bool request)
+{
+    bool ready = !s_cache_suspended;
+    for (int i = 0; i < s_count; i++) {
+        glass_t *g = s_glass[i];
+        lv_obj_t *parent = g->obj;
+        while (parent && parent != root) parent = lv_obj_get_parent(parent);
+        if (!parent) continue;
+        g->admission = request;
+        if (request && !orb_glass_masks_lookup(g->w, g->h, 0)) ready = false;
+    }
+    sync_masks();
+    if (request && s_prepare_timer) lv_timer_resume(s_prepare_timer);
+    return ready;
+}
+
+bool orb_glass_control_ready(lv_obj_t *obj)
+{
+    for (int i = 0; i < s_count; i++) if (s_glass[i]->obj == obj) {
+        glass_t *g = s_glass[i];
+        return !s_cache_suspended && orb_glass_masks_lookup(g->w, g->h, g->kit_press ? -swell_step(g) : swell_step(g));
+    }
+    return false;
+}
+
+void orb_glass_open_subtree_mode(lv_obj_t *root, bool cold)
+{
+    for (int i = 0; i < s_count; i++) {
+        lv_obj_t *parent = s_glass[i]->obj;
+        while (parent && parent != root) parent = lv_obj_get_parent(parent);
+        if (parent) orb_glass_reveal_request(s_glass[i]->obj, !cold && orb_glass_control_ready(s_glass[i]->obj));
+    }
+    orb_glass_request_subtree(root, true);
+}
+
+static void refresh_leases(lv_event_t *event)
+{
+    orb_glass_reveal_frame();
+    (void)event;
+    /* REFR_START is before tasks are queued; previously submitted work has
+     * completed. Checking all owners also covers screens hidden under games. */
+    orb_glass_masks_draw_done();
+    sync_masks();
 }
 
 void orb_glass_cache_clear(void)
 {
-    /* Only between completed refreshes. Live objects lease every referenced
-     * image, so no deferred LVGL draw can observe an eviction. */
-    if (!s_masks) return;
-    for (unsigned i = 0; i < MASK_ENTRIES; i++) {
-        if (!s_masks[i].refs) mask_drop(&s_masks[i]);
-    }
-    if (!s_count) {
-#ifdef ESP_PLATFORM
-        orb_memory_release(ORB_MEMORY_MASKS, sizeof(*s_masks) * MASK_ENTRIES);
-#endif
-        orb_ui_free(s_masks);
-        s_masks = NULL;
-        s_mask_bytes = 0;
-    }
-}
-
-#if defined(CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS) && CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS
-/* At most two occupied spans per row keep the capsule's large transparent
- * centre and outside padding off the software blend path. Any remaining
- * small gaps stay in the spans and use ordinary zero-alpha handling. */
-static void mask_spans(uint16_t *spans, const lv_draw_buf_t *mask)
-{
-    int32_t w = mask->header.w, h = mask->header.h;
-    for (int32_t y = 0; y < h; y++, spans += 4) {
-        const uint8_t *row = mask->data + y * mask->header.stride;
-        int32_t first = 0, end = w;
-        while (first < end && !row[first]) first++;
-        while (end > first && !row[end - 1]) end--;
-        int32_t gap_start = end, gap_end = end;
-        for (int32_t x = first; x < end;) {
-            if (row[x]) { x++; continue; }
-            int32_t start = x;
-            while (x < end && !row[x]) x++;
-            if (x - start > gap_end - gap_start) { gap_start = start; gap_end = x; }
-        }
-        spans[0] = first; spans[1] = gap_start;
-        spans[2] = gap_end; spans[3] = end;
-    }
-}
-#define MASK_SPANS(m, kind) ((m)->kind##_spans)
-#else
-#define MASK_SPANS(m, kind) NULL
-#endif
-
-#ifdef ESP_PLATFORM
-static masks_t *oldest_mask(void)
-{
-    masks_t *oldest = NULL;
-    if(s_masks) for(unsigned i = 0; i < MASK_ENTRIES; i++) {
-        masks_t *m = &s_masks[i];
-        if(m->bytes && !m->refs && (!oldest || m->used < oldest->used)) oldest = m;
-    }
-    return oldest;
-}
-static uint64_t mask_oldest(void *ctx)
-{
-    (void)ctx;
-    masks_t *m = oldest_mask();
-    return m ? m->used : UINT64_MAX;
-}
-static bool mask_evict(void *ctx)
-{
-    (void)ctx;
-    masks_t *m = oldest_mask();
-    if(!m) return false;
-    mask_drop(m);
-    return true;
-}
-#endif
-
-static masks_t *mask_build(int32_t w, int32_t h, int step)
-{
-    if (s_cache_suspended) return NULL;
-    masks_t *m = mask_lookup(w, h, step);
-    if (m) return m;
-    if (!s_masks) {
-#ifdef ESP_PLATFORM
-        orb_memory_cache_register(ORB_MEMORY_MASKS, mask_oldest, mask_evict, NULL);
-        if(!orb_memory_cache_admit(ORB_MEMORY_MASKS, sizeof(*s_masks) * MASK_ENTRIES)) return NULL;
-#endif
-        s_masks = orb_ui_alloc(sizeof(*s_masks) * MASK_ENTRIES);
-        if (!s_masks) {
-#ifdef ESP_PLATFORM
-            orb_memory_release(ORB_MEMORY_MASKS, sizeof(*s_masks) * MASK_ENTRIES);
-#endif
-            s_build_stats.failures++; return NULL;
-        }
-        memset(s_masks, 0, sizeof(*s_masks) * MASK_ENTRIES);
-        s_mask_bytes = sizeof(*s_masks) * MASK_ENTRIES;
-    }
-    int32_t mw, mh;
-    orb_glass_masks_size(w, h, step, &mw, &mh);
-    int32_t dw = mw + 2 * SHADOW_PAD, dh = mh + 2 * SHADOW_PAD;
-    /* A capsule's <=2.5px AA rim is bounded by six times its box perimeter
-     * half-sum, including tiny/odd shapes. No full SDF scan just to count it. */
-    int capacity = 6 * (mw + mh);
-    size_t bytes = (size_t)dw * dh + (size_t)mw * mh + sizeof(orb_rim_px_t) * capacity;
-#if defined(CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS) && CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS
-    bytes += (size_t)(dh + mh) * 4 * sizeof(uint16_t);
-#endif
-    if (w <= 0 || h <= 0 || w > ORB_SCREEN_D || h > ORB_SCREEN_D || bytes > MASK_BUDGET) return NULL;
-    while (s_mask_bytes + bytes > MASK_BUDGET) {
-        masks_t *oldest = NULL;
-        for (unsigned i = 0; i < MASK_ENTRIES; i++) {
-            masks_t *candidate = &s_masks[i];
-            if (candidate->bytes && !candidate->refs && (!oldest || candidate->used < oldest->used)) oldest = candidate;
-        }
-        if (!oldest) return NULL;
-        mask_drop(oldest);
-    }
-    for (unsigned i = 0; i < MASK_ENTRIES; i++) {
-        if (!s_masks[i].bytes) { m = &s_masks[i]; break; }
-    }
-    if (!m) {
-        for (unsigned i = 0; i < MASK_ENTRIES; i++) {
-            if (!s_masks[i].refs && (!m || s_masks[i].used < m->used)) m = &s_masks[i];
-        }
-        if (!m) return NULL;
-        mask_drop(m);
-    }
-#ifdef ESP_PLATFORM
-    if(!orb_memory_cache_admit(ORB_MEMORY_MASKS, bytes)) return NULL;
-#endif
-    uint64_t started = orb_glass_masks_clock_us();
-    m->w = mw;
-    m->h = mh;
-    m->rest_w = w;
-    m->rest_h = h;
-    m->rim_px = orb_ui_alloc(sizeof(orb_rim_px_t) * capacity);
-    if (!orb_glass_masks_buffer_alloc(&m->dark, dw, dh) || !orb_glass_masks_buffer_alloc(&m->rim, mw, mh) || !m->rim_px) goto fail;
-    orb_capsule_t glass = {SHADOW_PAD, SHADOW_PAD, mw, mh};
-    orb_capsule_t rest = {SHADOW_PAD + (mw - w) / 2, SHADOW_PAD + (mh - h) / 2, w, h};
-    m->rim_n = orb_sdf_masks(m->dark.data, dw, dw, dh, m->rim_px,
-                            capacity, rest, glass, SHADOW_OFF_Y, SHADOW_SIGMA, SHADOW_OPA, EDGE_OPA);
-    if (m->rim_n < 0) goto fail;
-#if defined(CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS) && CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS
-    m->dark_spans = orb_ui_alloc((size_t)dh * 4 * sizeof(uint16_t));
-    m->rim_spans = orb_ui_alloc((size_t)mh * 4 * sizeof(uint16_t));
-    if (!m->dark_spans || !m->rim_spans) goto fail;
-    mask_spans(m->dark_spans, &m->dark);
-    /* Light can change an AA rim pixel between zero and nonzero. Build from
-     * every possible geometry pixel, never from this frame's lit alpha. */
-    for (int i = 0; i < m->rim_n; i++) m->rim.data[m->rim_px[i].y * mw + m->rim_px[i].x] = 255;
-    mask_spans(m->rim_spans, &m->rim);
-#endif
-    m->lit_deg = -1;
-    relight(m);
-    m->used = mask_touch();
-    m->bytes = bytes;
-    s_mask_bytes += bytes;
-    s_build_stats.builds++;
-    uint64_t elapsed = orb_glass_masks_clock_us() - started;
-    s_build_stats.elapsed_us += elapsed;
-    if (elapsed > s_build_stats.max_build_us) s_build_stats.max_build_us = elapsed;
-    if (w == h && w >= 72 && w <= 100 && elapsed > s_build_stats.circle_max_us) s_build_stats.circle_max_us = elapsed;
-    if (s_mask_bytes > s_build_stats.peak_bytes) s_build_stats.peak_bytes = s_mask_bytes;
-    return m;
-fail:
-#ifdef ESP_PLATFORM
-    orb_memory_release(ORB_MEMORY_MASKS, bytes);
-#endif
-    masks_free(m);
-    s_build_stats.failures++;
-    s_build_stats.elapsed_us += orb_glass_masks_clock_us() - started;
-    return NULL;
+    orb_glass_masks_draw_done();
+    sync_masks();
+    if (orb_glass_masks_pending() && !job_wanted()) orb_glass_masks_cancel();
+    orb_glass_masks_clear(!s_count);
 }
 
 void orb_glass_cache_prewarm(void)
 {
-    /* Boot only, after the PSRAM allocator is installed and before UI/Wi-Fi.
-     * Standard toolbar/app circles and common action capsules, HIG §§2/7. */
-    static const int32_t shapes[][2] = {
-        {ORB_CONTROL,ORB_CONTROL}, {ORB_PT(120),ORB_CONTROL},
-        {72,72}, {88,88}, {96,96}, {100,100}, {140,72}, {188,72},
-        {230,72}, {250,72},
-    };
-    for (unsigned i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) mask_build(shapes[i][0], shapes[i][1], 0);
-    for (int step = 1; step < SWELL_STEPS; step++) {
-        mask_build(72, 72, step);
-        mask_build(ORB_CONTROL, ORB_CONTROL, step);
-    }
+    if (s_cache_suspended) return;
+    orb_glass_masks_draw_done();
+    sync_masks();
+    orb_glass_masks_prewarm();
 }
 
 static masks_t *masks_for(glass_t *g)
 {
-    masks_t *m = g->sizes[swell_step(g)];
-    if (m) relight(m);
+    masks_t *m = g->mask;
+    /* Snapshot rendering can draw an inactive tree. Borrow cached geometry
+     * for that draw without retaining a hidden control's object lease. */
+    if (!m && !s_cache_suspended)
+        m = orb_glass_masks_lookup(g->w, g->h, g->kit_press ? -swell_step(g) : swell_step(g));
+    if (m) orb_glass_masks_relight(m, s_light_deg, s_light_amt);
     return m;
-}
-
-/* A cache miss never builds inside construction or DRAW_MAIN. Use the HIG §6
- * opaque accessibility material until a bounded preparation job completes.
- * One shape per timer invocation prevents a new view's controls from turning
- * into a long synchronous group. Standard boot shapes avoid even this path. */
-static void prepare_masks(lv_timer_t *timer)
-{
-    bool pending = false;
-    for (int i = 0; i < s_count; i++) {
-        glass_t *g = s_glass[i];
-        int step = swell_step(g);
-        if (g->sizes[step] || (g->mask_failed & (1u << step)) || !lv_obj_is_visible(g->obj)) continue;
-        masks_t *m = mask_build(g->w, g->h, g->kit_press ? -step : step);
-        if (m) {
-            for (int j = 0; j < s_count; j++) {
-                glass_t *other = s_glass[j];
-                if (other->w == g->w && other->h == g->h && !other->sizes[step] &&
-                    (!step || other->kit_press == g->kit_press)) {
-                    other->sizes[step] = m;
-                    m->refs++;
-                    set_tint(other);
-                    lv_obj_invalidate(other->obj);
-                }
-            }
-        }
-        if (!m) g->mask_failed |= 1u << step;
-        pending = true;
-        break;
-    }
-    if (!pending) lv_timer_pause(timer);
-}
-
-static void request_masks(glass_t *g)
-{
-    if (s_cache_suspended) return;
-    int step = swell_step(g);
-    if (!g->sizes[step]) {
-        masks_t *m = mask_lookup(g->w, g->h, g->kit_press ? -step : step);
-        if (m) { g->sizes[step] = m; m->refs++; }
-        else if (!(g->mask_failed & (1u << step)) && lv_obj_is_visible(g->obj)) {
-            if (s_prepare_timer) lv_timer_resume(s_prepare_timer);
-        }
-    }
 }
 
 void orb_glass_cache_suspend(void)
@@ -425,17 +324,12 @@ void orb_glass_cache_suspend(void)
     if (s_cache_suspended) return;
     s_cache_suspended = true;
     if (s_prepare_timer) lv_timer_pause(s_prepare_timer);
+    orb_glass_masks_cancel();
     for (int i = 0; i < s_count; i++) {
         glass_t *g = s_glass[i];
         lv_obj_material_unregister(g->obj);
-        g->suspended_steps = 0;
-        for (int step = 0; step < SWELL_STEPS; step++) {
-            if (!g->sizes[step]) continue;
-            g->suspended_steps |= 1u << step;
-            g->sizes[step]->refs--;
-            g->sizes[step] = NULL;
-        }
-        g->mask_failed = 0;
+        release_mask(g);
+        g->mask_failed = g->prepared_steps = 0;
     }
     orb_glass_cache_clear();
 }
@@ -446,19 +340,13 @@ void orb_glass_cache_resume(void)
     s_cache_suspended = false;
     for (int i = 0; i < s_count; i++) {
         glass_t *g = s_glass[i];
-        unsigned steps = g->suspended_steps;
-        if (lv_obj_is_visible(g->obj)) steps |= 1u << swell_step(g);
-        g->suspended_steps = 0;
-        for (int step = 0; step < SWELL_STEPS; step++) {
-            if (!(steps & (1u << step))) continue;
-            g->sizes[step] = mask_build(g->w, g->h, g->kit_press ? -step : step);
-            if (g->sizes[step]) g->sizes[step]->refs++;
-        }
-        set_tint(g);
+        g->mask_failed = 0;
+        set_tint(g); /* lookup-only; missing geometry keeps the existing fallback */
         if (lv_obj_is_visible(g->obj)) {
             lv_obj_material_register(g->obj, g->w + 2 * (int32_t)(g->w * SWELL / 2),
                 g->h + 2 * (int32_t)(g->h * SWELL / 2), SHADOW_PAD, orb_ui_alloc, orb_ui_free);
             lv_obj_material_set_active(g->obj, !(g->material_reduced && g->amount < 1));
+            lv_obj_invalidate(g->obj);
         }
     }
 }
@@ -496,7 +384,7 @@ static bool fused_draw(lv_draw_task_t *task, const lv_draw_blur_dsc_t *dsc, cons
 {
     glass_t *g = find(dsc->base.obj);
     if (!g || !g->fused_ready) return false;
-    masks_t *m = g->sizes[swell_step(g)];
+    masks_t *m = g->mask;
     if (!m) return false;
     bool drawn = orb_glass_fused_draw(&g->fused, task, dsc, coords, &m->dark, &m->rim,
                                       SHADOW_PAD, (lv_opa_t)(g->amount * LV_OPA_COVER));
@@ -530,30 +418,6 @@ static void prepare_fused(glass_t *g, lv_layer_t *layer)
 }
 #endif
 
-static void draw_mask(lv_layer_t *layer, lv_obj_t *obj, const lv_draw_buf_t *mask, const lv_area_t *a,
-                      lv_color_t color, lv_opa_t opa, const uint16_t *spans)
-{
-    if (!mask->data || opa <= LV_OPA_MIN) {
-        return;
-    }
-    lv_draw_image_dsc_t d;
-    lv_draw_image_dsc_init(&d);
-    d.src = mask;
-#if defined(CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS) && CONFIG_ORB_DISPLAY_GLASS_SPARSE_MASKS
-    d.a8_spans = spans;
-#else
-    LV_UNUSED(spans);
-#endif
-    d.recolor = color;
-    /* RGB565 has twice as many green levels: independent rounding of a black
-     *mask can leave a green-only pixel. Keep just neutral shadow inputs on
-     *neutral levels; the white rim and colored backdrop retain normal blending. */
-    d.rgb565_neutral_shadow = lv_color_to_u16(color) == 0;
-    d.opa = opa;
-    d.base.obj = obj;
-    lv_draw_image(layer, &d, a);
-}
-
 /* HIG §6: Reduce Motion cross-fades a fixed material. LVGL's ordinary
  * opacity does not attenuate backdrop blur, so preserve only this control's
  * actual backdrop, then mix its complete rendered pixels back over it. The
@@ -574,7 +438,9 @@ static void capture_backdrop(lv_event_t *e)
     if (!g) return;
     /* Hidden system/setup objects do not consume preparation jobs. Their
      * first visible refresh schedules an unfamiliar shape for the next tick. */
-    request_masks(g);
+    set_tint(g); /* also refresh a snapshot's borrowed-cache/fallback style */
+    masks_t *mask = masks_for(g);
+    if (mask) orb_glass_masks_draw_pin(mask);
     lv_layer_t *layer = lv_event_get_layer(e);
 #if defined(CONFIG_ORB_RENDER_FUSED_GLASS) && CONFIG_ORB_RENDER_FUSED_GLASS
     prepare_fused(g, layer);
@@ -664,9 +530,11 @@ static void on_draw(lv_event_t *e)
     lv_layer_t *layer = lv_event_get_layer(e);
     crossfade_backdrop(g, layer);
     if (!m) {
-        s_build_stats.fallback_draws++;
+        lv_refr_profile_hit(LV_REFR_PROF_MASK_FALLBACK, obj);
+        s_fallback_draws++;
         return;
     }
+    orb_glass_masks_draw_pin(m);
     lv_area_t a, ma, da;
     glass_area(obj, &a);
     lv_area_set(&ma, 0, 0, m->w - 1, m->h - 1);
@@ -687,14 +555,14 @@ static void on_draw(lv_event_t *e)
         };
         for (unsigned i = 0; i < 4; i++) {
             if (lv_area_intersect(&layer->_clip_area, &saved, &outside[i]))
-                draw_mask(layer, obj, &m->dark, &da, lv_color_black(), amount, MASK_SPANS(m, dark));
+                orb_glass_plane_draw(layer, &m->dark, &da, lv_color_black(), amount);
         }
         layer->_clip_area = saved;
         return;
     }
 #endif
-    draw_mask(layer, obj, &m->dark, &da, lv_color_black(), amount, MASK_SPANS(m, dark));
-    draw_mask(layer, obj, &m->rim, &ma, lv_color_white(), amount, MASK_SPANS(m, rim));
+    orb_glass_plane_draw(layer, &m->dark, &da, lv_color_black(), amount);
+    orb_glass_plane_draw(layer, &m->rim, &ma, lv_color_white(), amount);
 }
 
 /* The tint, which LVGL's blur mixes in: brighter while pressed. With Reduce
@@ -702,7 +570,8 @@ static void on_draw(lv_event_t *e)
 static void set_tint(glass_t *g)
 {
     request_masks(g);
-    bool missing = !g->sizes[swell_step(g)];
+    bool missing = !g->mask && (s_cache_suspended || !orb_glass_masks_lookup(
+        g->w, g->h, g->kit_press ? -swell_step(g) : swell_step(g)));
     bool opaque = orb_ui_reduce_transparency() || missing;
     lv_opa_t opa;
     if (g->kind == ORB_GLASS_TINTED) {
@@ -924,15 +793,10 @@ bool orb_glass_kit_press(lv_obj_t *obj, int32_t progress)
     if (!g->kit_press) {
         lv_anim_delete(obj, swell_exec);
         g->kit_press = true;
-        /* Native contraction keeps blur in the real backdrop layer. Scaling
-         * a glass subtree through an offscreen LVGL layer loses that backdrop
-         * and turns the pressed material black. Prepare the four bounded
-         * negative SDF sizes now, never during animation or drawing. */
-        for (int k = 0; k < SWELL_STEPS; k++) {
-            if (g->sizes[k]) g->sizes[k]->refs--;
-            g->sizes[k] = mask_build(g->w, g->h, -k);
-            if (g->sizes[k]) g->sizes[k]->refs++;
-        }
+        /* HIG §2.2 contraction changes the geometry key, never constructs
+         * masks in this input/construction callback. */
+        release_mask(g);
+        g->mask_failed = g->prepared_steps = 0;
     }
     g->swell = LV_CLAMP(0, progress, 1024) / 1024.f;
     int32_t w, h;
@@ -951,13 +815,10 @@ void orb_glass_kit_resize(lv_obj_t *obj)
     lv_obj_update_layout(obj);
     int32_t w = lv_obj_get_width(obj), h = lv_obj_get_height(obj);
     if (w == g->w && h == g->h) return;
-    for (int k = 0; k < SWELL_STEPS; k++) {
-        if (g->sizes[k]) g->sizes[k]->refs--;
-        g->sizes[k] = g->kit_press ? mask_build(w, h, -k) : mask_lookup(w, h, k);
-        if (g->sizes[k]) g->sizes[k]->refs++;
-    }
+    release_mask(g);
     g->w = w;
     g->h = h;
+    g->prepared_steps = 0;
     g->mask_failed = 0;
     if (g->kit_press) orb_glass_kit_press(obj, (int32_t)lroundf(g->swell * 1024));
     else request_masks(g);
@@ -966,10 +827,14 @@ void orb_glass_kit_resize(lv_obj_t *obj)
 
 static void on_delete(lv_event_t *e)
 {
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_DELETE && code != LV_EVENT_GET_RECLAIM_SIZE) return;
     lv_obj_t *obj = lv_event_get_target_obj(e);
     for (int i = 0; i < s_count; i++) {
         glass_t *g = s_glass[i];
         if (g->obj == obj) {
+            if (orb_glass_reclaim(e, g, s_glass, s_count, s_prepare_timer)) return;
+            if (lv_event_get_code(e) != LV_EVENT_DELETE) return;
 #if defined(CONFIG_ORB_RENDER_FUSED_GLASS) && CONFIG_ORB_RENDER_FUSED_GLASS
             lv_display_remove_event_cb_with_user_data(lv_obj_get_display(obj), fused_frame, g);
             orb_glass_fused_release(&g->fused);
@@ -977,12 +842,13 @@ static void on_delete(lv_event_t *e)
             lv_obj_material_unregister(obj);
             lv_anim_delete(obj, swell_exec);
             material_cancel(g);
-            for (int k = 0; k < SWELL_STEPS; k++) {
-                if (g->sizes[k]) g->sizes[k]->refs--;
-            }
+            lv_display_t *display = lv_obj_get_display(obj);
+            lv_display_remove_event_cb_with_user_data(display, refresh_leases, g);
+            release_mask(g);
             orb_ui_free(g->backdrop);
             orb_ui_free(g);
             s_glass[i] = s_glass[--s_count];
+            if (orb_glass_masks_pending() && !job_wanted()) orb_glass_masks_cancel();
             if (!s_count && s_prepare_timer) {
                 lv_timer_delete(s_prepare_timer);
                 s_prepare_timer = NULL;
@@ -1023,6 +889,7 @@ void orb_glass_apply(lv_obj_t *obj, orb_glass_kind_t kind, lv_color_t tint)
     g->rest_opa = lv_obj_get_style_opa(obj, 0);
     g->rest_text_opa = lv_obj_get_style_text_opa(obj, 0);
     s_glass[s_count++] = g;
+    orb_glass_masks_set_lease_sync(release_hidden_leases);
     /* Allocate the scheduler before any rendering, even when this control is
      * constructed on an inactive screen. DRAW_MAIN may only resume it. */
     if (!s_prepare_timer) {
@@ -1033,11 +900,7 @@ void orb_glass_apply(lv_obj_t *obj, orb_glass_kind_t kind, lv_color_t tint)
     lv_display_add_event_cb(lv_obj_get_display(obj), fused_frame, LV_EVENT_REFR_START, g);
     lv_draw_sw_blur_set_fused_cb(fused_draw);
 #endif
-    /* Lease boot-prepared/shared sizes without doing geometry on navigation. */
-    for (int k = 0; k < SWELL_STEPS; k++) {
-        g->sizes[k] = mask_lookup(g->w, g->h, k);
-        if (g->sizes[k]) g->sizes[k]->refs++;
-    }
+    lv_display_add_event_cb(lv_obj_get_display(obj), refresh_leases, LV_EVENT_REFR_START, g);
 
     /* LVGL draws the backdrop blur with the tint; everything else comes from the masks. */
     lv_obj_set_style_radius(obj, LV_RADIUS_CIRCLE, 0);
@@ -1052,7 +915,7 @@ void orb_glass_apply(lv_obj_t *obj, orb_glass_kind_t kind, lv_color_t tint)
     lv_obj_add_event_cb(obj, on_press, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(obj, on_press, LV_EVENT_RELEASED, NULL);
     lv_obj_add_event_cb(obj, on_press, LV_EVENT_PRESS_LOST, NULL);
-    lv_obj_add_event_cb(obj, on_delete, LV_EVENT_DELETE, NULL);
+    lv_obj_add_event_cb(obj, on_delete, LV_EVENT_ALL, NULL);
     lv_obj_refresh_ext_draw_size(obj);
     /* Admit all independently varying transform rectangles, not just the four
      * SDF sizes. One bounded allocation per control, never per animation tick. */

@@ -95,6 +95,11 @@ void lv_obj_set_raster_opa(lv_obj_t * obj, lv_opa_t opa);
  */
 void lv_obj_set_raster_scale(lv_obj_t * obj, uint16_t scale);
 
+/** ORB PATCH: centred image scale with spring overshoot (up to 106.25%). Unlike the
+ * shrink-only row API above, this preserves an entrance spring's velocity
+ * past 1.0 without promoting the cached glyph to a transformed LVGL layer. */
+void lv_obj_set_raster_scale_spring(lv_obj_t * obj, uint16_t scale);
+
 /**
  * @param obj   pointer to a widget
  * @return      true if the widget is drawn from a raster cache
@@ -118,6 +123,20 @@ void lv_obj_invalidate_raster(lv_obj_t * obj);
  * @param obj   pointer to a widget
  */
 void lv_obj_raster_prepare(lv_obj_t * obj);
+
+/** Retained-tree admission, UI owner between joined refreshes. Automatic
+ * refresh/prepare leaves deferred sources alone; step prepares at most one
+ * source. A failed source takes the normal native fallback, without retrying.
+ * The caller keeps its navigation plane until step reports completion. */
+bool lv_obj_raster_admit_begin(lv_obj_t * obj);
+bool lv_obj_raster_admit_step(lv_obj_t * obj);
+/** One source without a cadence delay; caller must enforce a UI-time budget. */
+bool lv_obj_raster_admit_step_now(lv_obj_t * obj);
+/** Drop subtree pixels while preserving presentation/semantic configuration.
+ * Drain drawing first. Used for explicit pressure and cold-cache diagnostics. */
+void lv_obj_raster_drop_subtree(lv_obj_t * obj);
+/** Subset already charged to the physical raster/page/mips/row-font owners. */
+size_t lv_obj_raster_cache_bytes(lv_obj_t * obj);
 
 /** Whether the current source is retained and needs no cold preparation. */
 bool lv_obj_raster_ready(const lv_obj_t * obj);

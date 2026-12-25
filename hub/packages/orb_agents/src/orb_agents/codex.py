@@ -11,10 +11,13 @@ import contextlib
 import json
 import os
 import re
+import stat
 import uuid
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from .models import (
@@ -35,6 +38,7 @@ from .tasks import spawn
 
 DEFAULT_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 MAX_LINE = 4 * 1024 * 1024
+FULL_SCAN_INTERVAL = 300
 
 
 def _time(value: Any, fallback: datetime | None = None) -> datetime:
@@ -105,6 +109,7 @@ class _DiscoveryBatch:
 
     sessions: dict[str, Session]
     actions: list[tuple[Session, bool]] = field(default_factory=list)
+    transcript_paths: tuple[Path, ...] = ()
 
     def get(self, session_id: str) -> Session | None:
         return self.sessions.get(session_id)
@@ -124,6 +129,7 @@ class RolloutObserver:
     """Incremental bounded JSONL reader; it never writes to the sessions tree.
 
     Only files modified within lookback are considered current enough to show.
+    The first scan and periodic sweeps also find sessions resumed in older folders.
     Unchanged timestamps remain unchanged. A partial final line is retried on
     the next scan; oversized lines are discarded without retaining their body.
     """
@@ -135,51 +141,131 @@ class RolloutObserver:
         *,
         lookback: timedelta = timedelta(days=1),
         bytes_per_scan: int = 8 * 1024 * 1024,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
         self.store = store
         self.root = Path(root)
         self.lookback = lookback
         self.bytes_per_scan = bytes_per_scan
+        self._clock = clock
+        self._next_full_scan = float("-inf")
         self._cursors: dict[Path, _Cursor] = {}
 
     def collect(self, owned: set[str], sessions: list[Session]) -> _DiscoveryBatch:
         batch = _DiscoveryBatch({session.id: session for session in sessions})
-        self.scan(owned, _store=batch)
+        batch.transcript_paths = self.scan(owned, _store=batch)
         return batch
+
+    def _rollouts(
+        self,
+        cutoff: datetime,
+        now: datetime,
+        cursor_folders: Iterable[Path] = (),
+        *,
+        full_scan: bool = False,
+    ) -> dict[Path, os.stat_result]:
+        # Codex uses the creation date in the folder name. Cover local and
+        # UTC dates, plus older folders with rollouts we are already tailing.
+        folders = set(cursor_folders)
+        for first, last in (
+            (cutoff.date(), now.date()),
+            (cutoff.astimezone().date(), now.astimezone().date()),
+        ):
+            for days in range((last - first).days + 1):
+                folders.add(
+                    self.root / (first + timedelta(days=days)).strftime("%Y/%m/%d")
+                )
+
+        if full_scan:
+            cutoff_time = cutoff.timestamp()
+            return {
+                path: metadata
+                for path, metadata in self._scan_folders((self.root,), recursive=True)
+                if metadata.st_mtime >= cutoff_time or path.parent in folders
+            }
+        return dict(self._scan_folders(sorted(folders)))
+
+    def _scan_folders(
+        self, folders: Sequence[Path], *, recursive: bool = False
+    ) -> Iterator[tuple[Path, os.stat_result]]:
+        pending = list(reversed(folders))
+        while pending:
+            folder = pending.pop()
+            try:
+                if not recursive and self._has_symlink(folder):
+                    continue
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        try:
+                            if recursive and entry.is_dir(follow_symlinks=False):
+                                pending.append(Path(entry.path))
+                                continue
+                            if not (
+                                entry.name.startswith("rollout-")
+                                and entry.name.endswith(".jsonl")
+                            ):
+                                continue
+                            metadata = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(metadata.st_mode):
+                            yield Path(entry.path), metadata
+            except OSError:
+                continue
+
+    def _has_symlink(self, folder: Path) -> bool:
+        while folder != self.root:
+            if folder.is_symlink():
+                return True
+            folder = folder.parent
+        return False
+
+    @staticmethod
+    def _transcript_paths(rollouts: dict[Path, os.stat_result]) -> tuple[Path, ...]:
+        return tuple(
+            path
+            for _, path in sorted(
+                ((metadata.st_mtime, path) for path, metadata in rollouts.items()),
+                reverse=True,
+            )[:32]
+        )
 
     def scan(
         self,
         owned: set[str] | None = None,
         *,
         _store: StateStore | _DiscoveryBatch | None = None,
-    ) -> None:
+    ) -> tuple[Path, ...]:
         owned = owned or set()
         store = self.store if _store is None else _store
-        cutoff = datetime.now(UTC).timestamp() - self.lookback.total_seconds()
-        try:
-            paths = list(self.root.glob("**/rollout-*.jsonl"))
-        except OSError:
-            return
-        for missing in self._cursors.keys() - set(paths):
+        now = datetime.now(UTC)
+        cutoff = now - self.lookback
+        cutoff_time = cutoff.timestamp()
+        ticks = self._clock()
+        full_scan = ticks >= self._next_full_scan
+        if full_scan:
+            self._next_full_scan = ticks + FULL_SCAN_INTERVAL
+        # Cursors track older folders only while they have a recent rollout.
+        rollouts = self._rollouts(
+            cutoff, now, (path.parent for path in self._cursors), full_scan=full_scan
+        )
+        for missing in self._cursors.keys() - rollouts.keys():
             self._expire(self._cursors.pop(missing), owned, store)
-        for path in paths:
+        for path, metadata in rollouts.items():
+            if metadata.st_mtime < cutoff_time:
+                if old := self._cursors.pop(path, None):
+                    self._expire(old, owned, store)
+                continue
             try:
-                if path.is_symlink():
-                    continue
-                stat = path.stat()
-                if stat.st_mtime < cutoff:
-                    if old := self._cursors.pop(path, None):
-                        self._expire(old, owned, store)
-                    continue
                 cursor = self._cursors.get(path)
                 if (
                     cursor is None
-                    or cursor.inode != stat.st_ino
-                    or stat.st_size < cursor.offset
+                    or cursor.inode != metadata.st_ino
+                    or metadata.st_size < cursor.offset
                 ):
                     if cursor is not None:
                         self._expire(cursor, owned, store)
-                    cursor = self._cursors[path] = _Cursor(stat.st_ino)
+                    cursor = self._cursors[path] = _Cursor(metadata.st_ino)
                 initial = not cursor.hydrated
                 cursor.completions.clear()
                 with path.open("rb") as stream:
@@ -205,7 +291,9 @@ class RolloutObserver:
                             continue
                         if isinstance(record, dict):
                             self._record(cursor, record, owned, store)
-                    cursor.hydrated = cursor.hydrated or stream.tell() >= stat.st_size
+                    cursor.hydrated = (
+                        cursor.hydrated or stream.tell() >= metadata.st_size
+                    )
                 if cursor.session and cursor.session.id not in owned:
                     session = cursor.session
                     if session.state in {
@@ -228,6 +316,7 @@ class RolloutObserver:
             except (OSError, ValueError):
                 # Rotation or an unreadable file must not hide other sessions.
                 continue
+        return self._transcript_paths(rollouts)
 
     def _expire(
         self, cursor: _Cursor, owned: set[str], store: StateStore | _DiscoveryBatch
@@ -458,6 +547,7 @@ class CodexAdapter:
         self._disconnected = False
         self._queue_processes: set[asyncio.subprocess.Process] = set()
         self._discovery_lock = asyncio.Lock()
+        self._transcript_paths: tuple[Path, ...] | None = None
         self._usage = UsageCollector()
 
     def bind_task_owner(self, owner):
@@ -471,15 +561,15 @@ class CodexAdapter:
         """Keep account usage independent of the device's admitted session cap."""
         if self.observer is None:
             return []
-        candidates = []
-        for path in self.observer.root.glob("**/rollout-*.jsonl"):
-            try:
-                if not path.is_symlink():
-                    candidates.append((path.stat().st_mtime, path))
-            except OSError:
-                continue
+        paths = self._transcript_paths
+        if paths is None:
+            # Standalone readers may call this before their first refresh.
+            now = datetime.now(UTC)
+            paths = self.observer._transcript_paths(
+                self.observer._rollouts(now - self.observer.lookback, now)
+            )
         result = []
-        for _, path in sorted(candidates, reverse=True)[:32]:
+        for path in paths:
             identity = next(
                 (
                     session.id
@@ -543,6 +633,7 @@ class CodexAdapter:
                 raise
             if self._closed:
                 return
+            self._transcript_paths = batch.transcript_paths
             for session, completed in batch.actions:
                 if session.id in self._owned:
                     continue

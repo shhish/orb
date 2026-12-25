@@ -52,7 +52,9 @@ typedef struct {
     orb_screen_registry_t *registry;
     orb_screen_host_t *host;
     lv_obj_t *parent;
-    orb_screen_instance_t instances[2];
+    /* Held source, committed candidate and one superseding candidate. The
+     * handles are embedded; screen payloads still allocate only on creation. */
+    orb_screen_instance_t instances[3];
     orb_screen_instance_t *current, *staged;
     lv_obj_t *staged_parent;
     orb_route_entry_t staged_route;
@@ -60,6 +62,7 @@ typedef struct {
     orb_route_entry_t route, history[ORB_NAV_BACK_CAPACITY];
     size_t history_count;
     bool initialized;
+    bool staged_restore, staged_ready;
 } orb_router_t;
 bool orb_router_init(orb_router_t *, orb_screen_registry_t *, orb_screen_host_t *,
                      lv_obj_t *parent, orb_screen_id_t initial, const orb_screen_args_t *);
@@ -76,6 +79,8 @@ orb_back_result_t orb_router_back(orb_router_t *, bool committed);
  * in the router's two fixed slots; callers must never copy/move the router. */
 bool orb_router_stage(orb_router_t *, orb_screen_registry_t *, orb_screen_host_t *,
     lv_obj_t *provisional_parent, orb_screen_id_t, const orb_screen_args_t *, bool restore_context);
+/* -1 failed, 0 pending, 1 ready. Context/update run only after construction. */
+int orb_router_resume_staged(orb_router_t *);
 bool orb_router_commit_staged(orb_router_t *, lv_obj_t *canonical_parent);
 void orb_router_cancel_staged(orb_router_t *);
 orb_screen_instance_t *orb_router_staged(orb_router_t *);
@@ -88,6 +93,7 @@ bool orb_router_can_depart(orb_router_t *);
 /* Transfer the instance's already-reserved context when closing a page. No
  * allocation is needed; failure leaves the instance and prior store usable. */
 bool orb_context_store_close_route(orb_context_store_t *, orb_screen_instance_t *, const orb_screen_args_t *);
+bool orb_context_store_hold_route(orb_context_store_t *, orb_screen_instance_t *, const orb_screen_args_t *);
 bool orb_context_store_copy(orb_context_store_t *, const orb_context_store_t *);
 
 #ifdef __cplusplus

@@ -64,6 +64,11 @@ void lv_mem_remove_pool(lv_mem_pool_t pool);
  * @param size requested size in bytes
  * @return pointer to allocated uninitialized memory, or NULL on failure
  */
+/* ORB: allocation-free payload census; provider returns requested payload.
+ * It must accept NULL. Set at allocator initialization, before any query. */
+void lv_mem_set_size_cb(size_t (*callback)(const void *));
+size_t lv_mem_get_size(const void * pointer);
+
 void * lv_malloc(size_t size);
 
 /* ORB PATCH: short-lived software drawing scratch has its own bounded memory

@@ -28,3 +28,14 @@ typedef struct {
 /* Call with an isolated UI host and an empty context store. Tests use semantic
  * state/IDs only; the shared driver never indexes a presenter's LVGL children. */
 void orb_test_screen_lifecycle(orb_screen_host_t *host, const orb_lifecycle_case_t *test);
+
+/* Value/context tests inspect the completed endpoint; timing tests own their
+ * individual resume slots and never use this convenience drain. */
+#include "orb_screen_build.h"
+#include <assert.h>
+static inline void orb_test_screen_finish(orb_screen_instance_t *instance)
+{
+    int result = 0;
+    for (unsigned i = 0; i < 500 && !result; i++) result = orb_screen_build_resume(instance);
+    assert(result == 1);
+}

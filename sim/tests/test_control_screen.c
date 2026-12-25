@@ -424,7 +424,8 @@ static void verify_home(orb_screen_instance_t *instance, orb_lifecycle_phase_t p
     lv_obj_t *root = orb_screen_root(instance);
     assert(!orb_control_level(instance) && !orb_screen_page_viewport(instance));
     assert(orb_screen_page_title(instance));
-    assert(find_text(root, "Good morning") && find_text(root, "East lamp") && find_text(root, "West outlet"));
+    const char *scene = phase == ORB_LIFECYCLE_CHANGED || phase == ORB_LIFECYCLE_RESTORED ? "Changed scene" : "Good morning";
+    assert(find_text(root, scene) && find_text(root, "East lamp") && find_text(root, "West outlet"));
     lv_obj_t *on = find_text(root, "On"), *off = find_text(root, "Off");
     assert(on && off && lv_color_eq(lv_obj_get_style_text_color(on, 0), ORB_LABEL_LEGACY_SECONDARY));
     orb_screen_chrome_t chrome;
@@ -463,8 +464,7 @@ static void home_lifecycle(void)
     orb_screen_update_t changed = {.revisions.device = 2, .revisions.time = 2, .model = &changed_view};
     orb_screen_update_t removed = {.revisions.device = 3, .revisions.time = 3};
     orb_screen_update_t empty = {.revisions.device = 4, .revisions.time = 4};
-    /* The shell rebuilds this composition atomically. An update, including
-     * router staging, must never refit a subset of its old controls. */
+    /* A scene value changes on the retained controls; slot membership is structural. */
     orb_lifecycle_case_t test = {.descriptor = orb_control_descriptor(), .initial = &initial,
         .changed = &changed, .removed = &removed, .empty = &empty,
         .exercise = exercise_home, .verify = verify_home, .quiescent = quiescent};

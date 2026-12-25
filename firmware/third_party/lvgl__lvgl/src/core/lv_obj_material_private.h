@@ -2,6 +2,7 @@
 #ifndef LV_OBJ_MATERIAL_PRIVATE_H
 #define LV_OBJ_MATERIAL_PRIVATE_H
 #include "../lvgl_public.h"
+size_t lv_obj_material_reclaim_bytes(lv_obj_t * root);
 void lv_obj_material_count_kernel(void);
 void lv_obj_material_count_solid(void);
 uint64_t lv_obj_material_preparation_begin(void);

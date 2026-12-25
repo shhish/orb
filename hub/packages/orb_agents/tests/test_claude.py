@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import os
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from orb_agents import AgentManager
 from orb_agents.claude import (
     ClaudeAdapter,
     _desktop_pids,
@@ -24,6 +26,7 @@ from orb_agents.models import (
     SessionUnavailable,
     UnsupportedOperation,
 )
+from orb_agents.process_table import _ProcBSDInfo, _read_process_table
 from orb_agents.store import StateStore
 
 FAKE = Path(__file__).parent / "fixtures" / "claude_fake.py"
@@ -134,8 +137,126 @@ def test_discovery_unknown_title_is_not_a_project_or_provider_name():
 
 def test_desktop_origin_uses_process_ancestry_without_arguments():
     assert _desktop_pids(
-        "1 0 /sbin/launchd\n2 1 /Applications/Claude.app/Contents/MacOS/Claude\n3 2 claude\n4 1 /usr/bin/zsh\n5 4 claude\n6 7 cycle\n7 6 cycle\nbad\n"
+        {
+            1: (0, "/sbin/launchd"),
+            2: (1, "/Applications/Claude.app/Contents/MacOS/Claude"),
+            3: (2, "claude"),
+            4: (1, "/usr/bin/zsh"),
+            5: (4, "claude"),
+            6: (7, "cycle"),
+            7: (6, "cycle"),
+        }
     ) == {2, 3}
+
+
+def test_native_process_table_reads_same_uid_and_uses_executable_paths():
+    claude_path = b"/Applications/Claude.app/Contents/MacOS/Claude"
+    path_reads = []
+
+    class Libproc:
+        def proc_listallpids(self, buffer, size):
+            pids = [2, 3, 4, 5, 6, 0]
+            if buffer is not None:
+                assert size >= ctypes.sizeof(ctypes.c_int) * len(pids)
+                buffer[: len(pids)] = pids
+            return len(pids)
+
+        def proc_pidinfo(self, pid, flavor, arg, buffer, size):
+            assert flavor == 3 and arg == 0
+            assert size == 136
+            if pid == 5:  # Exited between the list and the read.
+                return 0
+            info = ctypes.cast(buffer, ctypes.POINTER(_ProcBSDInfo)).contents
+            info.pid = pid if pid != 6 else 1
+            info.ppid = 2 if pid == 3 else 1
+            info.uid = 501 if pid != 4 else 502
+            info.comm = b"claude" if pid == 3 else b"Claude"
+            return size
+
+        def proc_pidpath(self, pid, buffer, size):
+            path_reads.append(pid)
+            if pid == 2:
+                buffer.value = claude_path
+                return len(claude_path)
+            return 0
+
+    processes = _read_process_table(Libproc(), 501)
+    assert processes == {2: (1, os.fsdecode(claude_path)), 3: (2, "claude")}
+    assert path_reads == [2, 3]
+    assert _desktop_pids(processes) == {2, 3}
+
+
+async def test_discovery_reconciliation_uses_idle_and_active_intervals(
+    store, tmp_path, monkeypatch
+):
+    ticks = 0.0
+    calls = []
+    process_reads = []
+
+    async def capture(*args):
+        assert args == ("agents", "--json")
+        calls.append(ticks)
+        return json.dumps(
+            [{"sessionId": "timed", "name": str(ticks), "pid": 2}]
+        ).encode()
+
+    def process_table():
+        process_reads.append(ticks)
+        return {2: (1, "/Applications/Claude.app/Contents/MacOS/Claude")}
+
+    adapter = ClaudeAdapter(store, config_dir=tmp_path, clock=lambda: ticks)
+    manager = AgentManager(store=store, adapters={"claude": adapter})
+    monkeypatch.setattr(adapter, "_capture", capture)
+    monkeypatch.setattr("orb_agents.claude.read_process_table", process_table)
+    try:
+        first_listing = await adapter.refresh()
+        assert first_listing[0].origin == "desktop app"
+        ticks = 59.99
+        assert await adapter.refresh() is first_listing
+        ticks = 60.0
+        await manager.refresh()
+        assert store.get("claude:timed").title == "60.0"
+
+        manager.set_poll_active(True)
+        ticks = 74.99
+        await manager.refresh()
+        assert calls == [0.0, 60.0]
+        ticks = 75.0
+        await manager.refresh()
+        assert store.get("claude:timed").title == "75.0"
+
+        manager.set_poll_active(False)
+        ticks = 90.0
+        await manager.refresh()
+        assert calls == [0.0, 60.0, 75.0]
+        ticks = 135.0
+        await manager.refresh()
+        assert calls == process_reads == [0.0, 60.0, 75.0, 135.0]
+    finally:
+        await manager.close()
+
+
+async def test_discovery_failure_stays_visible_without_respawning(
+    store, tmp_path, monkeypatch
+):
+    ticks = 0.0
+    calls = []
+
+    async def capture(*args):
+        calls.append(ticks)
+        return b"not json"
+
+    adapter = ClaudeAdapter(store, config_dir=tmp_path, clock=lambda: ticks)
+    manager = AgentManager(store=store, adapters={"claude": adapter})
+    monkeypatch.setattr(adapter, "_capture", capture)
+    try:
+        for now in (0.0, 10.0, 59.0, 60.0):
+            ticks = now
+            await manager.refresh()
+            assert manager.health["claude"] == "Discovery unavailable (AgentError)"
+        assert calls == [0.0, 60.0]
+    finally:
+        await manager.close()
 
 
 def test_transcript_only_last_assistant_text_and_bounded(tmp_path):
@@ -249,6 +370,72 @@ async def test_discovery_merges_hook_title_arriving_during_transcript_read(
         await adapter.close()
 
 
+async def test_the_orbs_own_assistant_is_not_an_agent(store, tmp_path, monkeypatch):
+    async def capture(*args, **kwargs):
+        return json.dumps(
+            [
+                {"sessionId": "mine", "cwd": "/tmp/project"},
+                {"sessionId": "voice", "cwd": "/data/hub/orb-assistant-zv58ab"},
+            ]
+        ).encode()
+
+    adapter = ClaudeAdapter(store, config_dir=tmp_path)
+    monkeypatch.setattr(adapter, "_capture", capture)
+    await adapter.refresh()
+    assert [session.id for session in store.sessions()] == ["claude:mine"]
+    await adapter.close()
+
+
+async def test_discovery_and_sources_share_transcript_path_cache(
+    store, tmp_path, monkeypatch
+):
+    native_id = str(uuid.uuid4())
+    projects = tmp_path / "projects"
+    original = projects / "original" / f"{native_id}.jsonl"
+    original.parent.mkdir(parents=True)
+    original.write_text(
+        json.dumps({"type": "assistant", "message": {"content": "First"}}) + "\n"
+    )
+    ticks = 0.0
+    adapter = ClaudeAdapter(store, config_dir=tmp_path, clock=lambda: ticks)
+    glob = Path.glob
+    searches = []
+
+    def count_glob(path, pattern):
+        if path == projects:
+            searches.append(pattern)
+        return glob(path, pattern)
+
+    async def capture(*args, **kwargs):
+        return (
+            json.dumps([{"sessionId": native_id}]).encode()
+            if args[0] == "agents"
+            else b""
+        )
+
+    monkeypatch.setattr(Path, "glob", count_glob)
+    monkeypatch.setattr(adapter, "_capture", capture)
+    await adapter.refresh()
+    assert store.get(f"claude:{native_id}").last_assistant_message == "First"
+    assert adapter.transcript_sources(store.sessions())[0].path == original
+    ticks += 60
+    await adapter.refresh()
+    assert len(searches) == 1
+
+    moved = projects / "moved" / original.name
+    moved.parent.mkdir()
+    original.rename(moved)
+    moved.write_text(
+        json.dumps({"type": "assistant", "message": {"content": "Second"}}) + "\n"
+    )
+    assert adapter.transcript_sources(store.sessions())[0].path == moved
+    ticks += 60
+    await adapter.refresh()
+    assert store.get(f"claude:{native_id}").last_assistant_message == "Second"
+    assert len(searches) == 2
+    await adapter.close()
+
+
 @pytest.mark.parametrize("hook_before_listing", [False, True])
 async def test_discovery_uses_prompt_until_real_name_is_available(
     store, tmp_path, monkeypatch, hook_before_listing
@@ -260,11 +447,12 @@ async def test_discovery_uses_prompt_until_real_name_is_available(
         json.dumps({"type": "user", "message": {"content": "Detect the board"}}) + "\n"
     )
     record = {"sessionId": native_id, "cwd": "/tmp/project", "status": "busy"}
+    ticks = 0.0
 
     async def capture(*args, **kwargs):
         return json.dumps([record]).encode() if args[0] == "agents" else b""
 
-    adapter = ClaudeAdapter(store, config_dir=tmp_path)
+    adapter = ClaudeAdapter(store, config_dir=tmp_path, clock=lambda: ticks)
     monkeypatch.setattr(adapter, "_capture", capture)
     try:
         if hook_before_listing:
@@ -279,9 +467,11 @@ async def test_discovery_uses_prompt_until_real_name_is_available(
         await adapter.refresh()
         assert store.get(f"claude:{native_id}").title == "Detect the board"
         record["name"] = "ESP32 device detection"
+        ticks += 60
         await adapter.refresh()
         assert store.get(f"claude:{native_id}").title == "ESP32 device detection"
         record.pop("name")
+        ticks += 60
         await adapter.refresh()
         assert store.get(f"claude:{native_id}").title == "ESP32 device detection"
     finally:
@@ -289,6 +479,7 @@ async def test_discovery_uses_prompt_until_real_name_is_available(
 
 
 async def test_discovery_tracks_departed_sessions(store, tmp_path):
+    ticks = 0.0
     records = [
         {
             "sessionId": "observed",
@@ -303,11 +494,13 @@ async def test_discovery_tracks_departed_sessions(store, tmp_path):
         executable=[sys.executable, str(FAKE)],
         config_dir=tmp_path,
         env={"PATH": os.environ["PATH"], "ORB_FAKE_AGENTS": json.dumps(records)},
+        clock=lambda: ticks,
     )
     try:
         await adapter.refresh()
         assert store.get("claude:observed").state == "working"
         adapter.env["ORB_FAKE_AGENTS"] = "[]"
+        ticks += 60
         await adapter.refresh()
         assert store.get("claude:observed").state == "done"
     finally:
@@ -703,3 +896,67 @@ async def test_claude_old_question_id_cannot_answer_replacement(
         await adapter.answer_question(session.id, question_id, "Blue")
     assert error.value.code == "stale_question"
     assert not owned.question.answer.done()
+
+
+def test_hook_reconciliation_has_a_floor():
+    from orb_agents import claude as module
+
+    assert module.HOOK_RECONCILE_FLOOR >= 5.0
+    assert module.HOOK_RECONCILE_FLOOR < module._ACTIVE_RECONCILE_INTERVAL
+
+
+def flags(command):
+    return {
+        name: command[command.index(name) + 1]
+        for name in ("--permission-mode", "--permission-prompts", "--setting-sources")
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unattended", [False, True])
+async def test_only_an_unattended_start_gets_auto_mode_and_owner_settings(
+    adapter, tmp_path, monkeypatch, unattended
+):
+    seen = []
+    spawn_process = asyncio.create_subprocess_exec
+
+    async def record(*command, **kwargs):
+        seen.append(list(command))
+        return await spawn_process(*command, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    options = {"unattended": True} if unattended else {}
+    await adapter.start(str(tmp_path), "first", **options)
+    [command] = [c for c in seen if "--session-id" in c]
+    if unattended:
+        assert flags(command) == {
+            "--permission-mode": "auto",
+            "--permission-prompts": "none",
+            "--setting-sources": "user,project",
+        }
+        assert "--strict-mcp-config" not in command and "--settings" not in command
+    else:
+        assert flags(command) == {
+            "--permission-mode": "manual",
+            "--permission-prompts": "host",
+            "--setting-sources": "",
+        }
+        assert "--strict-mcp-config" in command
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unattended", [False, True])
+async def test_unattended_session_ends_itself_once_idle(
+    adapter, store, tmp_path, monkeypatch, unattended
+):
+    monkeypatch.setattr("orb_agents.claude.UNATTENDED_IDLE", 0.2)
+    options = {"unattended": True} if unattended else {}
+    session = await adapter.start(str(tmp_path), "first", **options)
+    process = adapter._owned[session.id].process
+    if unattended:
+        async with asyncio.timeout(5):
+            await process.wait()
+        assert store.get(session.id).state == "done"
+    else:
+        await asyncio.sleep(0.6)
+        assert process.returncode is None

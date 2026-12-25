@@ -6,12 +6,15 @@
 
 #include "lvgl.h"
 #include "orb_ui.h"
+#include "orb_glass_cache.h"
+#include "../../firmware/components/orb_ui/orb_glass_masks.h"
 #include "sim_display.h"
 #include "../../firmware/components/orb_ui/orb_ui_private.h"
 
 static uint32_t s_now;
 static unsigned s_checks, s_allocations;
 static bool s_fail_allocations;
+static int s_fail_after = -1;
 static uint8_t s_band[SIM_D * 84 * 2] __attribute__((aligned(64)));
 static uint8_t s_rgb[SIM_D * SIM_D * 3], s_absent[SIM_D * SIM_D * 3], s_mid[SIM_D * SIM_D * 3];
 
@@ -27,7 +30,8 @@ static uint32_t tick(void) { return s_now; }
 
 static void *tracked_alloc(size_t size)
 {
-    if (s_fail_allocations) return NULL;
+    if (s_fail_allocations || s_fail_after == 0) return NULL;
+    if (s_fail_after > 0) s_fail_after--;
     void *p = malloc(size);
     if (p) s_allocations++;
     return p;
@@ -93,12 +97,15 @@ static void mask_cache_contract(lv_display_t *display)
     orb_glass_cache_prewarm();
     orb_glass_build_stats_t before, after;
     orb_glass_build_stats(&before);
-    CHECK(before.bytes <= 640u * 1024u && before.entries <= 32);
+    CHECK(before.bytes <= 384u * 1024u && before.entries <= 32);
     lv_obj_t *a = shape(ORB_CONTROL, ORB_CONTROL);
     lv_obj_t *b = shape(ORB_PT(120), ORB_CONTROL);
+    orb_glass_build_stats(&after);
+    CHECK(after.builds == before.builds); /* boot did not speculate these sizes */
+    advance(display, 40);
     CHECK(lv_obj_get_style_blur_radius(a, 0) == ORB_PT(16));
     CHECK(lv_obj_get_style_blur_radius(b, 0) == ORB_PT(16));
-    advance(display, 40);
+    orb_glass_build_stats(&before);
     lv_obj_delete(a); lv_obj_delete(b);
     a = shape(72, 72); b = shape(72, 72);
     orb_glass_build_stats(&after);
@@ -136,7 +143,7 @@ static void mask_cache_contract(lv_display_t *display)
         advance(display, 40);
         lv_obj_delete(b);
         orb_glass_build_stats(&after);
-        CHECK(after.bytes <= 640u * 1024u && after.entries <= 32);
+        CHECK(after.bytes <= 384u * 1024u && after.entries <= 32);
         CHECK(lv_obj_get_style_blur_radius(a, 0) == ORB_PT(16));
     }
     lv_obj_delete(a);
@@ -174,7 +181,7 @@ static void mask_cache_contract(lv_display_t *display)
     orb_glass_build_stats(&after);
     CHECK(after.bytes == 0 && after.entries == 0);
     printf("mask cache: peak=%zu budget=%u largest_host_build_us=%llu\n",
-           after.peak_bytes, 640u * 1024u, (unsigned long long)after.max_build_us);
+           after.peak_bytes, 384u * 1024u, (unsigned long long)after.max_build_us);
 }
 
 static void mask_transaction_contract(lv_display_t *display)
@@ -194,7 +201,7 @@ static void mask_transaction_contract(lv_display_t *display)
 #endif
     orb_glass_build_stats(&leased);
     printf("mask transaction retained: entries=%u bytes=%zu\n", leased.entries, leased.bytes);
-    CHECK(leased.entries >= 2 && leased.bytes > 30000);
+    CHECK(leased.entries == 1 && leased.bytes > 0); /* hidden owners released */
     unsigned allocations = s_allocations;
     /* The caller has drained all rendering and retains LVGL ownership until
      * resume. No refresh, input callback or preparation timer can run here. */
@@ -212,6 +219,10 @@ static void mask_transaction_contract(lv_display_t *display)
     s_fail_allocations = false;
     orb_glass_cache_resume();
     orb_glass_cache_resume();
+    orb_glass_build_stats(&restored);
+    CHECK(restored.entries == 0 && restored.builds == suspended.builds);
+    CHECK(lv_obj_get_style_blur_radius(a, 0) == 0); /* lookup-only restoration */
+    advance(display, 40);
     orb_glass_build_stats(&restored);
     CHECK(restored.entries == leased.entries && restored.bytes == leased.bytes);
     CHECK(s_allocations <= allocations);
@@ -235,11 +246,222 @@ static void mask_transaction_contract(lv_display_t *display)
     lv_draw_sw_material_get_stats(&material_after);
     CHECK(material_after.entries == 0 && material_after.bytes == 0);
     orb_glass_cache_resume();
+    advance(display, 80);
     CHECK(lv_obj_get_style_blur_radius(b, 0) == ORB_PT(16));
     lv_obj_delete(a); lv_obj_delete(b); lv_obj_delete(hidden);
     orb_glass_cache_clear();
     CHECK(s_allocations == 0);
     puts("mask transaction: live/hidden leases reclaimed, exact pixels restored, replacements safe");
+}
+
+static uint64_t fingerprint(uint64_t value, const uint8_t *data, size_t size)
+{
+    while (size--) value = (value ^ *data++) * UINT64_C(1099511628211);
+    return value;
+}
+
+/* Wave A reference fingerprints, captured from its independent full-shape
+ * generator before this change. Every split must match every A8 byte at all
+ * three light directions, including odd sizes and contraction/expansion. */
+static void sliced_geometry_contract(void)
+{
+    static const struct { int w, h, step; uint64_t hash; } cases[] = {
+        {72,72,0,UINT64_C(7198742816066337438)},
+        {80,80,-3,UINT64_C(7305793665947962195)},
+        {217,64,-2,UINT64_C(12804355238553763127)},
+        {173,69,2,UINT64_C(15627348863718228189)},
+        {73,72,-1,UINT64_C(7350277851953791173)},
+        {5,9,0,UINT64_C(6224458556742421998)},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int mw, mh;
+        orb_glass_masks_size(cases[i].w, cases[i].h, cases[i].step, &mw, &mh);
+        int dw = mw + 40, dh = mh + 40, capacity = 6 * (mw + mh);
+        orb_capsule_t glass = {20,20,mw,mh};
+        orb_capsule_t rest = {20 + (mw - cases[i].w) / 2, 20 + (mh - cases[i].h) / 2,
+                              cases[i].w, cases[i].h};
+        for (int chunk = 1; chunk <= 23; chunk += 11) {
+            uint8_t *dark = calloc((size_t)dw * dh, 1), *rim = calloc((size_t)mw * mh, 1);
+            orb_rim_px_t *pixels = malloc(capacity * sizeof(*pixels));
+            CHECK(dark && rim && pixels);
+            int n = 0;
+            for (int row = 0; row < dh; row += chunk) {
+                n = orb_sdf_masks_rows(dark, dw, dw, dh, pixels, capacity, rest,
+                    glass, 3, 7, 46, 46, row, chunk, n);
+                CHECK(n >= 0 && n <= capacity);
+            }
+            uint64_t value = fingerprint(UINT64_C(14695981039346656037), dark, (size_t)dw * dh);
+            for (int light = 0; light < 3; light++) {
+                float a = light * 2.1f;
+                orb_sdf_rim_light(rim, mw, pixels, n, cosf(a), sinf(a), .6f);
+                value = fingerprint(value, rim, (size_t)mw * mh);
+            }
+            CHECK(value == cases[i].hash);
+            free(dark); free(rim); free(pixels);
+        }
+    }
+    puts("sliced geometry: exact Wave A A8 fingerprints, 6 geometries x 3 partitions x 3 lights");
+}
+
+static void compact_allocation_failures(void)
+{
+    /* Fail every allocation boundary, including the exact-sized second pass.
+     * Partial row tables/payloads must never publish or retain reservations. */
+    for (int allocation = 0; allocation < 7; allocation++) {
+        orb_glass_cache_clear();
+        CHECK(s_allocations == 0);
+        s_fail_after = allocation;
+        if (orb_glass_masks_begin(211, 71, 0)) while (!orb_glass_masks_slice()) {}
+        CHECK(!orb_glass_masks_lookup(211, 71, 0));
+        CHECK(!orb_glass_masks_pending());
+        orb_glass_masks_clear(true);
+        s_fail_after = -1;
+        orb_glass_build_stats_t stats;
+        orb_glass_build_stats(&stats);
+        CHECK(stats.bytes == 0 && stats.entries == 0 && s_allocations == 0);
+    }
+}
+
+static void queue_and_leases_contract(lv_display_t *display)
+{
+    orb_ui_set_reduce_motion(false);
+    orb_ui_set_reduce_transparency(false);
+    orb_glass_build_stats_t before, after;
+    orb_glass_cache_stats_t cache;
+    orb_glass_cache_clear();
+    orb_glass_build_stats(&before);
+    lv_obj_t *a = shape(211, 71);
+    CHECK(orb_glass_kit_press(a, 0));
+    lv_obj_set_size(a, 213, 73);
+    orb_glass_kit_resize(a);
+    orb_glass_cache_suspend(); orb_glass_cache_resume();
+    lv_refr_now(display);
+    orb_glass_build_stats(&after);
+    CHECK(after.builds == before.builds);
+    CHECK(lv_obj_get_style_blur_radius(a, 0) == 0);
+    lv_obj_delete(a); /* queued owner vanishes before its first idle slot */
+    advance(display, 80);
+    orb_glass_build_stats(&after);
+    CHECK(after.builds == before.builds);
+    orb_glass_cache_clear();
+    CHECK(s_allocations == 0);
+
+    /* The single in-flight key is never published partially. Cancellation
+     * returns its reservation and permits a different key immediately. */
+    CHECK(orb_glass_masks_begin(211, 71, 0));
+    CHECK(orb_glass_masks_pending());
+    CHECK(!orb_glass_masks_lookup(211, 71, 0));
+    CHECK(!orb_glass_masks_begin(213, 73, 0));
+    orb_glass_masks_cancel();
+    CHECK(!orb_glass_masks_pending());
+    orb_glass_cache_clear();
+    CHECK(s_allocations == 0);
+
+    a = shape(211, 71);
+    lv_obj_t *b = shape(211, 71);
+    CHECK(orb_glass_kit_press(a, 0) && orb_glass_kit_press(b, 0));
+    orb_glass_build_stats(&before);
+    advance(display, 80);
+    orb_glass_build_stats(&after);
+    CHECK(after.builds == before.builds + 4); /* shared rest + lazy, unpinned press sizes */
+    orb_glass_masks_t *mask = orb_glass_masks_lookup(211, 71, 0);
+    CHECK(mask && mask->refs == 2);
+    size_t expected = LV_MAX(1, mask->dark.size) + LV_MAX(1, mask->rim.size) +
+        (mask->dark.h + mask->rim.h) * sizeof(orb_glass_row_t) +
+        LV_MAX(1, mask->rim_n) * sizeof(*mask->rim_px);
+    CHECK(mask->bytes == expected); /* exact payloads, row tables, no dense planes/scratch */
+    CHECK(orb_glass_kit_press(a, 1024));
+    CHECK(mask->refs == 1); /* inactive press states do not pin the rest size */
+    advance(display, 80);
+    orb_glass_cache_stats(&cache);
+    CHECK(cache.pinned == 2); /* shared rest + the visible pressed control */
+    CHECK(orb_glass_kit_press(a, 0));
+    advance(display, 40);
+    orb_glass_cache_stats(&cache);
+    CHECK(cache.pinned == 1);
+    lv_obj_set_hidden(a, true); lv_obj_set_hidden(b, true);
+    orb_glass_cache_clear();
+    orb_glass_cache_stats(&cache);
+    CHECK(cache.pinned == 0);
+    orb_glass_build_stats(&after);
+    CHECK(after.entries == 0);
+    lv_obj_delete(a); lv_obj_delete(b);
+    orb_glass_cache_clear();
+    CHECK(s_allocations == 0);
+
+    /* Replacing the active screen must release every shell lease, even
+     * though LVGL sends no visibility event to the old screen's children. */
+    lv_obj_t *saved = lv_screen_active();
+    a = shape(211, 71);
+    advance(display, 80);
+    lv_obj_t *game = lv_obj_create(NULL);
+    lv_screen_load(game);
+    orb_glass_cache_clear();
+    orb_glass_cache_stats(&cache);
+    CHECK(cache.pinned == 0);
+    orb_glass_build_stats(&after);
+    CHECK(after.entries == 0);
+    lv_screen_load(saved);
+    advance(display, 80);
+    CHECK(lv_obj_get_style_blur_radius(a, 0) == ORB_PT(16));
+    mask = orb_glass_masks_lookup(211, 71, 0);
+    CHECK(mask && mask->refs == 1);
+    orb_glass_masks_draw_pin(mask);
+    lv_obj_delete(a);
+    orb_glass_masks_clear(false); /* model pending LVGL tasks */
+    orb_glass_build_stats(&after);
+    CHECK(after.entries == 1);
+    orb_glass_masks_draw_done();
+    orb_glass_cache_clear();
+    lv_obj_delete(game);
+    CHECK(s_allocations == 0);
+    orb_glass_cache_stats(&cache);
+    CHECK(cache.hits && cache.misses && cache.evictions && cache.deferrals && cache.cancellations);
+    CHECK(cache.worst_slice_us > 0 && cache.budget_bytes == 384u * 1024u);
+    printf("queue/leases: hits=%u misses=%u evictions=%u deferrals=%u cancellations=%u worst_host_slice_us=%llu\n",
+        cache.hits, cache.misses, cache.evictions, cache.deferrals, cache.cancellations,
+        (unsigned long long)cache.worst_slice_us);
+}
+
+static void working_set_contract(lv_display_t *display)
+{
+    lv_obj_t *shell = lv_screen_active();
+    const int shell_shapes[][2] = {{56,56}, {80,80}, {220,64}};
+    const int app_shapes[][2] = {{72,72}, {88,64}, {250,72}};
+    lv_obj_t *shell_controls[3], *app_controls[3];
+    for (int i = 0; i < 3; i++) {
+        shell_controls[i] = shape(shell_shapes[i][0], shell_shapes[i][1]);
+        CHECK(orb_glass_kit_press(shell_controls[i], 0));
+    }
+    advance(display, 320);
+    lv_obj_t *app = lv_obj_create(NULL);
+    lv_screen_load(app);
+    for (int i = 0; i < 3; i++) {
+        app_controls[i] = shape(app_shapes[i][0], app_shapes[i][1]);
+        CHECK(orb_glass_kit_press(app_controls[i], 0));
+    }
+    advance(display, 320);
+    /* One return admits any rest shapes evicted by speculative press warming.
+     * Already-prepared inactive variants are not an endless refill request. */
+    lv_screen_load(shell); advance(display, 160);
+    lv_screen_load(app); advance(display, 160);
+    orb_glass_build_stats_t before, after;
+    orb_glass_build_stats(&before);
+    for (int cycle = 0; cycle < 20; cycle++) {
+        lv_screen_load(shell); advance(display, 80);
+        lv_screen_load(app); advance(display, 80);
+    }
+    orb_glass_build_stats(&after);
+    CHECK(after.builds == before.builds);
+    CHECK(after.failures == before.failures);
+    CHECK(after.bytes <= 384u * 1024u);
+    printf("working set: shell + app, 40 warm switches, rebuilds=%u bytes=%zu\n",
+        after.builds - before.builds, after.bytes);
+    lv_screen_load(shell);
+    for (int i = 0; i < 3; i++) { lv_obj_delete(shell_controls[i]); lv_obj_delete(app_controls[i]); }
+    lv_obj_delete(app);
+    orb_glass_cache_clear();
+    CHECK(s_allocations == 0);
 }
 
 int main(int argc, char **argv)
@@ -373,6 +595,10 @@ int main(int argc, char **argv)
     orb_glass_cache_clear();
     CHECK(s_allocations == 0);
     CHECK(lv_anim_count_running() == animations);
+    sliced_geometry_contract();
+    compact_allocation_failures();
+    queue_and_leases_contract(display);
+    working_set_contract(display);
     mask_cache_contract(display);
     mask_transaction_contract(display);
     printf("glass materialise: %u checks passed\n", s_checks);

@@ -43,6 +43,13 @@ static uint32_t get_instance_size(const lv_obj_class_t * class_p);
  *   GLOBAL FUNCTIONS
  **********************/
 
+/* ORB PATCH: gross successful creations, including objects later deleted in
+ * the same admission unit. No counter or accessor exists in normal builds. */
+#if defined(CONFIG_ORB_ADMISSION_PROFILE) && CONFIG_ORB_ADMISSION_PROFILE
+static uint32_t s_created_count;
+uint32_t lv_obj_get_created_count(void) { return s_created_count; }
+#endif
+
 lv_obj_t * lv_obj_class_create_obj(const lv_obj_class_t * class_p, lv_obj_t * parent)
 {
     LV_CHECK_ARG(class_p != NULL, return NULL);
@@ -102,6 +109,9 @@ lv_obj_t * lv_obj_class_create_obj(const lv_obj_class_t * class_p, lv_obj_t * pa
         }
     }
 
+#if defined(CONFIG_ORB_ADMISSION_PROFILE) && CONFIG_ORB_ADMISSION_PROFILE
+    s_created_count++;
+#endif
     return obj;
 }
 

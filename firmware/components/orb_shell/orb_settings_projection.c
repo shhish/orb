@@ -13,6 +13,13 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool orb_settings_host_update_projection(orb_settings_host_t *host, lv_obj_t *parent,
+    orb_screen_id_t screen, const orb_screen_model_t *model)
+{
+    (void)parent;
+    return orb_settings_host_update(host, screen, model);
+}
+
 bool orb_settings_host_stage_about(orb_settings_host_t *host, lv_obj_t *parent,
     const orb_shell_snapshot_t *status, const char *connection, bool ready)
 {
@@ -22,7 +29,7 @@ bool orb_settings_host_stage_about(orb_settings_host_t *host, lv_obj_t *parent,
     snprintf(model.device_id, sizeof(model.device_id), "%s", status->device_id);
     snprintf(model.hub_name, sizeof(model.hub_name), "%s", status->hub_name);
     snprintf(model.connection_text, sizeof(model.connection_text), "%s", connection);
-    return orb_settings_host_stage(host, parent, ORB_SETTINGS_ABOUT_SCREEN_ID,
+    return (parent ? orb_settings_host_stage : orb_settings_host_update_projection)(host, parent, ORB_SETTINGS_ABOUT_SCREEN_ID,
         &(orb_screen_model_t){&model, sizeof(model)});
 }
 
@@ -36,7 +43,7 @@ bool orb_settings_host_stage_units(orb_settings_host_t *host, lv_obj_t *parent,
         .known = model->prefs_known || (model->online && model->synced)};
     snprintf(projection.prefs_error, sizeof(projection.prefs_error), "%s", model->prefs_error);
     snprintf(projection.notice, sizeof(projection.notice), "%s", notice);
-    return orb_settings_host_stage(host, parent, screen, &(orb_screen_model_t){&projection, sizeof(projection)});
+    return (parent ? orb_settings_host_stage : orb_settings_host_update_projection)(host, parent, screen, &(orb_screen_model_t){&projection, sizeof(projection)});
 }
 
 bool orb_settings_host_stage_root(orb_settings_host_t *host, lv_obj_t *parent,
@@ -49,7 +56,7 @@ bool orb_settings_host_stage_root(orb_settings_host_t *host, lv_obj_t *parent,
         .sound_on = !silent && sound.volume, .interactive = true};
     snprintf(model.hub_name, sizeof(model.hub_name), "%s", status->hub_name);
     snprintf(model.firmware_version, sizeof(model.firmware_version), "%s", status->firmware_version);
-    return orb_settings_host_stage(host, parent, ORB_SETTINGS_ROOT_SCREEN_ID,
+    return (parent ? orb_settings_host_stage : orb_settings_host_update_projection)(host, parent, ORB_SETTINGS_ROOT_SCREEN_ID,
         &(orb_screen_model_t){&model, sizeof(model)});
 }
 
@@ -61,7 +68,7 @@ bool orb_settings_host_stage_accessibility(orb_settings_host_t *host, lv_obj_t *
         .bold = orb_fonts_bold_text(), .reduce_motion = orb_ui_reduce_motion(),
         .reduce_transparency = orb_ui_reduce_transparency(), .contrast = contrast, .interactive = true};
     snprintf(projection.notice, sizeof(projection.notice), "%s", notice);
-    return orb_settings_host_stage(host, parent, ORB_SETTINGS_ACCESSIBILITY_SCREEN_ID,
+    return (parent ? orb_settings_host_stage : orb_settings_host_update_projection)(host, parent, ORB_SETTINGS_ACCESSIBILITY_SCREEN_ID,
         &(orb_screen_model_t){&projection, sizeof(projection)});
 }
 
@@ -80,7 +87,7 @@ static orb_settings_battery_model_t battery_model(const orb_shell_snapshot_t *st
 bool orb_settings_host_stage_battery(orb_settings_host_t *host, lv_obj_t *parent, const orb_shell_snapshot_t *status)
 {
     orb_settings_battery_model_t model = battery_model(status);
-    return orb_settings_host_stage(host, parent, ORB_SETTINGS_BATTERY_SCREEN_ID,
+    return (parent ? orb_settings_host_stage : orb_settings_host_update_projection)(host, parent, ORB_SETTINGS_BATTERY_SCREEN_ID,
         &(orb_screen_model_t){&model, sizeof(model)});
 }
 
@@ -133,7 +140,7 @@ static orb_settings_display_model_t display_model(orb_settings_host_t *host, voi
 bool orb_settings_host_stage_display(orb_settings_host_t *host, lv_obj_t *parent, void *context, int32_t brightness)
 {
     orb_settings_display_model_t model = display_model(host, context, brightness);
-    return orb_settings_host_stage(host, parent, ORB_SETTINGS_DISPLAY_SCREEN_ID,
+    return (parent ? orb_settings_host_stage : orb_settings_host_update_projection)(host, parent, ORB_SETTINGS_DISPLAY_SCREEN_ID,
         &(orb_screen_model_t){&model, sizeof(model)});
 }
 

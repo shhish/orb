@@ -152,6 +152,37 @@ def test_open_commands_are_bounded_and_framed(surface):
     assert remote.complete(f"@@ORBDEV OK {command}\n".encode(), command)
 
 
+@pytest.mark.parametrize("game", ["marble", "beads", "orbit", "ring-snake", "pop"])
+def test_launch_commands_are_bounded_and_framed(game):
+    command = f"bench_launch {game}"
+    assert validate_command(command) == command
+    assert remote.command_timeout(command) == 20
+    assert not remote.complete(b"@@ORBDEV LAUNCH game=marble\n", command)
+    assert not remote.complete(b"@@ORBDEV LAUNCH_BACK game=marble\n", command)
+    assert remote.complete(f"@@ORBDEV OK {command}\n".encode(), command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bench_launch",
+        "bench_launch 1000",
+        "bench_launch unknown",
+        "bench_launch MARBLE",
+        "bench_launch marble warm",
+        "bench_launch  marble",
+        "bench_launch marble\nheap",
+        "bench_launch marble ",
+        "bench_launch\tmarble",
+    ],
+)
+def test_launch_rejects_invalid_games_and_injection_before_io(command):
+    with pytest.raises(ValueError):
+        validate_command(command)
+    with pytest.raises(ValueError):
+        remote.command_timeout(command)
+
+
 @pytest.mark.parametrize(
     "command",
     [

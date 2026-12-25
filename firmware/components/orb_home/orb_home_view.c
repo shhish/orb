@@ -1,3 +1,5 @@
+#include "include/lvgl/core/lv_refr_profile.h"
+#include "orb_home_profile.h"
 /* Home's content is never glass (HIG §§1/2). The selected accessory colour is
  * the owner's light output, not a decorative tint (home-app.md, App identity). */
 #include "orb_home_view_private.h"
@@ -17,7 +19,8 @@ bool orb_home_ui_ready(const orb_home_snapshot_t *model)
     return model->online && model->synced && model->available;
 }
 
-static void render(orb_home_view_t *v);
+static void render_impl(orb_home_view_t *v, const char *caller, unsigned line);
+#define render(v_) render_impl((v_), __func__, __LINE__)
 
 static void home_readouts(orb_home_view_t *v)
 {
@@ -42,7 +45,7 @@ lv_obj_t *orb_home_ui_text(lv_obj_t *p, const char *s, orb_text_style_t style, b
         lv_obj_set_style_text_opa(o, ORB_KIT_SECONDARY_OPA, 0);
     lv_obj_set_style_text_align(o, LV_TEXT_ALIGN_CENTER, 0);
     int h = lv_obj_get_style_text_font(o, 0)->line_height * lines;
-    lv_obj_update_layout(p);
+    orb_home_profile_layout(p);
     lv_area_t parent_box; lv_obj_get_coords(p, &parent_box);
     /* A list row can be constructed offscreen. Its local line box must
      * survive scrolling; the round-list helper computes the live chord. */
@@ -68,54 +71,25 @@ lv_color_t orb_home_light_colour(const orb_home_state_t *s)
         return lv_color_hsv_to_rgb((uint16_t)lroundf(s->hue) % 360, (uint8_t)lroundf(s->sat), 100);
     return orb_color_from_rgb(ORB_RGB_HOME_WARM_WHITE);
 }
-static uint64_t hash_text(uint64_t hash, const char *text)
-{
-    do { hash = (hash ^ (unsigned char)*text) * UINT64_C(1099511628211); } while (*text++);
-    return hash;
-}
-static uint64_t topology(const orb_home_snapshot_t *model)
-{
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (unsigned i = 0; i < model->room_count; i++) {
-        hash = hash_text(hash, model->rooms[i].id);
-        hash = hash_text(hash, model->rooms[i].name);
-    }
-    for (unsigned i = 0; i < model->accessory_count; i++) {
-        const orb_home_accessory_t *a = &model->accessories[i];
-        hash = hash_text(hash_text(hash_text(hash, a->id), a->name), a->room);
-        hash = (hash ^ a->kind ^ ((uint64_t)a->favourite << 16) ^
-            (a->state.present & (ORB_HOME_TEMP | ORB_HOME_HUMIDITY_VALUE))) * UINT64_C(1099511628211);
-    }
-    for (unsigned i = 0; i < model->scene_count; i++) {
-        const orb_home_scene_t *scene = &model->scenes[i];
-        hash = hash_text(hash_text(hash, scene->id), scene->name);
-        hash = (hash ^ scene->contains_unlock) * UINT64_C(1099511628211);
-    }
-    return hash;
-}
-/* An unrelated room's live traffic must not rebuild the rows under a finger.
- * Hash explicit scalar values, never structure padding or an identity alias. */
-static uint64_t room_content(const orb_home_view_t *v)
-{
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (unsigned i = 0; i < v->model->accessory_count; i++) {
-        const orb_home_accessory_t *a = &v->model->accessories[i];
-        if (strcmp(a->room, v->room)) continue;
-        const orb_home_state_t *s = &a->state;
-        uint32_t flags = a->reachable | ((uint32_t)a->pending << 1) |
-            ((uint32_t)s->on << 2) | ((uint32_t)s->motion << 3) |
-            ((uint32_t)s->contact << 4) | ((uint32_t)s->locked << 5);
-        hash = (hash ^ flags ^ s->present ^ ((uint64_t)s->mode << 32)) * UINT64_C(1099511628211);
-        const float values[] = {s->brightness, s->temp, s->target, s->humidity, s->speed, s->position, s->hue, s->sat, s->ct};
-        const unsigned char *bytes = (const unsigned char *)values;
-        for (unsigned j = 0; j < sizeof(values); j++) hash = (hash ^ bytes[j]) * UINT64_C(1099511628211);
-        if (!strcmp(v->model->error_id, a->id)) hash = hash_text(hash, v->model->error);
-    }
-    return hash ^ (v->model->room_off_pending && !strcmp(v->model->room_off_id, v->room));
-}
 
+#if defined(CONFIG_ORB_REFRESH_PROFILE) && CONFIG_ORB_REFRESH_PROFILE
+void orb_home_ui_render_at(orb_home_view_t *v, const char *caller, unsigned line)
+#else
 void orb_home_ui_render(orb_home_view_t *v)
+#endif
 {
+#if defined(CONFIG_ORB_REFRESH_PROFILE) && CONFIG_ORB_REFRESH_PROFILE
+    lv_refr_profile_request(v->root, v->current.surface, caller, line);
+#endif
+    v->values_pending = false;
+    if (v->build_phase) {
+        /* A metrics/topology request applies to the whole tree, including
+         * rows already measured by earlier opportunities. */
+        orb_home_view_build_cancel(v);
+        if (!v->selected[0] && !v->sections && !v->scene_page && v->current.surface == ORB_HOME_ROOMS) {
+            orb_home_view_build_begin(v); return;
+        }
+    }
     if (!v->render_pending) { v->render_pending = true; lv_async_call(render_later, v); }
 }
 
@@ -168,7 +142,7 @@ lv_obj_t *orb_home_ui_button(orb_home_view_t *v, const char *caption, int x, int
 {
     lv_obj_t *o = primary ? orb_kit_button_primary_create(v->current.page, caption, ORB_KIT_HOME) :
         orb_kit_button_secondary_create(v->current.page, caption);
-    lv_obj_update_layout(o);
+    orb_home_profile_layout(o);
     lv_obj_set_pos(o, x-lv_obj_get_width(o)/2, y-lv_obj_get_height(o)/2);
     lv_obj_set_event_bubble(o, true);
     lv_obj_set_user_data(o, (void *)data);
@@ -185,13 +159,6 @@ bool orb_home_ui_dragged(const orb_home_view_t *v)
     if (!in) return false;
     lv_point_t point; lv_indev_get_point(in, &point);
     return v->press_moved || abs(point.x-v->press.x) >= 10 || abs(point.y-v->press.y) >= 10;
-}
-lv_obj_t *orb_home_ui_header(orb_home_view_t *v, const char *title)
-{
-    lv_obj_t *label = orb_kit_rim_title_create(v->current.page, title, ORB_KIT_HOME);
-    orb_kit_rim_title_set_max_degrees(label, 90); /* one Home rim budget (HIG §3) */
-    lv_obj_set_event_bubble(label, true);
-    return label;
 }
 static bool room_present(const orb_home_view_t *v, const char *id)
 {
@@ -222,40 +189,27 @@ static void context_resolve(orb_home_view_t *v)
     v->scene_index = v->model->scene_count ? v->scene_index % v->model->scene_count : 0;
 }
 
-lv_obj_t *orb_home_ui_list(orb_home_view_t *v, int top, int bottom)
+static void render_later(void *ctx)
 {
-    lv_obj_t *list = plain(v->current.page);
-    v->current.room_list = list;
-    lv_obj_set_pos(list, 0, top);
-    lv_obj_set_size(list, ORB_SCREEN_D, bottom - top);
-    lv_obj_set_clickable(list, true);
-    lv_obj_set_scrollable(list, true);
-    lv_obj_set_scroll_dir(list, LV_DIR_VER);
-    lv_obj_set_scroll_momentum(list, true);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
-    return list;
+    orb_home_view_t *v = ctx;
+    v->render_pending = false;
+    bool values = v->values_pending; v->values_pending = false;
+    if (!values) render(v);
+    else if (v->scene_page) orb_home_pages_scenes_refresh(v);
+    else if (v->sections) orb_home_room_actions_refresh(v);
 }
 
-void orb_home_ui_list_finish(lv_obj_t *list, int scroll)
+static void values_later(orb_home_view_t *v)
 {
-    /* Settings' 78px tail must fit inside the shorter AX3 Rooms viewport;
-     * otherwise its final row can never bring both stacked lines into view. */
-    int tail = LV_MIN(78, LV_MAX(0, (lv_obj_get_height(list)-orb_home_ui_row_height())/2));
-    lv_obj_set_style_pad_bottom(list, LV_MAX(tail, lv_obj_get_style_pad_bottom(list, 0)), 0);
-    orb_kit_list_apply(list);
-    orb_kit_scroll_arc_attach(list);
-    lv_obj_update_layout(list);
-    lv_obj_scroll_to_y(list, scroll, LV_ANIM_OFF);
-    orb_round_list_update(list);
-    lv_obj_send_event(list, LV_EVENT_SCROLL, NULL);
-    /* HIG §2: dissolve departing content below the fixed Home header and
-     * above scene controls/the bezel, rather than cutting a preview's text. */
-    orb_scroll_edge_follow(list, 24, 52);
+    /* Preserve the previous async receipt/wait clock without replacing the
+     * tree. A retained admission explicitly flushes this before first paint. */
+    if (v->render_pending) return;
+    v->render_pending = v->values_pending = true;
+    lv_async_call(render_later, v);
 }
-
-static void render_later(void *ctx) { orb_home_view_t *v=ctx;v->render_pending=false;render(v); }
 static void build_page(orb_home_view_t *v)
 {
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_SCENE);
     orb_home_page_t surface = v->current.surface;
     unsigned offset = v->current.offset;
     v->current = (home_page_t){.surface = surface, .offset = offset};
@@ -284,10 +238,10 @@ static void build_page(orb_home_view_t *v)
         else if(v->current.surface==ORB_HOME_CLIMATE) { orb_home_pages_climate(v); orb_home_pages_readouts(v); }
         else if(v->current.surface==ORB_HOME_ROOM) orb_home_room_build(v);
     }
-    lv_obj_update_layout(v->current.page);
+    orb_home_profile_layout(v->current.page);
 }
 
-static void navigation(orb_home_view_t *v)
+void orb_home_ui_navigation(orb_home_view_t *v)
 {
     if (v->navigation) lv_obj_delete(v->navigation);
     v->navigation = plain(v->root);
@@ -299,7 +253,7 @@ static void navigation(orb_home_view_t *v)
             orb_home_ui_header(v, v->scene_page ? "Scenes" : v->sensors ? "Sensors" : "Climate");
     }
     v->current.page = content;
-    lv_obj_update_layout(v->navigation);
+    orb_home_profile_layout(v->navigation);
 }
 
 static int *room_position(orb_home_view_t *v, const char *id)
@@ -331,7 +285,7 @@ static int landing_position(const orb_home_view_t *v, int scroll)
     return scroll == v->current.rooms_rest ? 0 : scroll == 0 ? -1 : scroll;
 }
 
-static void save_scroll(orb_home_view_t *v)
+void orb_home_ui_save_scroll(orb_home_view_t *v)
 {
     if (!v->current.room_list) return;
     int scroll = lv_obj_get_scroll_y(v->current.room_list);
@@ -344,11 +298,19 @@ static void save_scroll(orb_home_view_t *v)
     else if (v->current.landing) v->rooms_scroll = landing_position(v, scroll);
 }
 
-static void render(orb_home_view_t *v)
+static void render_impl(orb_home_view_t *v, const char *caller, unsigned line)
 {
+    LV_REFR_PROFILE_RENDER(v->root, v->current.surface, caller, line);
+    if (v->deferred && !v->selected[0] && !v->sections && !v->scene_page &&
+        v->current.surface == ORB_HOME_ROOMS) {
+        orb_home_view_build_begin(v);
+        return;
+    }
+    orb_home_view_build_cancel(v);
+    v->lazy_pending = false;
     v->rebuilding = true;
     orb_home_motion_cancel(v);
-    save_scroll(v);
+    orb_home_ui_save_scroll(v);
     if(v->detail) {
         if (!v->restore_detail && !strcmp(v->detail_id, v->selected)) {
             orb_home_detail_save(v->detail, &v->detail_state);
@@ -360,8 +322,8 @@ static void render(orb_home_view_t *v)
     bool local_arrival = v->fresh_detail && !v->transition;
     build_page(v);
     if (v->current.landing || v->selected[0]) v->wait.kind = 0;
-    navigation(v);
-    lv_obj_update_layout(v->root);
+    orb_home_ui_navigation(v);
+    orb_home_profile_layout(v->root);
     lv_obj_invalidate(v->root);
     v->rebuilding = false;
     /* A direct embedding has no outer transition to finish. Its live detail
@@ -410,15 +372,19 @@ static void contact_event(lv_event_t *e)
 static void deleted(lv_event_t *e)
 {
     orb_home_view_t *v=lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, sizeof(*v) + sizeof(*v->model))) return;
+    if (lv_event_get_code(e) != LV_EVENT_DELETE) return;
+    if (v->build_timer) lv_timer_delete(v->build_timer);
     lv_async_call_cancel(render_later,v);orb_home_payload_destroy(v->model,0,sizeof(*v->model));orb_home_payload_destroy(v,sizeof(*v),0);
 }
 static orb_home_view_t *view_create(lv_obj_t *parent,const orb_home_commands_t *commands,
-                                    const orb_home_snapshot_t *fixture)
+                                    const orb_home_snapshot_t *fixture, bool deferred)
 {
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_VIEW);
     if(!orb_home_init())return NULL;
     orb_home_view_t *v=orb_home_payload_create(sizeof(*v),0);if(!v)return NULL;
     v->model=orb_home_payload_create(0,sizeof(*v->model));if(!v->model){orb_home_payload_destroy(v,sizeof(*v),0);return NULL;}
-    v->commands=commands?*commands:(orb_home_commands_t){0};v->hour=19;v->current.surface=ORB_HOME_ROOMS;v->fixture=fixture!=NULL;
+    v->commands=commands?*commands:(orb_home_commands_t){0};v->hour=19;v->current.surface=ORB_HOME_ROOMS;v->fixture=fixture!=NULL;v->deferred=deferred;
     if(fixture)*v->model=*fixture;else orb_home_snapshot(v->model);
     orb_home_waits_sync(v);
     v->failure_active = v->model->error[0] != 0; v->failure_at = lv_tick_get();
@@ -427,7 +393,7 @@ static orb_home_view_t *view_create(lv_obj_t *parent,const orb_home_commands_t *
         v->temperature = ORB_TEMPERATURE_F;
     v->root=plain(parent);lv_obj_set_size(v->root,466,466);
     lv_obj_set_style_bg_color(v->root,lv_color_black(),0);lv_obj_set_style_bg_opa(v->root,255,0);
-    lv_obj_add_event_cb(v->root,deleted,LV_EVENT_DELETE,v);
+    lv_obj_add_event_cb(v->root,deleted,LV_EVENT_ALL,v);
     lv_obj_set_clickable(v->root,true);lv_obj_set_press_lock(v->root,true);
     lv_obj_add_event_cb(v->root,contact_event,LV_EVENT_PRESSED,v);lv_obj_add_event_cb(v->root,contact_event,LV_EVENT_RELEASED,v);
     lv_obj_add_event_cb(v->root,contact_event,LV_EVENT_PRESSING,v);
@@ -437,9 +403,15 @@ static orb_home_view_t *view_create(lv_obj_t *parent,const orb_home_commands_t *
     render(v);return v;
 }
 orb_home_view_t *orb_home_view_create(lv_obj_t *parent,const orb_home_commands_t *commands)
-{return view_create(parent,commands,NULL);}
+{return view_create(parent,commands,NULL,false);}
 orb_home_view_t *orb_home_view_create_fixture(lv_obj_t *parent,const orb_home_snapshot_t *snapshot)
-{return snapshot?view_create(parent,NULL,snapshot):NULL;}
+{return snapshot?view_create(parent,NULL,snapshot,false):NULL;}
+
+orb_home_view_t *orb_home_view_create_fixture_deferred(lv_obj_t *parent, const orb_home_snapshot_t *snapshot)
+{return snapshot?view_create(parent,NULL,snapshot,true):NULL;}
+
+orb_home_view_t *orb_home_view_create_deferred(lv_obj_t *parent, const orb_home_commands_t *commands)
+{ return view_create(parent, commands, NULL, true); }
 
 void orb_home_view_destroy(orb_home_view_t *v)
 {
@@ -448,9 +420,32 @@ void orb_home_view_destroy(orb_home_view_t *v)
     if(v->detail){orb_home_detail_destroy(v->detail);v->detail=NULL;}
     lv_obj_delete(v->root);
 }
+void orb_home_view_suspend(orb_home_view_t *v, bool contact)
+{
+    if (!v) return;
+    if (v->build_timer) lv_timer_pause(v->build_timer);
+    if (contact) orb_home_view_rotary_finish(v, false);
+    orb_home_motion_cancel(v);
+    orb_home_detail_suspend(v->detail);
+    lv_async_call_cancel(render_later, v);
+}
+
+void orb_home_view_refresh(orb_home_view_t *v, bool rebuild)
+{
+    if (!v) return;
+    orb_home_view_poll(v);
+    if (rebuild) lv_refr_profile_request(v->root, v->current.surface, __func__, __LINE__);
+    if (rebuild || v->render_pending) {
+        lv_async_call_cancel(render_later, v);
+        if (rebuild) { v->values_pending = false; orb_home_view_build_cancel(v); }
+        render_later(v);
+    }
+}
+
 void orb_home_view_poll(orb_home_view_t *v)
 {
     if(!v||v->fixture||v->rebuilding)return;
+    if (v->build_phase) { orb_home_view_build_revise(v); return; }
     if(v->detail)orb_home_detail_poll(v->detail);
     orb_temperature_t temperature = orb_model_temperature();
     if (temperature == ORB_TEMPERATURE_C && (v->fixture || (v->model && v->model->demo)))
@@ -476,9 +471,10 @@ void orb_home_view_poll(orb_home_view_t *v)
     /* Idle Home must not hash/copy the entire 64-device model on every shell
      * poll. The revision is cheap; topology is only examined after a change. */
     if (orb_home_revision() == v->model->revision) return;
-    uint64_t old_topology = topology(v->model);
+    uint64_t old_scene_content = orb_home_ui_scene_content(v);
+    uint64_t old_topology = orb_home_ui_topology(v->model);
     uint64_t old_landing = orb_home_rooms_topology(v->model);
-    uint64_t old_room_content = v->current.surface == ORB_HOME_ROOM ? room_content(v) : 0;
+    uint64_t old_room_content = v->current.surface == ORB_HOME_ROOM ? orb_home_ui_room_content(v) : 0;
     size_t accessories = v->model->accessory_count, rooms = v->model->room_count, scenes_count = v->model->scene_count;
     bool online = v->model->online, synced = v->model->synced, available = v->model->available;
     bool scene_pending = v->model->scene_pending;
@@ -490,18 +486,18 @@ void orb_home_view_poll(orb_home_view_t *v)
     if (!v->model->error[0]) v->failure_active = false;
     else if (!had_error) {
         v->failure_active = true; v->failure_at = lv_tick_get();
-        if (!v->detail) orb_sound_play(ORB_SOUND_FAILED);
+        if (!v->detail && lv_obj_is_visible(v->root)) orb_sound_play(ORB_SOUND_FAILED);
     }
     if (scene_pending && !v->model->scene_pending && !v->model->error[0] && orb_home_ui_ready(v->model)) {
         v->scene_feedback_at = lv_tick_get();
         /* A result first seen later is final; Back never replays it. */
         v->outcome_changed = v->scene_page && !v->selected[0] && orb_kit_motion_allowed(v->root);
-        orb_sound_play(ORB_SOUND_DONE);
+        if (lv_obj_is_visible(v->root)) orb_sound_play(ORB_SOUND_DONE);
     }
     if (all_off_pending && !v->model->room_off_pending && !v->model->room_off_failed)
         v->outcome_changed = v->sections && v->current.surface == ORB_HOME_ROOM &&
             !v->selected[0] && !strcmp(v->model->room_off_id, v->room) && orb_kit_motion_allowed(v->root);
-    bool topology_changed = old_topology != topology(v->model) || accessories != v->model->accessory_count ||
+    bool topology_changed = old_topology != orb_home_ui_topology(v->model) || accessories != v->model->accessory_count ||
         rooms != v->model->room_count || scenes_count != v->model->scene_count;
     if (topology_changed) {
         bool selected = v->selected[0] != 0;
@@ -518,16 +514,19 @@ void orb_home_view_poll(orb_home_view_t *v)
             orb_home_ui_render(v);
         return;
     }
-    if (v->scene_page) { orb_home_ui_render(v); return; }
+    if (v->scene_page) {
+        if (old_scene_content != orb_home_ui_scene_content(v)) values_later(v);
+        return;
+    }
     if (v->sections) {
-        if (v->current.surface == ORB_HOME_ROOM) orb_home_ui_render(v);
+        if (v->current.surface == ORB_HOME_ROOM) values_later(v);
         return;
     }
     if(v->current.surface==ORB_HOME_ROOMS||v->current.surface==ORB_HOME_CLIMATE){home_readouts(v);return;}
     if (v->current.surface == ORB_HOME_ROOM) {
         /* Refresh state and readouts in place so ongoing input and live
          * disc effects retain their existing rows and sources. */
-        if (old_room_content != room_content(v)) orb_home_room_values_refresh(v);
+        if (old_room_content != orb_home_ui_room_content(v)) orb_home_room_values_refresh(v);
         return;
     }
     orb_home_ui_render(v);
@@ -535,7 +534,7 @@ void orb_home_view_poll(orb_home_view_t *v)
 void orb_home_view_select(orb_home_view_t *v,orb_home_page_t page)
 {
     if (!v) return;
-    save_scroll(v);
+    orb_home_ui_save_scroll(v);
     if (page == ORB_HOME_ROOMS) {
         v->rooms_scroll = 0;
         v->current.landing = false;
@@ -575,7 +574,7 @@ void orb_home_view_room(orb_home_view_t *v,const char *id)
         if (!strcmp(id, v->model->rooms[i].id)) { row = v->current.room_rows[i]; break; }
     v->room_token = orb_home_ui_token_area(v, row);
     object_transition(v, &v->room_token, false);
-    save_scroll(v);
+    orb_home_ui_save_scroll(v);
     snprintf(v->room, sizeof(v->room), "%s", id);
     v->current.surface = ORB_HOME_ROOM;
     v->selected[0] = 0;
@@ -606,7 +605,7 @@ void orb_home_view_set_transition(orb_home_view_t *v, orb_home_transition_cb_t t
 }
 
 bool orb_home_view_moving(const orb_home_view_t *v)
-{ return v && v->render_pending; }
+{ return v && (v->render_pending || v->build_phase); }
 lv_obj_t *orb_home_view_scroll(orb_home_view_t *v)
 { return v ? (v->detail ? orb_home_detail_scroll(v->detail) : v->current.room_list) : NULL; }
 
@@ -615,7 +614,7 @@ void orb_home_view_system_navigation(orb_home_view_t *v, bool enabled)
     if (!v) return;
     if (v->system_navigation == enabled) return;
     v->system_navigation = enabled;
-    navigation(v);
+    if (!v->build_phase) orb_home_ui_navigation(v);
     if (v->detail) orb_home_detail_system_navigation(v->detail, enabled);
 }
 
@@ -661,7 +660,7 @@ void orb_home_view_rotary(orb_home_view_t *v, float delta)
     if (!v || !isfinite(delta) || v->render_pending || v->detail) return;
     orb_home_motion_cancel(v);
     if (v->current.room_list) {
-        lv_obj_update_layout(v->current.room_list);
+        orb_home_profile_layout(v->current.room_list);
         int maximum = LV_MAX(0, lv_obj_get_scroll_y(v->current.room_list) +
                             lv_obj_get_scroll_bottom(v->current.room_list));
         int position = LV_CLAMP(0, (int)lroundf(lv_obj_get_scroll_y(v->current.room_list) + delta), maximum);
@@ -735,13 +734,31 @@ void orb_home_view_save(const orb_home_view_t *v, orb_home_view_state_t *state)
 void orb_home_view_restore(orb_home_view_t *v, const orb_home_view_state_t *state)
 {
     if (!v || !state || state->surface > ORB_HOME_ROOM) return;
+    if (v->build_phase && state->surface == ORB_HOME_ROOMS && !state->selected[0] &&
+        !state->sections && !state->sensors && !state->scene_page) {
+        /* An ordinary entry supersedes a saved nested context without
+         * restarting or synchronously draining the cold landing build. */
+        v->current.surface = ORB_HOME_ROOMS;
+        v->rooms_scroll = state->rooms_scroll;
+        v->room[0] = v->selected[0] = 0;
+        v->sections = v->sensors = v->scene_page = false;
+        return;
+    }
+    /* A fresh host entry and a same-Rooms context restore change navigation
+     * values, not row structure. Preserve the prepared names and live lanes;
+     * rebuilding them here used to repeat the entire attach on the UI task. */
+    bool retain_rooms = v->current.landing && !v->render_pending &&
+        state->surface == ORB_HOME_ROOMS && !state->selected[0] &&
+        !state->sections && !state->sensors && !state->scene_page;
     orb_kit_motion_finish(v->root);
+    orb_home_motion_cancel(v);
     v->fresh_detail = false;
     lv_async_call_cancel(render_later, v);
-    v->render_pending = false;
+    v->render_pending = v->values_pending = false;
     /* render() normally saves the old Rooms offset; this explicit restore
      * supplies its own and must not let the outgoing tree overwrite it. */
-    v->current.room_list = NULL;
+    lv_obj_t *retained_list = retain_rooms ? v->current.room_list : NULL;
+    if (!retain_rooms) v->current.room_list = NULL;
     v->current.surface = state->surface;
     v->current.offset = state->offset;
     v->detail_page = state->detail_page;
@@ -764,6 +781,17 @@ void orb_home_view_restore(orb_home_view_t *v, const orb_home_view_state_t *stat
     memcpy(v->detail_state.scene_id, state->detail_scene_id, sizeof(v->detail_state.scene_id));
     v->restore_detail = v->selected[0] != 0;
     context_resolve(v);
+    if (retained_list) {
+        int scroll = state->rooms_scroll == 0 ? v->current.rooms_rest : LV_MAX(0, state->rooms_scroll);
+        lv_obj_stop_scroll_anim(retained_list);
+        if (lv_obj_get_scroll_y(retained_list) != scroll) {
+            lv_obj_scroll_to_y(retained_list, scroll, LV_ANIM_OFF);
+            orb_round_list_update(retained_list);
+            lv_obj_send_event(retained_list, LV_EVENT_SCROLL, NULL);
+        }
+        v->wait.kind = 0;
+        return;
+    }
     render(v);
     /* orb_home_rooms_build() already decodes its fresh/resting sentinel. A fresh app context
      * also has scroll=0; replaying that raw value would undo the resting pose. */

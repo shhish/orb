@@ -10,6 +10,7 @@
 #endif
 
 #include "orb_ui_private.h"
+#include "include/lvgl/core/lv_refr_profile.h"
 #include "src/core/lv_obj_scroll_private.h"
 #include "src/core/lv_obj_draw_private.h"
 #include "src/core/lv_obj_raster_private.h"
@@ -102,6 +103,11 @@ void *orb_ui_alloc(size_t size)
     return s_cfg.alloc ? s_cfg.alloc(size) : lv_malloc(size);
 }
 
+size_t orb_ui_reclaim_size(const void *pointer, size_t payload)
+{
+    return !pointer ? 0 : s_cfg.alloc ? payload : lv_mem_get_size(pointer);
+}
+
 void orb_ui_free(void *p)
 {
     if (!p) {
@@ -140,49 +146,9 @@ int32_t orb_chord_width(int32_t y1, int32_t y2, int32_t margin)
 }
 
 
-/* A half-pixel center keeps odd/even row sizes symmetric about the panel. */
-#define ROUND_CENTERS (ORB_SCREEN_D * 2 + 1)
-#define ROUND_CHORD_STEP 4
-#define ROUND_CHORD_BUCKETS (ORB_SCREEN_R / ROUND_CHORD_STEP + 2)
+#include "orb_round_list_private.h"
 
-typedef struct round_shape {
-    struct round_shape *next;
-    int32_t width, height;
-    bool used;
-    uint16_t scale[ROUND_CENTERS];
-    uint8_t opa[ROUND_CENTERS];
-    uint16_t chord[ROUND_CHORD_BUCKETS];
-} round_shape_t;
-
-typedef struct round_chord_row round_chord_row_t;
-
-typedef struct round_scroll_guard {
-    struct round_scroll_guard *previous;
-    bool deleted;
-} round_scroll_guard_t;
-
-typedef struct {
-    orb_round_list_config_t config;
-    round_shape_t *shapes;
-    round_scroll_guard_t *scroll_guard;
-    lv_timer_t *prepare_timer;
-    lv_obj_t *obj;
-    unsigned prepare_next;
-    bool updating;
-    bool scroll_owned;
-    bool user_scroll;
-    int32_t scroll_y;
-    int scroll_direction;
-    round_chord_row_t *rows;
-    uint32_t source_builds, lookahead_builds;
-    bool scrolling_update;
-    bool preparing;
-    bool cache_prepare;
-    bool lookahead; /* Idle lookahead slices; any restart reruns the full update. */
-    size_t row_bytes; /* Largest retained row source seen: the admission estimate. */
-} round_list_t;
-
-static void round_list_event(lv_event_t *e);
+static void *event_data(lv_obj_t *obj, lv_event_cb_t callback);
 static bool round_row_hidden(lv_obj_t *row);
 static void round_transform(const round_list_t *list, int32_t width, int32_t height,
                             int32_t center2, uint16_t *scale, lv_opa_t *opa);
@@ -193,6 +159,7 @@ static void round_list_prepare(lv_timer_t *timer)
 {
     round_list_t *list = lv_timer_get_user_data(timer);
     lv_obj_t *obj = list->obj;
+    if (list->admitting) { lv_timer_pause(timer); return; }
     if (list->config.chord_fit && !list->config.visible_cache && round_chord_pointer_pressed()) return;
     if ((!list->config.visible_cache && (list->scroll_owned || lv_obj_is_scrolling(obj))) ||
         !lv_obj_is_visible(obj)) {
@@ -247,9 +214,9 @@ static void round_list_prepare(lv_timer_t *timer)
     lv_timer_pause(timer);
 }
 
-static void round_list_prepare_restart(round_list_t *list)
+void round_list_prepare_restart(round_list_t *list)
 {
-    if (!list->prepare_timer) return;
+    if (!list->prepare_timer || list->admitting) return;
     list->prepare_next = 0;
     list->lookahead = false;
     lv_timer_set_period(list->prepare_timer, 2);
@@ -309,6 +276,7 @@ static void round_transform(const round_list_t *list, int32_t width, int32_t hei
 
 static round_shape_t *round_shape(round_list_t *list, int32_t width, int32_t height, bool prepare)
 {
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_SOURCE);
     for (round_shape_t *shape = list->shapes; shape; shape = shape->next) {
         if (shape->width == width && shape->height == height) {
             shape->used = true;
@@ -496,18 +464,19 @@ static void round_list_settle(round_list_t *list)
     if (target != top) lv_obj_scroll_to_y(obj, target, orb_ui_reduce_motion() ? LV_ANIM_OFF : LV_ANIM_ON);
 }
 
-static void round_list_event(lv_event_t *e)
+void round_list_event(lv_event_t *e)
 {
     lv_obj_t *obj = lv_event_get_current_target_obj(e);
     round_list_t *list = lv_event_get_user_data(e);
     switch (lv_event_get_code(e)) {
+    case LV_EVENT_GET_RECLAIM_SIZE: orb_round_list_reclaim_event(e); return;
     case LV_EVENT_DELETE:
         /* stop_scroll_anim emits END and can synchronously delete/recreate
          * this list. Mark every scoped caller before releasing its state. */
         for (round_scroll_guard_t *guard = list->scroll_guard; guard; guard = guard->previous)
             guard->deleted = true;
         round_shapes_free(list);
-        round_chord_free(list);
+        round_list_sources_clear(list);
         if (list->prepare_timer) lv_timer_delete(list->prepare_timer);
         orb_ui_free(list);
         break;
@@ -620,7 +589,7 @@ bool orb_round_list_apply(lv_obj_t *obj, const orb_round_list_config_t *config)
         if (list->prepare_timer) lv_timer_pause(list->prepare_timer);
     } else {
         round_shapes_free(list);
-        round_chord_free(list);
+        round_list_sources_clear(list);
         list->row_bytes = 0;
     }
     list->config = config ? *config : (orb_round_list_config_t){.margin = ORB_RIM_MARGIN_TEXT, .fade = ORB_PT(32)};
@@ -640,10 +609,12 @@ bool orb_round_list_apply(lv_obj_t *obj, const orb_round_list_config_t *config)
     /* Explicit apply prepares a newly constructed navigation destination,
      * even if the pointer is still held on its source page. Unlike an update
      * driven by SCROLL/DRAW, this caller-owned phase may allocate its cache. */
-    list->preparing = true;
+    list->admitting = list->config.deferred;
+    list->preparing = !list->config.deferred;
     lv_obj_update_layout(obj);
     orb_round_list_update(obj);
     list->preparing = false;
+    if (list->config.deferred) return true;
     bool prepared = true;
     if (list->config.chord_fit) {
         for (unsigned i = 0; i < lv_obj_get_child_count(obj); i++) {
@@ -657,7 +628,7 @@ bool orb_round_list_apply(lv_obj_t *obj, const orb_round_list_config_t *config)
             /* A partially prepared compositor must not leave uncached native
              * rows outside the circle. Fall back as a whole to the original
              * corner-fitted presentation and report the preparation failure. */
-            round_chord_free(list);
+            round_list_sources_clear(list);
             round_shapes_free(list);
             list->config.chord_fit = false;
             list->config.stepped = false;

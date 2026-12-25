@@ -4,6 +4,7 @@
  * orb_time independently of this screen's lifetime. */
 #include "orb_app_time.h"
 #include "time_command.h"
+#include "orb_screen_build.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -17,7 +18,7 @@ typedef struct {
     orb_time_page_t observed_page;
     /* The staging projection follows creation's own service snapshot; the
      * first poll stays on the shell's next refresh. */
-    bool baselined, restored;
+    bool baselined, restored, restore_started;
 } time_state_t;
 
 /* Pointer-free record of orb_time_view_context_t with explicit widths. */
@@ -57,19 +58,26 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     (void)args;
     time_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    /* A style-free wrapper adds neither ink nor a semantic control. Time's
-     * own root keeps every contact; its events still reach the shell. */
-    lv_obj_set_clickable(root, false);
-    lv_obj_set_event_bubble(root, true);
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (!host->config.project || !host->config.project(host->config.context, ORB_APP_TIME_SCREEN_ID, &projection) ||
-        !projection.model || !projection.model->data || projection.model->size != sizeof(state->model)) return false;
-    memcpy(&state->model, projection.model->data, sizeof(state->model));
-    state->view = orb_time_view_create(root, &(orb_time_commands_t){time_command_send, instance});
-    if (!state->view) return false;
-    orb_time_view_set_system_input(state->view, state->model.system_input);
-    orb_time_view_set_contrast(state->view, state->model.contrast);
+    unsigned chunk = 0;
+    ORB_SCREEN_BUILD(instance, chunk, 2) {
+        /* A style-free wrapper adds neither ink nor a semantic control. Time's
+         * own root keeps every contact; its events still reach the shell. */
+        lv_obj_set_clickable(root, false);
+        lv_obj_set_event_bubble(root, true);
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (!host->config.project || !host->config.project(host->config.context, ORB_APP_TIME_SCREEN_ID, &projection) ||
+            !projection.model || !projection.model->data || projection.model->size != sizeof(state->model)) return false;
+        memcpy(&state->model, projection.model->data, sizeof(state->model));
+        state->view = orb_time_view_create_scaffold(root, &(orb_time_commands_t){time_command_send, instance});
+        if (!state->view) return false;
+    }
+    (void)orb_time_view_build_step(state->view, instance, &chunk);
+    if (orb_screen_build_pending(instance)) return true;
+    ORB_SCREEN_BUILD(instance, chunk, 1) {
+        orb_time_view_set_system_input(state->view, state->model.system_input);
+        orb_time_view_set_contrast(state->view, state->model.contrast);
+    }
     return true;
 }
 
@@ -134,8 +142,16 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
      * refuses a context whose sheet it cannot present, and any restore while
      * an alarm rings or a reminder is due: navigation never Stops, Snoozes
      * or Saves. */
-    orb_time_view_select(state->view, view.page);
-    orb_time_view_restore(state->view, &view);
+    if (!state->restore_started) {
+        state->restore_started = true;
+        orb_time_view_select(state->view, view.page);
+        orb_time_view_restore(state->view, &view);
+    }
+    if (orb_time_view_build_pending(state->view)) {
+        orb_screen_restore_defer(instance);
+        return true;
+    }
+    state->restore_started = false;
     state->restored = true;
     state->observed_page = view.page;
     return true;
@@ -260,4 +276,9 @@ void orb_app_time_rotary_finish(orb_screen_instance_t *instance, bool commit)
 {
     (void)commit;
     orb_time_view_rotary_finish(view_of(instance));
+}
+
+bool orb_app_time_admitting(const orb_screen_instance_t *instance)
+{
+    return instance && orb_time_view_build_pending(view_of(instance));
 }

@@ -21,3 +21,5 @@ orb_screen_instance_t *orb_voice_host_current(orb_voice_host_t *host);
 bool orb_voice_host_attach(orb_voice_host_t *host, lv_obj_t *page, orb_screen_id_t screen);
 bool orb_voice_host_detach_page(orb_voice_host_t *host, lv_obj_t *page);
 void orb_voice_host_meter(orb_voice_host_t *host);
+
+bool orb_voice_host_refresh(orb_voice_host_t *);

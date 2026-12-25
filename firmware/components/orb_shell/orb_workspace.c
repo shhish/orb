@@ -1,7 +1,8 @@
-/* The round shell: one live surface and bounded PSRAM launch snapshots.
- * HIG §§1/2: content is plain black; only navigation and actions use glass.
- * Model copies live in PSRAM, not the scarce internal/DMA heap. */
+/* Round shell (HIG §§1/2): plain content, glass controls; model copies in PSRAM. */
 #include "orb_workspace.h"
+#include "orb_workspace_refresh.h"
+#include "orb_workspace_page.h"
+#include "orb_workspace_profile.h"
 #include "orb_shell_power.h"
 #include "orb_faces_host.h"
 #include "orb_delight_motion.h"
@@ -21,6 +22,7 @@
 #include "orb_nav.h"
 #include "orb_nav_compositor.h"
 #include "orb_nav_admission.h"
+#include "orb_screen_build.h"
 /* Stream F: bounded offline Time hooks; keep navigation ownership in shell. */
 #include "orb_time.h"
 #include "orb_time_view.h"
@@ -44,6 +46,7 @@
 #include "orb_fonts.h"
 #include "orb_model.h"
 #include "orb_ui.h"
+#include "orb_glass_cache.h"
 #include "orb_kit_shell_controls.h"
 #include "orb_kit.h"
 #include "orb_kit_pages.h"
@@ -89,15 +92,6 @@ bool orb_display_capture_snapshot(lv_obj_t *object, lv_draw_buf_t *destination);
 #define OPEN_FIXES ORB_OPEN_LATENCY_FIXES
 #endif
 
-typedef struct {
-    lv_image_dsc_t image;
-    orb_shell_snapshot_t status;
-    uint64_t revision;
-    orb_shell_surface_t surface;
-    uint32_t used;
-    bool valid, reduced_transparency, reduced_motion, contrast;
-} open_cache_t;
-
 enum {
     ACT_BACK = 100, ACT_PAGE_NEXT = 103, ACT_UNDO_CLEAR = 105, ACT_SESSION = 120, ACT_CARD = 160,
     ACT_OPTION = 200, ACT_REPLY = 212, ACT_CLEAR,
@@ -112,11 +106,11 @@ enum {
 };
 
 struct orb_workspace {
-    lv_obj_t *root, *page, *list;
+    lv_obj_t *root, *page, *list, *build_source;
     orb_shell_snapshot_t status;
     const orb_model_snapshot_t *model;
     const orb_home_snapshot_t *home;
-    workspace_snapshots_t snapshots;
+    workspace_snapshots_t snapshots, build_snapshots;
     orb_app_host_t *home_host, *home_bench;
     orb_app_host_t *faces_host;
     bool face_launch;
@@ -144,6 +138,8 @@ struct orb_workspace {
     orb_system_views_t *system_views;
     char session[ORB_MODEL_ID_MAX + 1], card[ORB_MODEL_CARD_ID_MAX + 1], notice[64];
     bool silent, held, shown, rebuilding, contrast, fixture, stack_scenes, home_fresh_entry;
+    bool values_pending, values_queued, state_transition;
+    uint32_t page_rebuilds, value_updates;
     bool render_pending, navigation_pending, launch_pending, text_notice_pending;
     bool flashlight;
     int flashlight_brightness;
@@ -159,10 +155,15 @@ struct orb_workspace {
     bool has_selection, selection_external;
     orb_shell_open_metrics_t open;
     uint32_t visited;
-    lv_timer_t *open_timer;
+    lv_timer_t *open_timer, *admit_timer, *home_prewarm_timer;
+    bool home_prewarming;
+    bool render_started, nav_building, nav_scaffold, nav_native_capture;
+    int render_scroll; unsigned render_phase;
+    unsigned nav_phase;
+    orb_neighbour_capture_t *nav_admission;
     lv_display_t *display;
     lv_obj_t *heading, *preview, *content;
-    open_cache_t cache[OPEN_CACHE_COUNT];
+    orb_neighbour_cache_t cache[OPEN_CACHE_COUNT];
     int capture, capture_next_y;
     bool opening, scaffolded, build_due, first_presented, render_retry;
     float open_position, open_velocity;
@@ -184,11 +185,14 @@ struct orb_workspace {
     lv_indev_t *nav_input;
     lv_obj_t *nav_overlay, *compass, *rotary_mark;
     orb_nav_compass_selection_t compass_selection;
+    orb_build_plan_t compass_build;
     orb_shell_surface_t nav_target, nav_saved, nav_source;
     orb_nav_transition_kind_t nav_kind;
     orb_nav_direction_t nav_direction;
     orb_nav_token_rect_t nav_token;
     uint64_t nav_revision;
+    uint32_t nav_surface_revision[ORB_SHELL_ONBOARDING + 1];
+    orb_neighbour_warm_t nav_warm;
     uint32_t nav_at;
     float nav_drag_origin, nav_last_drag;
     float nav_reverse_prefix;
@@ -199,7 +203,7 @@ struct orb_workspace {
     bool nav_routing, nav_speculative;
     unsigned nav_to;
     bool nav_live, nav_local_back, nav_fallback, nav_boundary;
-    bool nav_local_object;
+    bool nav_local_object, nav_target_touch;
     float nav_boundary_distance;
     int nav_fallback_x, nav_fallback_y;
     orb_nav_t nav_saved_state;
@@ -223,6 +227,18 @@ struct orb_workspace {
     bool nav_apps_preview[ORB_NAV_SNAPSHOT_SLOTS];
 };
 
+static uint64_t nav_surface_generation(const orb_workspace_t *w, orb_shell_surface_t surface)
+{
+    uint64_t key = orb_neighbour_content_revision_for_host(surface, w->model, w->home, &w->time, &w->status, w->faces_host);
+    return key ^ ((uint64_t)w->nav_surface_revision[surface] << 32) ^
+        (surface == ORB_SHELL_APPS || surface == ORB_SHELL_PLAY ? w->app_revision : 0) ^ w->contrast;
+}
+
+static bool nav_cache_valid(const orb_workspace_t *w, unsigned slot)
+{
+    return orb_nav_compositor_valid(w->compositor, slot, nav_surface_generation(w, w->nav_cached[slot]));
+}
+
 static orb_screen_instance_t *agents_screen(const orb_workspace_t *w)
 {
     return orb_agents_host_current(w->agents_host);
@@ -235,7 +251,7 @@ static orb_screen_instance_t *faces_screen(const orb_workspace_t *w)
 
 static orb_screen_instance_t *home_screen(const orb_workspace_t *w)
 {
-    return orb_app_host_current(w->home_host);
+    return orb_home_host_retained(w->home_host) ? NULL : orb_app_host_current(w->home_host);
 }
 
 static orb_screen_instance_t *time_screen(const orb_workspace_t *w)
@@ -250,32 +266,22 @@ static void workspace_time_save(orb_workspace_t *w)
     (void)orb_app_time_page_changed(time_screen(w));
 }
 
-static bool workspace_idle_route(orb_nav_id_t surface)
-{
-    return surface == ORB_SHELL_IDLE_SESSIONS || surface == ORB_SHELL_SESSIONS || surface == ORB_SHELL_DOT;
-}
-
 static bool workspace_idle_retained(const orb_workspace_t *w)
-{
-    /* Face is a canonical root: BOOT opens Apps rather than resurrecting a
-     * previous pager, even if compatibility route history still contains it. */
-    if (w->surface == ORB_SHELL_FACE || w->surface == ORB_SHELL_OFFLINE) return false;
-    if (workspace_idle_route(w->surface)) return true;
-    /* A nested session and temporary sheets still return to this exact pager.
-     * Release its generation only after that parent leaves navigation history. */
-    for (unsigned i = 0; i < w->nav.back_count; i++)
-        if (workspace_idle_route(w->nav.back[i].id)) return true;
-    return false;
-}
+{ return orb_workspace_idle_retained(w->surface, &w->nav); }
 
 static lv_obj_t *prose(orb_workspace_t *w, int y, int h);
-static void render(orb_workspace_t *w);
-static void render_now(orb_workspace_t *w);
+static void render_values(orb_workspace_t *w);
+static void render_async(void *ctx);
+static void values_async(void *ctx);
+static bool structure_busy(const orb_workspace_t *w);
 static void animate_page(orb_workspace_t *w);
 static void navigate(orb_workspace_t *w, orb_shell_surface_t surface, bool push);
 static bool settings_prepare(orb_workspace_t *w, orb_shell_surface_t surface, bool arrival);
 static void session_open_token(orb_workspace_t *w, const char *id, const orb_nav_token_t *source);
 static void open_tick(lv_timer_t *timer);
+static void admit_tick(lv_timer_t *timer);
+static void home_prewarm_stop(orb_workspace_t *w);
+static void home_prewarm_schedule(orb_workspace_t *w);
 static void open_refresh(lv_event_t *e);
 static void open_finish_settled(orb_workspace_t *w);
 static void nav_arrived(orb_workspace_t *w, bool fresh);
@@ -287,7 +293,8 @@ static bool nav_start(orb_workspace_t *w, orb_shell_surface_t destination,
                       orb_nav_transition_kind_t kind, orb_nav_direction_t direction,
                       bool backwards, const orb_nav_token_rect_t *token, bool interactive);
 static bool nav_capture(orb_workspace_t *w, orb_shell_surface_t surface, unsigned slot);
-static orb_workspace_t *workspace_create_preview(lv_obj_t *parent, const orb_workspace_t *source);
+static void nav_capture_stop(orb_workspace_t *w);
+#define nav_capture_content_changed(w) orb_neighbour_warm_content_changed(&(w)->nav_warm, nav_surface_generation((w), (w)->nav_warm.surface), (w)->nav_timer)
 static void nav_cancel(orb_workspace_t *w);
 static void nav_accept(orb_workspace_t *w);
 static void nav_build_live(orb_workspace_t *w);
@@ -301,7 +308,7 @@ static bool nav_destination_visible(const orb_workspace_t *w, lv_point_t point);
 static void stack_refresh(orb_workspace_t *w, orb_stack_refresh_t refresh);
 static void agents_focus_change(orb_workspace_t *w, int delta);
 static void clicked(orb_workspace_t *w, int act, lv_obj_t *target, const orb_launch_token_t *launch);
-static void agents_adapter(orb_workspace_t *w);
+static bool agents_adapter(orb_workspace_t *w);
 static bool agents_refresh(orb_workspace_t *w);
 static void voice_adapter(orb_workspace_t *w);
 static void notification_restore(void *context, lv_obj_t *area, const char *identity);
@@ -316,37 +323,24 @@ static bool stack_read(void *context, orb_stack_read_t *read)
         w->card, w->notice, w->page_index, w->surface);
     return true;
 }
-static unsigned stack_entries(const orb_workspace_t *w, orb_stack_entry_t *entries)
-{
-    orb_stack_read_t read; stack_read((void *)w, &read);
-    return orb_stack_screen_entries(&read, entries);
-}
 static unsigned stack_count(const orb_workspace_t *w)
 {
-    return stack_entries(w, NULL);
+    orb_stack_read_t read; stack_read((void *)w, &read);
+    return orb_stack_screen_entries(&read, NULL);
 }
 static orb_stack_entry_t stack_selected(const orb_workspace_t *w)
 {
-    orb_stack_entry_t entries[ORB_STACK_MAX];
-    unsigned count = stack_entries(w, entries);
-    return count && w->page_index < count ? entries[w->page_index] : (orb_stack_entry_t){0};
+    return orb_workspace_stack_selected(&(orb_stack_source_t){stack_read, (void *)w});
 }
 static uint32_t stack_signature(const orb_workspace_t *w)
 {
-    orb_stack_entry_t entries[ORB_STACK_MAX];
-    unsigned count = stack_entries(w, entries);
-    uint32_t hash = count;
-    for (unsigned i = 0; i < count; i++) hash = hash * 33u + entries[i].kind * 17u + entries[i].index;
-    return hash;
+    orb_stack_read_t read; stack_read((void *)w, &read);
+    return orb_stack_entries_signature(&read);
 }
 static void stack_restore_entry(orb_workspace_t *w, orb_stack_entry_t previous)
 {
-    orb_stack_entry_t entries[ORB_STACK_MAX];
-    unsigned count = stack_entries(w, entries);
-    for (unsigned i = 0; i < count; i++)
-        if (entries[i].kind == previous.kind && entries[i].index == previous.index) {
-            w->page_index = i; return;
-        }
+    orb_stack_read_t read; stack_read(w, &read);
+    w->page_index = orb_stack_restore_entry(&read, previous);
 }
 static lv_color_t accent(orb_workspace_t *w, orb_delight_color_t color)
 {
@@ -358,31 +352,14 @@ static lv_color_t design_accent(orb_workspace_t *w, orb_delight_color_t color)
     return orb_place_identity_accent(color, orb_system_surface_uses_system_chrome(w->surface), w->contrast);
 }
 
-static bool home_doorbell(const orb_card_t *card)
-{
-    return card && card->kind == ORB_CARD_ATTENTION && !strncmp(card->id, "home-doorbell-", 14);
-}
-
 static const orb_session_t *selected_session(orb_workspace_t *w)
-{
-    for (size_t i = 0; i < w->model->session_count; i++)
-        if (!strcmp(w->session, w->model->sessions[i].id)) return &w->model->sessions[i];
-    if (w->has_selection && !strcmp(w->session, w->selection.id)) return &w->selection;
-    return NULL;
-}
+{ return orb_workspace_find_session(w->model, w->session, w->has_selection ? &w->selection : NULL); }
 
 static const orb_card_t *selected_card(orb_workspace_t *w)
 {
-    if (w->surface == ORB_SHELL_STACK && !w->card[0]) {
-        unsigned count = stack_count(w);
-        if (count) w->page_index = LV_MIN(w->page_index, count - 1);
-        orb_stack_entry_t entry = stack_selected(w);
-        return entry.kind == ORB_STACK_CARD ? &w->model->cards[entry.index] : NULL;
-    }
-    for (size_t i = 0; i < w->model->card_count; i++)
-        if (!strcmp(w->card, w->model->cards[i].id)) return &w->model->cards[i];
-    return NULL;
+    return orb_workspace_find_card(w->model, w->card, &(orb_stack_source_t){w->surface == ORB_SHELL_STACK ? stack_read : NULL, w}, &w->page_index);
 }
+
 static bool ready(const orb_workspace_t *w) { return w->model->online && w->model->synced; }
 
 /* Focus changes only on navigation, never on a worker callback into LVGL.
@@ -393,9 +370,7 @@ static void voice_focus(orb_workspace_t *w)
     const orb_session_t *s = (w->surface == ORB_SHELL_SESSION || w->surface == ORB_SHELL_AGENTS) ? selected_session(w) : NULL;
     const orb_card_t *c = (w->surface == ORB_SHELL_CARD || w->surface == ORB_SHELL_STACK ||
                      w->surface == ORB_SHELL_NOTIFICATION_DETAIL) ? selected_card(w) : NULL;
-    orb_model_voice_focus(w->surface == ORB_SHELL_TIME ? "time" :
-                          s ? s->id : c && c->reply && c->session[0] ? c->session : "dot",
-                          c && c->reply && !c->answered ? c->id : NULL);
+    orb_workspace_voice_focus(w->surface, s, c);
 }
 
 static bool voice_project(void *context, orb_screen_id_t screen, orb_app_voice_model_t *model)
@@ -426,6 +401,10 @@ static bool voice_command(orb_workspace_t *w, orb_voice_action_t action)
 
 static void back(orb_workspace_t *w)
 {
+    if (w->nav_pending && !w->nav_back) {
+        orb_shell_surface_t source = w->nav_source;
+        nav_cancel(w); navigate(w, source, false); return;
+    }
     if (faces_screen(w) && orb_screen_back(faces_screen(w)) == ORB_BACK_CONSUMED) { nav_bind_rotary(w); return; }
     if (time_screen(w) && orb_screen_back(time_screen(w)) == ORB_BACK_CONSUMED) return;
     if (home_screen(w) && orb_screen_back(home_screen(w)) == ORB_BACK_CONSUMED) return;
@@ -455,7 +434,7 @@ static void change_page(orb_workspace_t *w, int delta)
         /* Design 1.1: only the retained centre pages; the comparison rings
          * stay fixed. A rim detent changes no fonts, layout or allocations. */
         (void)orb_app_agents_usage_change(agents_screen(w), w->page_index);
-        w->nav_revision++;
+        w->nav_revision++; w->nav_surface_revision[w->surface]++;
         return;
     }
     if (w->surface == ORB_SHELL_STACK) w->card[0] = '\0';
@@ -613,12 +592,12 @@ static void clicked(orb_workspace_t *w, int act, lv_obj_t *target, const orb_lau
     if (act == ACT_CONTROL_BRIGHTNESS || act == ACT_CONTROL_VOLUME) {
         w->control_volume = act == ACT_CONTROL_VOLUME;
         orb_nav_rotary_stop(&w->nav);
-        render(w); return;
+        render_values(w); return;
     }
     if (act == ACT_HOME_SCENE) {
         if (!orb_input_require_physical(w->root)) return;
         const orb_home_scene_t *scene = orb_control_home_scene(w->home, orb_system_home_hour(w->status.clock_time));
-        if (!scene || strcmp(scene->id, w->home_scene_id)) { render(w); return; }
+        if (!scene || strcmp(scene->id, w->home_scene_id)) { render_values(w); return; }
         if (orb_home_scene(scene->id)) orb_sound_play(ORB_SOUND_TAP);
         return;
     }
@@ -635,7 +614,7 @@ static void clicked(orb_workspace_t *w, int act, lv_obj_t *target, const orb_lau
          * A direct loop silently lost every write beyond those slots. */
         if (!room || !orb_home_room_off(room->id))
             snprintf(w->notice, sizeof(w->notice), "Try in Home");
-        render(w); return;
+        render_values(w); return;
     }
     if (act == ACT_STACK_SCENES) {
         w->stack_scenes = true;
@@ -722,49 +701,22 @@ static bool apps_command(void *context, orb_screen_instance_t *instance, const o
 
 static lv_obj_t *arrival_action(orb_workspace_t *w, const char *text, int act)
 {
-    lv_obj_t *obj = orb_kit_button_secondary_create(w->page, text);
-    lv_obj_update_layout(obj);
-    lv_obj_set_pos(obj, 233 - lv_obj_get_width(obj) / 2, 54 - lv_obj_get_height(obj) / 2);
-    lv_obj_set_user_data(obj, (void *)(intptr_t)act);
-    lv_obj_set_event_bubble(obj, true);
-    lv_obj_add_event_cb(obj, clicked_event, LV_EVENT_CLICKED, w);
-    return obj;
+    return orb_workspace_page_arrival(w->page, text, act, clicked_event, w);
 }
 
 /* Only Home card actions and the active-game fallback retain this composition.
  * Their original capsule and fitting differ from the standard kit button. */
 static lv_obj_t *button(orb_workspace_t *w, const char *caption, int act)
 {
-    lv_obj_t *obj = orb_kit_card_action_create(w->page);
-    lv_obj_set_user_data(obj, (void *)(intptr_t)act);
-    lv_obj_set_event_bubble(obj, true);
-    orb_feedback_press(obj, false);
-    lv_obj_add_event_cb(obj, clicked_event, LV_EVENT_CLICKED, w);
-    bool disabled = (act == ACT_OPTION || act == ACT_REPLY) && !ready(w);
-    bool primary = (act == ACT_REPLY || act == ACT_GAME_EXIT) && !disabled;
-    {
-        orb_shell_surface_t identity = w->surface;
-        if (act == ACT_REPLY && (w->surface == ORB_SHELL_CARD || w->surface == ORB_SHELL_STACK)) {
-            const orb_card_t *card = selected_card(w);
-            identity = ORB_SHELL_DOT;
-            if (card) for (unsigned i = 0; i < w->model->session_count; i++)
-                if (!strcmp(w->model->sessions[i].id, card->session))
-                    identity = w->model->sessions[i].agent == ORB_AGENT_DOT ? ORB_SHELL_DOT : ORB_SHELL_AGENTS;
-        }
-        orb_kit_card_action_finish(obj, caption, primary, disabled,
-            accent(w, orb_system_surface_accent(identity)),
-            w->navigation_pending && !w->nav_applying);
-    }
-    return obj;
+    return orb_workspace_page_action(w->page, caption, &(orb_workspace_action_t){
+        .model = w->model, .card = selected_card(w), .surface = w->surface, .action = act,
+        .reply = act == ACT_REPLY, .option = act == ACT_OPTION, .exit_game = act == ACT_GAME_EXIT,
+        .contrast = w->contrast, .pending = w->navigation_pending && !w->nav_applying}, clicked_event, w);
 }
 
 static void header(orb_workspace_t *w, const char *title)
 {
-    /* HIG §7: even the opening scaffold uses the shared rim identity. */
-    if (w->heading) lv_obj_delete(w->heading);
-    lv_color_t colour = w->surface == ORB_SHELL_AGENTS ? ORB_KIT_CLAUDE :
-        w->surface == ORB_SHELL_DOT ? ORB_KIT_DOT : ORB_KIT_SECONDARY;
-    w->heading = orb_kit_rim_title_create(w->page, title, colour);
+    w->heading = orb_workspace_page_header(w->page, w->heading, w->surface, title);
 }
 
 /* The projection reads the workspace's immutable, refcounted generations;
@@ -825,12 +777,15 @@ static bool face_command(void *context, orb_screen_instance_t *instance, const o
     return true;
 }
 
-static void face(orb_workspace_t *w)
+static bool face(orb_workspace_t *w)
 {
     if (!w->faces_host) w->faces_host = orb_faces_host_create(w->fixture, face_command, w);
-    (void)orb_faces_host_attach(w->faces_host, w->page);
+    orb_faces_snapshot_t snapshot;
+    (void)orb_workspace_face_snapshot(w, &snapshot);
+    if (!orb_faces_host_attach_seeded(w->faces_host, w->page, &snapshot)) return false;
     orb_app_faces_active(faces_screen(w), w->shown && w->display_active && !w->always_on && !w->face_down, false);
     face_snapshot(w);
+    return true;
 }
 
 static void scroll_position(lv_event_t *event)
@@ -855,47 +810,32 @@ static void workspace_chrome_clear(orb_workspace_t *w);
 static bool apps(orb_workspace_t *w)
 {
     workspace_chrome_clear(w);
-    return orb_apps_view_build(w->apps_view, w->page, w->opening, orb_apps_find("time") != NULL);
+    return orb_apps_view_build(w->apps_view, w->page, w->opening || (w->render_started && !w->nav_benchmark), orb_apps_find("time") != NULL);
 }
 
 /* Scroll prose inside a safe central chord; the primary action never becomes
  * a reading control. Complete text remains selectable by finger or the rim. */
 static lv_obj_t *prose(orb_workspace_t *w, int y, int h)
 {
-    lv_obj_t *area = orb_kit_detail_page(w->page, &(orb_kit_detail_page_config_t){
-        .top = y, .height = h, .system = orb_system_surface_uses_system_chrome(w->surface),
-        .arc = orb_system_surface_uses_system_chrome(w->surface) && w->surface != ORB_SHELL_STACK,
-    });
-    w->list = area; w->curved = false;
-    return area;
+    w->curved = false;
+    return w->list = orb_workspace_page_reader(w->page, w->surface, y, h);
 }
 
 #include "orb_voice_notifications.inc"
 #include "orb_workspace_agents.inc"
 
 static const orb_session_t *card_session(orb_workspace_t *w, const orb_card_t *c)
-{
-    for (size_t i = 0; i < w->model->session_count; i++)
-        if (!strcmp(c->session, w->model->sessions[i].id)) return &w->model->sessions[i];
-    return NULL;
-}
+{ return orb_workspace_find_session(w->model, c->session, NULL); }
 
 static void card_receipt(orb_workspace_t *w, const orb_notification_record_t *r)
 {
-    orb_home_receipt_copy_t copy = orb_home_event_receipt(r);
-    lv_obj_t *area = prose(w, 154, 236);
-    if (copy.delivered)
-        orb_feedback_check(orb_kit_receipt_mark(area), accent(w, ORB_DELIGHT_GREEN), false);
-    orb_kit_receipt_content(area, &(orb_kit_receipt_config_t){
-        .title = copy.title, .decision = copy.decision, .explanation = copy.explanation,
-        .answer = copy.answer, .secondary = SECONDARY,
-    });
+    orb_workspace_page_receipt(prose(w, 154, 236), r, accent(w, ORB_DELIGHT_GREEN));
 }
 
 static void card(orb_workspace_t *w)
 {
     const orb_card_t *c = selected_card(w);
-    if (!home_doorbell(c) && w->surface == ORB_SHELL_CARD) { agents_adapter(w); return; }
+    if (!orb_workspace_home_doorbell(c) && w->surface == ORB_SHELL_CARD) { agents_adapter(w); return; }
     bool ax = orb_fonts_content_size() == ORB_CONTENT_SIZE_AX3;
     bool stack = w->surface == ORB_SHELL_STACK;
     const char *kind = !c ? "Card" : c->kind == ORB_CARD_APPROVAL ? "Approval" :
@@ -906,7 +846,7 @@ static void card(orb_workspace_t *w)
         card_receipt(w, receipt);
         return;
     }
-    if (home_doorbell(c) && receipt && !receipt->doorbell_shown) {
+    if (orb_workspace_home_doorbell(c) && receipt && !receipt->doorbell_shown) {
         /* HIG §8: the visible Front Door card is the cue's visual pair. The
          * sound service drops muted/busy cues; rebuilds never replay them. */
         orb_notification_history_mark_doorbell_shown(w->notifications, receipt->id);
@@ -914,7 +854,7 @@ static void card(orb_workspace_t *w)
     }
     const orb_session_t *s = card_session(w, c);
     /* Home events retain their house identity without impersonating Dot. */
-    bool doorbell = home_doorbell(c);
+    bool doorbell = orb_workspace_home_doorbell(c);
     lv_color_t source_color = doorbell ? accent(w, ORB_DELIGHT_YELLOW) :
         s ? orb_place_agent_accent(s->agent, orb_system_surface_uses_system_chrome(w->surface), w->contrast) : accent(w, ORB_DELIGHT_INDIGO);
     orb_kit_page_label(w->page, doorbell ? ORB_ICON_HOUSE : s ? agents_icon(s->agent) : ORB_ICON_CHAT, ORB_TEXT_FOOTNOTE2, true,
@@ -922,12 +862,12 @@ static void card(orb_workspace_t *w)
     /* All agent cards were handled above; this is the Home event body. */
     {
         orb_kit_page_label(w->page, c->title, ORB_TEXT_HEADLINE, true, 233, 142, 336, 1, ORB_LABEL);
-        bool dismiss = home_doorbell(c) && c->options_count == 1 && !strcmp(c->options[0].id, "dismiss");
+        bool dismiss = orb_workspace_home_doorbell(c) && c->options_count == 1 && !strcmp(c->options[0].id, "dismiss");
         lv_obj_t *area = prose(w, ax ? 201 : 192, c->reply || dismiss ? (ax ? 142 : 152) : 215);
         const char *body = c->body;
         char doorbell_body[sizeof(c->body)];
         size_t length = strlen(body);
-        if (home_doorbell(c) && length >= 6 && body[length - 6] == ' ' && body[length - 3] == ':' &&
+        if (orb_workspace_home_doorbell(c) && length >= 6 && body[length - 6] == ' ' && body[length - 3] == ':' &&
             body[length - 5] >= '0' && body[length - 5] <= '2' &&
             body[length - 4] >= '0' && body[length - 4] <= '9' &&
             body[length - 2] >= '0' && body[length - 2] <= '5' &&
@@ -978,7 +918,7 @@ static bool voice_accept(void *context, const orb_intent_t *intent)
     } else if (action == ORB_APP_VOICE_TOUCH_RELEASE) {
         if (orb_voice_flow_held(w->voice_flow)) {
             orb_voice_flow_touch(w->voice_flow, false);
-            voice_command(w, ORB_VOICE_STOP); render(w);
+            voice_command(w, ORB_VOICE_STOP); render_values(w);
         }
     } else clicked(w, (int)action, NULL, NULL);
     return true;
@@ -989,11 +929,8 @@ static void voice_adapter(orb_workspace_t *w)
     if (!w->voice_host) w->voice_host = orb_voice_host_create(w->fixture,
         &(orb_voice_host_config_t){.context = w, .project = voice_project,
             .accept = voice_accept, .synthetic_refused = voice_synthetic_refused});
-    if (!orb_voice_host_attach(w->voice_host, w->page, ORB_SHELL_VOICE)) return;
-    orb_screen_instance_t *screen = orb_voice_host_current(w->voice_host);
-    w->list = orb_screen_page_viewport(screen); w->heading = orb_screen_page_title(screen);
-    if (w->heading) lv_obj_set_parent(w->heading, w->page);
-    w->restore_place = orb_app_voice_restore_scroll(screen, &w->restore_scroll);
+    if (!orb_voice_host_attach(w->voice_host, w->page, ORB_SHELL_VOICE)) { orb_build_defer(); return; }
+    w->restore_place = orb_workspace_voice_bind(w->voice_host, w->page, &w->list, &w->heading, &w->restore_scroll);
     if (w->model->voice.phase == ORB_VOICE_CONFIRMING) delight_wake(w);
 }
 
@@ -1011,7 +948,7 @@ static bool play_command(void *context, orb_screen_instance_t *instance, const o
         intent->value.command.target != ORB_APP_PLAY_SCREEN_ID ||
         intent->value.command.action != ORB_APP_PLAY_LAUNCH ||
         (unsigned)intent->value.command.value >= ORB_GAME_COUNT) return false;
-    if (!orb_shell_app_request(orb_game_id(intent->value.command.value)))
+    if (!orb_home_host_request_app(w->home_host, orb_game_id(intent->value.command.value)))
         snprintf(w->notice, sizeof(w->notice), "Launch pending");
     render(w);
     return true;
@@ -1042,7 +979,7 @@ static void play_select(orb_workspace_t *w, int delta)
     play_sync_selection(w);
 }
 
-static void play(orb_workspace_t *w)
+static bool play(orb_workspace_t *w)
 {
     /* Stream F: Time is a utility destination, not a game placeholder. */
     if (w->time_open) {
@@ -1050,31 +987,29 @@ static void play(orb_workspace_t *w)
          * and PWR already provide exits; avoid a second toolbar on the dial. */
         if (w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
         if (!w->time_host) w->time_host = orb_time_host_create(w->fixture);
-        (void)orb_time_host_attach(w->time_host, w->page, &(orb_app_time_model_t){.contrast = w->contrast,
+        return orb_time_host_attach(w->time_host, w->page, &(orb_app_time_model_t){.contrast = w->contrast,
             .system_input = w->compositor != NULL}, w->time.alarm_ringing, w->time.reminder_due);
-        return;
     }
-    /* Retire the staged-open receipt before showing the frame's miniature. */
     if (w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
-    /* HIG §§1/7: Play is the horizontal miniature picker, with BOOT as Back. */
     orb_shell_app_state_t state; orb_shell_apps_snapshot(&state);
     if (!orb_apps_count()) {
         orb_kit_page_label(w->page, "Play", ORB_TEXT_HEADLINE, true, 233, 38, 280, 1, ORB_LABEL);
         orb_kit_page_label(w->page, "No games installed", ORB_TEXT_HEADLINE, true, 233, 260, 346, 2, ORB_LABEL);
-        return;
+        return true;
     }
     if (state.active[0]) {
         const orb_app_manifest_t *app = orb_apps_find(state.active);
         orb_kit_page_label(w->page, app ? app->name : "Game", ORB_TEXT_TITLE3, true, 233, 175, 340, 2, ORB_LABEL);
         orb_kit_page_label(w->page, "Hold PWR to exit", ORB_TEXT_BODY, false, 233, 272, 340, 2, SECONDARY);
         button(w, "Close", ACT_GAME_EXIT);
-        return;
+        return true;
     }
     if (!w->play_host) w->play_host = orb_play_host_create(w->fixture, w, play_command);
-    (void)orb_play_host_attach(w->play_host, w->page, w->compositor != NULL, play_input_allowed, w);
+    if (!orb_play_host_attach(w->play_host, w->page, w->compositor != NULL, play_input_allowed, w)) return false;
     if (state.pending || state.error)
         orb_kit_page_label(w->page, state.pending ? "Opening…" : "Couldn't open. Try again.",
               ORB_TEXT_FOOTNOTE2, false, 233, 38, 280, 1, SECONDARY);
+    return true;
 }
 
 static bool system_event(void *context, orb_system_view_event_t event)
@@ -1085,7 +1020,7 @@ static bool system_event(void *context, orb_system_view_event_t event)
     case ORB_SYSTEM_VIEW_PHYSICAL: return lv_indev_active() && orb_input_require_physical(w->root);
     case ORB_SYSTEM_VIEW_DONE: navigate(w, ORB_SHELL_FACE, false); break;
     case ORB_SYSTEM_VIEW_CHECK: if (w->action) w->action(ORB_SHELL_ACTION_CHECK_UPDATE, w->ctx); break;
-    case ORB_SYSTEM_VIEW_CHANGED: render(w); break;
+    case ORB_SYSTEM_VIEW_CHANGED: render_values(w); break;
     }
     return true;
 }
@@ -1096,14 +1031,15 @@ static orb_system_views_t *system_host(orb_workspace_t *w)
     return w->system_views;
 }
 
-static void system_view(orb_workspace_t *w)
+static bool system_view(orb_workspace_t *w)
 {
     if (w->surface == ORB_SHELL_ONBOARDING) workspace_chrome_clear(w);
     else if (w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
-    if (!orb_system_views_attach(system_host(w), w->page, w->surface, &w->status)) return;
+    if (!orb_system_views_attach(system_host(w), w->page, w->surface, &w->status)) return false;
     orb_screen_instance_t *instance = orb_system_views_current(w->system_views, w->surface);
     w->heading = orb_screen_page_title(instance); w->list = orb_screen_page_viewport(instance);
     w->curved = w->surface == ORB_SHELL_ONBOARDING;
+    return true;
 }
 
 static void settings_changed(void *context)
@@ -1120,7 +1056,7 @@ static bool settings_sound_action(orb_workspace_t *w, const orb_intent_t *intent
         (unsigned)intent->value.command.value < ORB_SOUND_CUE_COUNT) {
         snprintf(w->notice, sizeof(w->notice), "%s", orb_sound_preview(intent->value.command.value) ?
             "Previewing" : "Silent or unavailable");
-        render(w); return true;
+        render_values(w); return true;
     }
     if (intent->kind != ORB_INTENT_SETTING_SET) return false;
     uint32_t key = intent->value.setting.key;
@@ -1141,7 +1077,7 @@ static bool settings_sound_action(orb_workspace_t *w, const orb_intent_t *intent
     if (intent->origin == ORB_INPUT_CROWN) {
         unsigned *hour = key == ORB_SETTING_SOUND_QUIET_START ? &prefs.quiet_start : &prefs.quiet_end;
         unsigned value = (unsigned)LV_CLAMP(0, intent->value.setting.value, 23);
-        if (*hour != value) { *hour = value; orb_sound_set_preferences(&prefs); render(w); }
+        if (*hour != value) { *hour = value; orb_sound_set_preferences(&prefs); render_values(w); }
         return true;
     }
     w->notice[0] = '\0';
@@ -1149,7 +1085,7 @@ static bool settings_sound_action(orb_workspace_t *w, const orb_intent_t *intent
     else if (key == ORB_SETTING_SOUND_QUIET_START) prefs.quiet_start = intent->value.setting.value;
     else prefs.quiet_end = intent->value.setting.value;
     if (!orb_sound_set_preferences(&prefs)) snprintf(w->notice, sizeof(w->notice), "Not saved");
-    w->navigation_pending = true; render(w); return true;
+    render_values(w); return true;
 }
 
 static bool settings_accept(void *context, const orb_intent_t *intent)
@@ -1178,7 +1114,7 @@ static bool settings_accept(void *context, const orb_intent_t *intent)
         } else if (key == ORB_SETTING_DISPLAY_QUIET) {
             if (w->ctx) orb_shell_set_quiet(w->ctx, !orb_shell_quiet(w->ctx));
         } else return false;
-        render(w); return true;
+        render_values(w); return true;
     }
     if (w->surface == ORB_SHELL_BATTERY && intent->kind == ORB_INTENT_SETTING_SET &&
         intent->value.setting.key == ORB_SETTINGS_KEY_DESK_LIMIT) {
@@ -1237,23 +1173,17 @@ static bool settings_accept(void *context, const orb_intent_t *intent)
     } else return false;
     if (!orb_model_prefs_request(&patch)) snprintf(w->notice, sizeof(w->notice), "Could not save. Try again.");
     orb_workspace_poll(w);
-    render(w);
+    render_values(w);
     return true;
-}
-
-static bool settings_surface(orb_shell_surface_t surface)
-{
-    return surface == ORB_SHELL_SETTINGS || surface == ORB_SHELL_ABOUT || surface == ORB_SHELL_ACCESSIBILITY ||
-        surface == ORB_SHELL_UNITS || surface == ORB_SHELL_TEMPERATURE || surface == ORB_SHELL_SESSION_SETTINGS ||
-        surface == ORB_SHELL_BATTERY || surface == ORB_SHELL_DISPLAY || surface == ORB_SHELL_SOUND || surface == ORB_SHELL_WEATHER;
 }
 
 static bool settings_prepare(orb_workspace_t *w, orb_shell_surface_t surface, bool arrival)
 {
     if (!orb_settings_host_can_depart(w->settings)) return false;
-    if (!settings_surface(surface)) return true;
+    if (!orb_settings_host_surface(surface)) return true;
     bool created = !w->settings;
     if (created) w->settings = orb_settings_host_create(w->fixture, settings_changed, settings_accept, w);
+    orb_settings_host_budgeted(w->settings, !w->fixture && !w->nav_benchmark);
     bool prepared = surface == ORB_SHELL_ABOUT ?
         orb_settings_host_stage_about(w->settings, w->root, &w->status, orb_system_connection_summary(&w->status, w->model->online, w->model->synced), ready(w)) :
         surface == ORB_SHELL_SETTINGS ? orb_settings_host_stage_root(w->settings, w->root, &w->status, w->silent) :
@@ -1278,85 +1208,31 @@ static lv_obj_t *workspace_level(const orb_workspace_t *w)
 
 static void settings_adapter(orb_workspace_t *w)
 {
-    if (w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
-    orb_screen_visibility(orb_settings_host_current(w->settings), ORB_VISIBILITY_ACTIVE);
-    w->list = orb_settings_host_list(w->settings);
-    w->heading = orb_settings_host_title(w->settings);
+    orb_workspace_settings_bind(w->settings, &w->heading, &w->list, scroll_position, w);
     w->curved = w->list != NULL;
-    if (w->list) {
-        lv_obj_add_event_cb(w->list, scroll_position, LV_EVENT_SCROLL, w);
-        orb_kit_list_refresh(w->list);
-    }
 }
 
-static int64_t open_now(void)
+static bool cache_matches(orb_workspace_t *w, orb_neighbour_cache_t *c)
 {
-#ifdef ESP_PLATFORM
-    return esp_timer_get_time();
-#else
-    return (int64_t)lv_tick_get() * 1000;
-#endif
-}
-
-static bool cacheable(orb_shell_surface_t surface)
-{
-    /* No approval, recording, answer receipt or other consequential surface is
-     * ever replaced by a frozen image, even for the first navigation frame. */
-    return surface == ORB_SHELL_APPS ||
-           surface == ORB_SHELL_AGENTS || surface == ORB_SHELL_DOT || surface == ORB_SHELL_PLAY;
-}
-
-static bool cache_matches(orb_workspace_t *w, open_cache_t *c)
-{
-    bool static_content = w->surface == ORB_SHELL_APPS || w->surface == ORB_SHELL_PLAY;
-    return !w->time_open && c->valid && c->surface == w->surface &&
-           (static_content || (c->revision == w->model->revision &&
-            !memcmp(&c->status, &w->status, sizeof(w->status)))) &&
-           c->reduced_transparency == orb_ui_reduce_transparency() &&
-           c->reduced_motion == orb_ui_reduce_motion() && c->contrast == w->contrast;
+    return !w->time_open && orb_neighbour_cache_matches(c, w->surface, w->model->revision, &w->status, w->contrast);
 }
 
 static void cache_clear(orb_workspace_t *w)
 {
     if (w->preview) { lv_obj_delete(w->preview); w->preview = NULL; }
     w->capture = -1;
-    for (unsigned i = 0; i < OPEN_CACHE_COUNT; i++) {
-        lv_image_cache_drop(&w->cache[i].image);
-        orb_workspace_payload_free((void *)w->cache[i].image.data);
-        memset(&w->cache[i], 0, sizeof(w->cache[i]));
-    }
+    orb_neighbour_cache_clear(w->cache, OPEN_CACHE_COUNT);
 }
 
 static void cache_prepare(orb_workspace_t *w)
 {
     /* orb_nav owns the only three screen planes. Do not retain a second cache. */
     if (w->compositor) return;
-    if (!OPEN_FIXES || w->time_open || !cacheable(w->surface) || w->capture >= 0 || !w->shown) return;
-    int slot = -1;
-    for (unsigned i = 0; i < OPEN_CACHE_COUNT; i++) {
-        if (cache_matches(w, &w->cache[i])) return;
-        if (slot < 0 || !w->cache[i].image.data ||
-            (w->cache[slot].image.data && w->cache[i].used < w->cache[slot].used)) slot = i;
-    }
-    open_cache_t *c = &w->cache[slot];
-    lv_image_cache_drop(&c->image);
-    /* Exactly two RGB565 planes, 868,624 payload bytes. Never retain hidden
-     * LVGL trees or a third full-screen scratch plane (architecture §transitions). */
-    if (!c->image.data) c->image.data = orb_workspace_payload_alloc(OPEN_PIXELS);
-    if (!c->image.data) return; /* Skeleton/live rendering remains available. */
-    c->image.header = (lv_image_header_t){.magic = LV_IMAGE_HEADER_MAGIC,
-        .cf = LV_COLOR_FORMAT_RGB565, .w = 466, .h = 466, .stride = 932};
-    c->image.data_size = OPEN_PIXELS;
-    c->valid = false;
-    c->surface = w->surface;
-    c->status = w->status;
-    c->revision = w->model->revision;
-    c->used = w->open.sequence;
-    c->contrast = w->contrast;
-    c->reduced_motion = orb_ui_reduce_motion();
-    c->reduced_transparency = orb_ui_reduce_transparency();
-    w->capture = slot;
-    w->capture_next_y = 0;
+    if (!OPEN_FIXES || w->time_open || !orb_neighbour_cacheable(w->surface) || w->capture >= 0 || !w->shown) return;
+    int slot = orb_neighbour_cache_prepare(w->cache, OPEN_CACHE_COUNT, w->surface,
+        w->model->revision, &w->status, w->contrast, w->open.sequence);
+    if (slot < 0) return;
+    w->capture = slot; w->capture_next_y = 0;
     /* Capture a complete settled refresh through existing internal bands.
      * No second raster pass, no full-screen PSRAM render target. */
     lv_obj_invalidate(w->root);
@@ -1373,24 +1249,23 @@ static void page_pointers_clear(orb_workspace_t *w)
     w->nav_scroll_observed = false;
 }
 
+static bool workspace_page_dispose(orb_workspace_t *w, lv_obj_t *page)
+{
+    return orb_workspace_page_dispose(&(orb_workspace_page_hosts_t){.parking = w->root, .surface = w->surface,
+        .home = w->home_host, .faces = w->faces_host,
+        .apps = {w->time_host, w->play_host, w->charging_host, w->control_host, w->stack_host},
+        .settings = w->settings, .catalogue = w->apps_view, .notifications = w->notifications_host,
+        .system = w->system_views, .agents = w->agents_host, .voice = w->voice_host}, page);
+}
+
 static bool workspace_page_delete(orb_workspace_t *w)
 {
     workspace_time_save(w);
-    if (!orb_settings_host_detach_page(w->settings, w->page)) return false;
-    orb_app_host_detach_page(w->home_host, w->page);
-    orb_app_host_detach_page(w->time_host, w->page);
-    orb_app_host_detach_page(w->play_host, w->page);
-    orb_app_host_detach_page(w->charging_host, w->page);
-    orb_app_host_detach_page(w->control_host, w->page);
-    orb_app_host_detach_page(w->stack_host, w->page);
-    orb_apps_view_detach(w->apps_view, w->page);
-    orb_notifications_host_detach(w->notifications_host, w->page);
-    orb_system_views_detach(w->system_views, w->page);
-    if (!orb_agents_host_detach_page(w->agents_host, w->page)) return false;
-    if (!orb_voice_host_detach_page(w->voice_host, w->page)) return false;
-    (void)orb_app_faces_retain(faces_screen(w), w->root);
-    orb_app_host_detach_page(w->faces_host, w->page);
-    if (w->page) lv_obj_delete(w->page);
+    if (w->build_source) {
+        if (!workspace_page_dispose(w, w->build_source)) return false;
+        w->build_source = NULL;
+    }
+    if (!workspace_page_dispose(w, w->page)) return false;
     page_pointers_clear(w);
     return true;
 }
@@ -1412,15 +1287,24 @@ static void open_refresh(lv_event_t *e)
         w->brightness_pending = false;
         if (w->action) w->action(ORB_SHELL_ACTION_BRIGHTNESS, w->ctx);
     }
-    if (lv_event_get_code(e) == LV_EVENT_REFR_READY) orb_settings_host_flush_settings(w->settings, w->ctx);
+    if (lv_event_get_code(e) == LV_EVENT_REFR_READY) { orb_settings_host_flush_settings(w->settings, w->ctx); home_prewarm_schedule(w); }
     if (!w->shown || !w->display_active) return;
+    if (lv_event_get_code(e) == LV_EVENT_RENDER_START && w->nav_native_capture) {
+        orb_neighbour_native_pose(w->page, w->nav_live_x, w->nav_live_y); return;
+    }
     if (lv_event_get_code(e) == LV_EVENT_RENDER_BAND && (w->nav_presenting || w->nav_open_preview)) {
         lv_display_render_band_t *band = lv_event_get_param(e);
         const lv_area_t *area = band->area;
         lv_draw_buf_t *buf = band->draw_buf;
-        if (buf && !band->handled) band->handled = orb_nav_compositor_render_band(w->compositor, area->x1, area->y1,
+        if (w->nav_native_capture) return; /* Live frame must render before retention. */
+        if (buf && !band->handled) band->handled = orb_home_host_render_band(w->compositor, w->nav_to, w->nav_presenting && w->nav_target == ORB_SHELL_HOME && orb_ui_reduce_motion(), area->x1, area->y1,
             lv_area_get_width(area), lv_area_get_height(area), buf->data,
             buf->header.stride, buf->header.cf == LV_COLOR_FORMAT_RGB565_SWAPPED);
+        return;
+    }
+    if (lv_event_get_code(e) == LV_EVENT_FLUSH_START && w->nav_native_capture) {
+        if (!orb_neighbour_native_band(w->compositor, w->nav_to, lv_event_get_param(e),
+            lv_display_get_buf_active(w->display))) w->nav_phase = 5;
         return;
     }
     if (lv_event_get_code(e) == LV_EVENT_FLUSH_START && w->nav_settle_capture) {
@@ -1434,32 +1318,25 @@ static void open_refresh(lv_event_t *e)
         }
         return;
     }
+    if (orb_workspace_page_holds_band(e, w->build_source)) return;
     if (lv_event_get_code(e) == LV_EVENT_FLUSH_START && w->nav_presenting) return;
+    if (lv_event_get_code(e) == LV_EVENT_FLUSH_START && !w->nav_pending &&
+        w->nav_cached[0] == w->surface) {
+        orb_neighbour_retain_band(w->compositor, w->display, lv_event_get_param(e), nav_surface_generation(w, w->surface), w->surface == ORB_SHELL_STACK);
+    }
     if (lv_event_get_code(e) == LV_EVENT_FLUSH_START && w->capture >= 0) {
         const lv_area_t *area = lv_event_get_param(e);
-        if (area->y1 != w->capture_next_y || area->y2 >= 466 ||
-            area->x1 < 0 || area->x2 >= 466) {
-            w->capture = -1; return;
-        }
-        w->capture_next_y = area->y2 + 1;
-        lv_draw_buf_t *buf = lv_display_get_buf_active(w->display);
-        if (!buf || (buf->header.cf != LV_COLOR_FORMAT_RGB565 &&
-                     buf->header.cf != LV_COLOR_FORMAT_RGB565_SWAPPED)) {
-            w->capture = -1; return;
-        }
-        uint8_t *dst = (uint8_t *)w->cache[w->capture].image.data;
-        const uint8_t *src = buf->data;
-        size_t width = lv_area_get_width(area);
-        for (int y = area->y1; y <= area->y2; y++) {
-            uint8_t *row = dst + ((size_t)y * 466 + area->x1) * 2;
-            if (buf->header.cf == LV_COLOR_FORMAT_RGB565) memcpy(row, src, width * 2);
-            else for (size_t x = 0; x < width; x++) {
-                row[x * 2] = src[x * 2 + 1]; row[x * 2 + 1] = src[x * 2];
-            }
-            src += buf->header.stride;
-        }
+        if (!orb_neighbour_copy_band((void *)w->cache[w->capture].image.data,
+            &w->capture_next_y, area, lv_display_get_buf_active(w->display))) w->capture = -1;
     } else if (lv_event_get_code(e) == LV_EVENT_REFR_READY) {
         if (w->nav_presenting) w->nav_first_presented = true;
+        if (w->nav_presenting && w->nav_pending && (w->nav_target == ORB_SHELL_HOME || w->nav_target == ORB_SHELL_STACK)) lv_timer_resume(w->admit_timer);
+        if (w->nav_native_capture) {
+            w->nav_native_capture = false;
+            w->nav_admission = orb_neighbour_native_end(w->page, w->nav_overlay, w->compositor,
+                w->nav_to, nav_surface_generation(w, w->nav_target), w->nav_phase == 5, w->surface == ORB_SHELL_HOME || w->surface == ORB_SHELL_STACK);
+            w->nav_phase = w->nav_admission ? 2 : 5;
+        }
         if (w->nav_settle_capture) {
             w->nav_settle_capture = false;
             if (!w->nav_settle_failed && orb_nav_compositor_capture_end(w->compositor, 0)) {
@@ -1473,22 +1350,16 @@ static void open_refresh(lv_event_t *e)
             open_finish_settled(w);
         }
         if (w->capture >= 0) {
-            open_cache_t *c = &w->cache[w->capture];
+            orb_neighbour_cache_t *c = &w->cache[w->capture];
             if (w->heading && !orb_system_surface_uses_system_chrome(w->surface)) {
-                lv_area_t area; lv_obj_get_coords(w->heading, &area);
-                area.x1 = LV_MAX(0, area.x1); area.y1 = LV_MAX(0, area.y1);
-                area.x2 = LV_MIN(465, area.x2); area.y2 = LV_MIN(465, area.y2);
-                for (int y = area.y1; y <= area.y2; y++)
-                    memset((uint8_t *)c->image.data + (y * 466 + area.x1) * 2, 0,
-                           (area.x2 - area.x1 + 1) * 2);
+                orb_neighbour_clear_heading((void *)c->image.data, w->heading);
             }
             c->valid = w->capture_next_y == 466;
             w->capture = -1;
         }
         if (w->opening && w->scaffolded) {
-            w->first_presented = true;
-            w->build_due = true;
-            lv_timer_resume(w->open_timer);
+            w->first_presented = w->build_due = true;
+            lv_timer_resume(w->admit_timer);
         }
     }
 }
@@ -1497,27 +1368,37 @@ static void open_refresh(lv_event_t *e)
  * the canonical page into an empty destination. Commit transfers saved context. */
 static bool workspace_page_replace(orb_workspace_t *w)
 {
-    if (!settings_surface(w->surface)) orb_settings_host_cancel_staged(w->settings);
-    lv_obj_t *page = orb_place_layer_create(w->root);
-    lv_obj_set_size(page, 466, 466);
-    lv_obj_set_style_bg_color(page, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(page, LV_OPA_COVER, 0);
-    lv_obj_set_hidden(page, true);
-    if (settings_surface(w->surface) && !orb_settings_host_commit_staged(w->settings, page)) {
+    ORB_ADMISSION_UNIT(w->open.surface, "page.replace");
+    if (!orb_settings_host_surface(w->surface)) orb_settings_host_cancel_staged(w->settings);
+    if (orb_settings_host_surface(w->surface) && !orb_settings_host_resume_staged(w->settings)) {
+        w->render_retry = true; lv_timer_resume(w->admit_timer); return false;
+    }
+    lv_obj_t *page = orb_workspace_page_candidate(w->root);
+    if (orb_settings_host_surface(w->surface) && !orb_settings_host_commit_staged(w->settings, page)) {
         orb_settings_host_cancel_staged(w->settings);
         lv_obj_delete(page);
         return false;
     }
-    if (!workspace_page_delete(w)) { lv_obj_delete(page); return false; }
-    w->page = page;
-    lv_obj_set_hidden(page, false);
+    if (orb_build_active() && w->page && !w->nav_building &&
+        orb_workspace_page_sliced(w->surface, w->nav_building || w->nav_applying)) {
+        if (!w->build_source) w->build_source = w->page;
+        else if (!workspace_page_dispose(w, w->page)) { lv_obj_delete(page); return false; }
+        page_pointers_clear(w);
+    } else if (!workspace_page_delete(w)) { lv_obj_delete(page); return false; }
+    /* Settings finishes staging before replacing its page. Arrivals during
+     * that construction must still refresh the committed candidate. */
+    if (!orb_settings_host_surface(w->surface)) w->values_pending = false;
+    w->page = page; w->page_rebuilds++;
+    lv_refr_profile_tag(page, "shell", w->surface);
+    lv_refr_profile_page(w->root, w->surface, __func__, __LINE__);
+    lv_obj_set_hidden(page, orb_build_active() && !w->nav_building && orb_workspace_page_sliced(w->surface, false));
     return true;
 }
 
 static void open_scaffold(orb_workspace_t *w)
 {
     if (!workspace_page_replace(w)) return;
-    if (settings_surface(w->surface))
+    if (orb_settings_host_surface(w->surface))
         orb_screen_visibility(orb_settings_host_current(w->settings), ORB_VISIBILITY_COVERED);
     w->capture = -1;
     if (w->surface != ORB_SHELL_FACE && w->surface != ORB_SHELL_OFFLINE) {
@@ -1535,8 +1416,7 @@ static void open_scaffold(orb_workspace_t *w)
     /* HIG §§1/6/7: a destination heading and Back respond before any list,
      * font read, row cache or service result. No invented loading progress. */
     if (w->surface == ORB_SHELL_FACE || w->surface == ORB_SHELL_OFFLINE) {
-        /* Home has no list/source preparation. Its existing handful of labels
-         * is the cheap first frame, including the always-visible Apps control. */
+        /* Face's few labels and Apps control supply the cheap scaffold. */
         face(w);
         w->heading = orb_app_faces_root(faces_screen(w));
     } else if (w->time_open) {
@@ -1552,46 +1432,18 @@ static void open_scaffold(orb_workspace_t *w)
     lv_obj_invalidate(w->root);
     animate_page(w);
     if (w->surface == ORB_SHELL_APPS && w->nav_apps_warm && w->compositor && !orb_ui_reduce_motion() && !w->reverse_launch) {
-        for (unsigned slot = 0; slot < ORB_NAV_SNAPSHOT_SLOTS; slot++) {
-            if (w->nav_cached[slot] != ORB_SHELL_APPS || w->nav_apps_preview[slot] ||
-                !orb_nav_compositor_valid(w->compositor, slot, w->nav_revision)) continue;
-            /* Reuse the retained arrival plane while the Apps tree builds.
-             * Reverse and Reduce Motion keep their established final poses. */
-            if (orb_nav_compositor_begin(w->compositor, ORB_NAV_TRANSITION_BOUNDARY,
-                slot, slot, ORB_NAV_DIRECTION_LEFT, NULL, false, false)) {
-                w->nav_open_preview = true;
-                orb_display_set_snapshot_transition(true);
-            }
-            break;
-        }
+        w->nav_open_preview = orb_workspace_apps_preview(w->compositor, w->nav_cached,
+            w->nav_apps_preview, nav_surface_generation(w, ORB_SHELL_APPS), true);
+        if (w->nav_open_preview) orb_display_set_snapshot_transition(true);
     }
 }
 
 static void open_finish_settled(orb_workspace_t *w)
 {
-    if (w->compositor && !orb_ui_reduce_motion() &&
-        orb_nav_compositor_valid(w->compositor, 0, w->nav_revision)) {
-        orb_nav_back_entry_t previous;
-        if (orb_nav_back_peek(&w->nav, &previous) && previous.id != w->surface) {
-            for (unsigned slot = 1; slot < ORB_NAV_SNAPSHOT_SLOTS; slot++) {
-                if (w->nav_cached[slot] != previous.id ||
-                    !orb_nav_compositor_valid(w->compositor, slot, w->nav_revision)) continue;
-                orb_nav_token_rect_t token = {previous.token.x, previous.token.y,
-                    previous.token.width, previous.token.height};
-                /* Settle prepares the retained return's dim/scale in the
-                 * existing spare plane. Back admission then only reads it;
-                 * its first response never pays a full PSRAM preparation. */
-                if (orb_nav_compositor_begin(w->compositor,
-                    previous.iris ? ORB_NAV_TRANSITION_IRIS : ORB_NAV_TRANSITION_BACK,
-                    0, slot, ORB_NAV_DIRECTION_RIGHT, &token, previous.iris, false)) {
-                    unsigned spare = 1;
-                    while (spare == slot) spare++;
-                    w->nav_apps_preview[spare] = false;
-                    orb_nav_compositor_cancel(w->compositor);
-                }
-                break;
-            }
-        }
+    if (w->compositor && !orb_ui_reduce_motion() && nav_cache_valid(w, 0)) {
+        bool valid[ORB_NAV_SNAPSHOT_SLOTS];
+        for (unsigned slot = 0; slot < ORB_NAV_SNAPSHOT_SLOTS; slot++) valid[slot] = nav_cache_valid(w, slot);
+        orb_neighbour_prepare_back(w->compositor, &w->nav, w->surface, w->nav_cached, valid, w->nav_apps_preview);
     }
     nav_arrived(w, !w->reverse_launch && !w->restore_place);
     cache_prepare(w);
@@ -1614,7 +1466,8 @@ static void open_settled(orb_workspace_t *w)
     bool apps_arrival = w->surface == ORB_SHELL_APPS &&
         orb_apps_arrival_prepare(orb_apps_view_current(w->apps_view), !w->reverse_launch && !w->restore_place && !restored_apps);
     lv_obj_invalidate(w->page);
-    if (w->compositor && orb_nav_compositor_capture_begin(w->compositor, 0, w->nav_revision)) {
+    orb_workspace_page_preserve_source(w->compositor, w->surface, w->nav_cached, w->nav_apps_preview, nav_cache_valid(w, 0));
+    if (w->compositor && orb_nav_compositor_capture_begin(w->compositor, 0, nav_surface_generation(w, w->surface))) {
         /* This is the normal final settled redraw, not another off-screen
          * rasterization. Retain its internal bands before declaring the open
          * settled, so the next Back never races an idle source capture. */
@@ -1629,10 +1482,6 @@ static void open_tick(lv_timer_t *timer)
 {
     orb_workspace_t *w = lv_timer_get_user_data(timer);
     if (!w->shown || !w->display_active) { lv_timer_pause(timer); return; }
-    if (w->render_retry) {
-        w->render_retry = false;
-        render_now(w);
-    }
     if (!w->page) { lv_timer_pause(timer); return; }
     uint32_t elapsed = (uint32_t)((open_now() - w->open.input_us) / 1000);
     if (w->open.active) {
@@ -1641,65 +1490,127 @@ static void open_tick(lv_timer_t *timer)
             lv_obj_set_style_transform_scale(w->content, 256, 0);
             lv_obj_set_style_opa(w->content, LV_MIN(255, elapsed * 255 / 150), 0);
         } else if (w->launch_pending && w->content) {
-            /* HIG §6: .5s, zero bounce, 240Hz substeps. Retargeting navigation
-             * keeps velocity; elapsed time rather than frame count drives it. */
-            float remaining = (LV_MIN(elapsed, 500) - w->open_elapsed) / 1000.f;
-            const float omega = 2.f * (float)M_PI / .5f;
-            while (remaining > 0) {
-                float dt = LV_MIN(remaining, 1.f / 240.f);
-                w->open_velocity += (omega * omega * (256.f - w->open_position) -
-                                    2.f * omega * w->open_velocity) * dt;
-                w->open_position += w->open_velocity * dt;
-                remaining -= dt;
-            }
-            w->open_elapsed = LV_MIN(elapsed, 500);
-            lv_obj_set_style_transform_scale(w->content, elapsed >= 500 ? 256 : (int)w->open_position, 0);
+            lv_obj_set_style_transform_scale(w->content,
+                orb_neighbour_open_scale(elapsed, &w->open_elapsed, &w->open_position, &w->open_velocity), 0);
         }
     }
-    if (w->opening && w->first_presented && w->build_due) {
-        w->build_due = false;
-        render_now(w);
-    }
     open_settled(w);
-    if (!w->opening && !w->open.active && !w->render_retry) lv_timer_pause(timer);
+    if (!w->opening && !w->open.active) lv_timer_pause(timer);
 }
 
-/* Never delete the page from an input/observer event. LVGL may still be
- * walking an event list owned by a child or a bubbling ancestor. Queue one
- * UI-thread rebuild after that dispatch unwinds (also coalesces model bursts). */
+static void admit_tick(lv_timer_t *timer)
+{
+    orb_workspace_t *w = lv_timer_get_user_data(timer);
+    if (w->values_pending && !w->values_queued) values_async(w);
+    if (w->display_active && w->nav_pending && w->nav_first_presented &&
+        (w->nav_target == ORB_SHELL_HOME || w->nav_target == ORB_SHELL_STACK)) { nav_prepare_async(w); return; }
+    if (!w->display_active || w->nav_building || w->nav_pending || w->nav_presenting) return;
+    if (w->render_retry || w->render_started || (w->opening && w->first_presented && w->build_due)) {
+        w->render_retry = w->build_due = false;
+        render_now(w);
+    }
+    if (!w->values_pending && !w->render_retry && !w->render_started && !(w->opening && w->build_due)) lv_timer_pause(timer);
+}
+
+static bool structure_busy(const orb_workspace_t *w)
+{
+    return w->nav_pending || w->nav_presenting || w->open.active || w->nav.touch.down ||
+        w->nav.rotary.flinging || (w->list && (lv_obj_is_scrolling(w->list) || orb_round_list_scroll_active(w->list)));
+}
+/* Value arrivals share one callback and retain the live page through input. */
+static bool refresh_values(orb_workspace_t *w)
+{
+    bool retained = agents_screen(w) && orb_screen_descriptor(agents_screen(w))->id == w->surface ? agents_refresh(w) :
+        orb_workspace_refresh_values(&(orb_workspace_refresh_t){.surface = w->surface,
+            .status = &w->status, .model = w->model, .home = w->home, .notice = w->notice, .home_scene_id = w->home_scene_id,
+            .page = w->page_index, .silent = w->silent, .contrast = w->contrast, .defer_structure = structure_busy(w),
+            .flashlight = w->flashlight, .control_volume = w->control_volume,
+            .home_wait = w->control_home_wait_at, .shell = w->ctx, .stack = w->stack_host,
+            .control = w->control_host, .charging = w->charging_host, .settings = w->settings, .system = w->system_views});
+    if (orb_settings_host_surface(w->surface) && (w->list != orb_settings_host_list(w->settings) ||
+        orb_workspace_bind_scroll(orb_settings_host_list(w->settings), scroll_position, w))) {
+        w->list = orb_settings_host_list(w->settings);
+        (void)orb_workspace_bind_scroll(w->list, scroll_position, w);
+        nav_bind_rotary(w);
+    }
+    if (retained && w->new_card_at && !w->notification && w->surface != ORB_SHELL_CARD &&
+        w->surface != ORB_SHELL_NOTIFICATIONS && w->surface != ORB_SHELL_FACE && w->surface != ORB_SHELL_OFFLINE) {
+        w->notification = agents_arrival(w); orb_place_title_lane(w->heading, w->notification); delight_wake(w);
+        if (w->notification_sound_pending) { orb_sound_play(ORB_SOUND_NOTIFICATION); w->notification_sound_pending = false; }
+    }
+    return retained;
+}
 static void render_async(void *ctx)
 {
     orb_workspace_t *w = ctx;
     w->render_pending = false;
     w->render_retry = false;
     render_now(w);
+    if (w->render_started || w->render_retry) lv_timer_resume(w->admit_timer);
 }
-static void render(orb_workspace_t *w)
+static void values_async(void *ctx)
+{
+    orb_workspace_t *w = ctx;
+    w->values_queued = false;
+    if (!w->values_pending) return;
+    if (w->render_pending || w->render_retry || w->navigation_pending || w->nav_building || w->render_started || w->opening) {
+        lv_timer_resume(w->admit_timer); return;
+    }
+    w->values_pending = false;
+    if (w->page && refresh_values(w)) {
+        w->value_updates++;
+        return;
+    }
+    if (orb_screen_structure_pending(agents_screen(w)) || orb_screen_structure_pending(orb_settings_host_current(w->settings))) {
+        w->values_pending = true; lv_timer_resume(w->admit_timer); return;
+    }
+    /* Expected phase/result layouts replace in this callback, as before. */
+    w->state_transition = w->surface == ORB_SHELL_CARD || w->surface == ORB_SHELL_VOICE ||
+        w->surface == ORB_SHELL_IDLE_SESSIONS || w->surface == ORB_SHELL_ONBOARDING;
+    render(w);
+    if (w->render_pending) { lv_async_call_cancel(render_async, w); render_async(w); }
+    w->state_transition = false;
+}
+static void render_values(orb_workspace_t *w)
+{
+    if (!w || !w->shown) return;
+    w->values_pending = true;
+    if (w->values_queued || w->render_pending) return;
+    w->values_queued = true;
+    if (lv_async_call(values_async, w) != LV_RESULT_OK) {
+        w->values_queued = false; lv_timer_resume(w->admit_timer);
+    }
+}
+static void render_impl(orb_workspace_t *w)
 {
     if (!w) return;
+    if (!w->state_transition && !w->nav_applying && !w->navigation_pending && (w->nav_pending || w->nav_presenting || w->nav.touch.down)) {
+        w->render_retry = true; lv_timer_resume(w->admit_timer); return;
+    }
+    nav_capture_stop(w);
     nav_preview_stop(w);
+    if (!w->nav_applying && (w->nav_pending || (w->nav_presenting && w->nav_building))) {
+        w->render_retry = true; /* Coalesce model arrivals without undoing the admitted route. */
+        return;
+    }
     if (w->nav_presenting || w->nav_pending) {
         if (!w->nav_applying && !w->nav_benchmark) {
-            /* A released Back is committed even before async admission. A
-             * model update in that gap used to cancel it, leaving a receipt
-             * for the destination with content_ready permanently false.
-             * Materialize the committed place before retiring the transition;
-             * pending admission has no destination snapshot to swap. */
+            /* Materialize a committed Back before retiring its transition. */
             if (!w->nav_live && w->nav_back && w->nav_released && w->nav_commit)
                 nav_build_live(w);
+            if (w->nav_building) { w->render_retry = true; return; }
             if (w->nav_live) nav_accept(w);
             else nav_cancel(w);
         }
         else if (!w->nav_applying) return;
     }
-    /* Routing changes the live tree, not the model/font/status epoch. Keeping
-     * that epoch lets Back reuse the plane retained on the forward journey. */
-    if (!w->nav_routing) w->nav_revision++;
-    /* A model/status/font revision must never finish an obsolete partial
-     * tree. Continue the same input receipt and spring, with fresh content. */
+    /* Routing retains the source epoch so Back can reuse its captured plane. */
+    if (!w->nav_routing) { w->nav_revision++; w->nav_surface_revision[w->surface]++; }
     if (w->opening) {
         w->scaffolded = false;
     }
+    orb_workspace_snapshots_release(&w->build_snapshots);
+    w->render_started = false; w->render_phase = 0;
     if (w->render_pending) return;
     w->render_pending = true;
     if (lv_async_call(render_async, w) != LV_RESULT_OK) {
@@ -1707,12 +1618,11 @@ static void render(orb_workspace_t *w)
          * dispatch, so OOM cannot strand navigation or delete its input target. */
         w->render_pending = false;
         w->render_retry = true;
-        lv_timer_resume(w->open_timer);
+        lv_timer_resume(w->admit_timer);
     }
 }
 
-/* Home owns its local hierarchy. Reuse the shell's admitted snapshot planes
- * and iris vocabulary without adding a shell place or another compositor. */
+/* Home's local hierarchy uses the shell's existing snapshot planes and iris. */
 static void home_transition(void *ctx, const lv_area_t *token, bool reverse, bool before)
 {
     orb_workspace_t *w = ctx;
@@ -1723,6 +1633,7 @@ static void home_transition(void *ctx, const lv_area_t *token, bool reverse, boo
         return;
     }
     if (before) {
+        orb_home_host_cancel_capture(w->home_host);
         /* A tap can select an already revealed Home token before the inbound
          * Face sheet/slide has settled. Keep that destination and its input
          * tree; cancelling here would restore Face beneath the callback. */
@@ -1736,7 +1647,11 @@ static void home_transition(void *ctx, const lv_area_t *token, bool reverse, boo
     if (!w->nav_local_object) return;
     w->nav_token = (orb_nav_token_rect_t){token->x1, token->y1,
         token->x2 - token->x1 + 1, token->y2 - token->y1 + 1};
-    if (!nav_capture(w, ORB_SHELL_HOME, 1) ||
+    int captured = orb_home_host_capture_return(w->home_host, w->page, w->compositor, token, reverse, nav_surface_generation(w, ORB_SHELL_HOME),
+        &(orb_home_host_shell_t){.transition = home_transition, .context = w});
+    if (!captured) return;
+    if (captured == 1) w->nav_cached[1] = ORB_SHELL_HOME;
+    if (captured == 2 || (captured < 0 && !nav_capture(w, ORB_SHELL_HOME, 1)) ||
         !orb_nav_compositor_begin(w->compositor, ORB_NAV_TRANSITION_IRIS, 0, 1,
             reverse ? ORB_NAV_DIRECTION_RIGHT : ORB_NAV_DIRECTION_LEFT,
             &w->nav_token, reverse, orb_ui_reduce_motion())) {
@@ -1758,10 +1673,7 @@ static void home_transition(void *ctx, const lv_area_t *token, bool reverse, boo
     w->nav_reverse_prefix = orb_nav_compositor_reverse_iris_round_start(w->compositor);
     w->open = (orb_shell_open_metrics_t){.sequence = w->open.sequence + 1,
         .surface = ORB_SHELL_HOME, .active = true, .content_ready = true, .input_us = open_now()};
-    w->nav_overlay = orb_place_layer_create(w->root);
-    lv_obj_set_size(w->nav_overlay, 466, 466);
-    lv_obj_set_style_bg_color(w->nav_overlay, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(w->nav_overlay, LV_OPA_COVER, 0);
+    w->nav_overlay = orb_neighbour_overlay(w->root);
     lv_obj_set_style_opa(w->page, LV_OPA_TRANSP, 0);
     orb_display_set_snapshot_transition(true);
     orb_nav_compositor_drag(w->compositor, w->nav_reverse_prefix);
@@ -1770,29 +1682,13 @@ static void home_transition(void *ctx, const lv_area_t *token, bool reverse, boo
     lv_timer_resume(w->nav_timer);
     lv_obj_invalidate(w->root);
 }
-static void home_page(orb_workspace_t *w)
-{
-    if (w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
-    /* The app owns its Rooms entry and nested Back stack (Design 1.0).
-     * Stack/Face favourites remain shortcuts, never Home's entry surface. */
-    if (!w->home_host) w->home_host = orb_home_host_create(w->fixture, &(orb_home_host_shell_t){
-        .transition = home_transition, .nav = &w->nav, .input = &w->nav_input, .context = w});
-    if (orb_home_host_attach(w->home_host, w->page, &(orb_app_home_model_t){.hour = orb_system_home_hour(w->status.clock_time),
-        .contrast = w->contrast, .system_navigation = !w->fixture, .fixture = w->fixture ? w->home : NULL})) {
-        orb_home_host_enter(w->home_host, &w->home_fresh_entry);
-        if (w->stack_scenes) orb_app_home_show_scenes(home_screen(w));
-        w->stack_scenes = false;
-    }
-}
+#include "orb_workspace_home.inc"
 
 static void home_status_refresh(orb_workspace_t *w)
 {
-    if (faces_screen(w)) { face_snapshot(w); return; }
-    if (w->surface != ORB_SHELL_CONTROL_CENTER) return;
-    if (w->page_index != 1) return;
-    /* Identity, scene, reachability and pending controls are one snapshot.
-     * Updating only the glyph/state left old names and old action labels. */
-    render(w);
+    if ((w->surface == ORB_SHELL_FACE || w->surface == ORB_SHELL_OFFLINE) && faces_screen(w)) { face_snapshot(w); return; }
+    /* Refresh identity, scene and availability in one pass. */
+    if (w->surface == ORB_SHELL_CONTROL_CENTER && w->page_index == 1) render_values(w);
 }
 static bool workspace_command(void *context, orb_screen_instance_t *instance, const orb_intent_t *intent)
 {
@@ -1808,7 +1704,7 @@ static void stack_refresh(orb_workspace_t *w, orb_stack_refresh_t refresh)
 {
     if (!orb_stack_screen_refresh(orb_app_host_current(w->stack_host), refresh)) render(w);
 }
-static void stack_page(orb_workspace_t *w)
+static bool stack_page(orb_workspace_t *w)
 {
     if (w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
     if (!w->stack_host) w->stack_host = orb_stack_host_create(w->fixture, workspace_command, w);
@@ -1816,7 +1712,9 @@ static void stack_page(orb_workspace_t *w)
         orb_screen_instance_t *instance = orb_app_host_current(w->stack_host);
         w->heading = orb_screen_page_title(instance); w->list = orb_screen_page_viewport(instance);
         if (w->list) w->curved = false;
+        return true;
     }
+    return false;
 }
 
 static void control_value_set(orb_workspace_t *w, int percent)
@@ -1862,7 +1760,7 @@ static void charging(orb_workspace_t *w)
         w->heading = orb_screen_page_title(orb_app_host_current(w->charging_host));
 }
 
-static void control_center(orb_workspace_t *w)
+static bool control_center(orb_workspace_t *w)
 {
     if (w->heading) { lv_obj_delete(w->heading); w->heading = NULL; }
     if (!w->control_host) w->control_host = orb_control_host_create(w->fixture, control_command, w);
@@ -1872,193 +1770,23 @@ static void control_center(orb_workspace_t *w)
         model.home.wait_started = orb_control_home_wait(&w->control_home_loading, &w->control_home_wait_at, w->home);
         snprintf(w->home_scene_id, sizeof(w->home_scene_id), "%s", model.home.has_scene ? model.home.scene.id : "");
     }
-    if (orb_control_host_attach(w->control_host, w->page, &model))
-        w->heading = orb_screen_page_title(orb_app_host_current(w->control_host));
+    if (!orb_control_host_attach(w->control_host, w->page, &model)) return false;
+    w->heading = orb_screen_page_title(orb_app_host_current(w->control_host));
+    return true;
 }
 
-static bool render_compose(orb_workspace_t *w, int previous_scroll, bool control_open)
-{
-    bool complete = true;
-    if (w->surface == ORB_SHELL_STACK)
-        w->page_index = LV_MIN(w->page_index, LV_MAX(1u, stack_count(w)) - 1);
-    switch (w->surface) {
-    case ORB_SHELL_FACE:
-    case ORB_SHELL_OFFLINE: if (!w->opening) face(w); break;
-    case ORB_SHELL_APPS: complete = apps(w); break;
-    case ORB_SHELL_AGENTS: agents_adapter(w); break;
-    case ORB_SHELL_SESSIONS: agents_adapter(w); break;
-    case ORB_SHELL_USAGE: agents_adapter(w); break;
-    case ORB_SHELL_IDLE_SESSIONS: agents_adapter(w); break;
-    case ORB_SHELL_SESSION_SETTINGS: settings_adapter(w); break;
-    case ORB_SHELL_UNITS: settings_adapter(w); break;
-    case ORB_SHELL_TEMPERATURE: settings_adapter(w); break;
-    case ORB_SHELL_DOT: agents_adapter(w); break;
-    case ORB_SHELL_SESSION: agents_adapter(w); break;
-    case ORB_SHELL_STACK: stack_page(w); break;
-    case ORB_SHELL_CARD: card(w); break;
-    case ORB_SHELL_HOME: home_page(w); break;
-    case ORB_SHELL_NOTIFICATIONS: notifications(w); break;
-    case ORB_SHELL_NOTIFICATION_DETAIL: notifications(w); break;
-    case ORB_SHELL_CHARGING: charging(w); break;
-    case ORB_SHELL_COMPASS: nav_compass_show(w); break;
-    case ORB_SHELL_SETTINGS: settings_adapter(w); break;
-    case ORB_SHELL_CONTROL_CENTER: control_center(w); break;
-    case ORB_SHELL_DISPLAY: settings_adapter(w); break;
-    case ORB_SHELL_ACCESSIBILITY: settings_adapter(w); break;
-    case ORB_SHELL_SOUND: settings_adapter(w); break;
-    case ORB_SHELL_BATTERY: case ORB_SHELL_WEATHER: settings_adapter(w); break;
-    case ORB_SHELL_ONBOARDING: system_view(w); break;
-    case ORB_SHELL_ABOUT: settings_adapter(w); break;
-    case ORB_SHELL_VOICE: voice_adapter(w); break;
-    case ORB_SHELL_PLAY:
-    case ORB_SHELL_TIME: play(w); break;
-    case ORB_SHELL_UPDATES: system_view(w); break;
-    }
-    if ((w->opening || control_open) && w->content && w->surface != ORB_SHELL_FACE && w->surface != ORB_SHELL_OFFLINE) {
-        for (uint32_t i = 0; i < lv_obj_get_child_count(w->page);) {
-            lv_obj_t *obj = lv_obj_get_child(w->page, i);
-            if (obj == w->heading || obj == w->content || obj == w->launch_disc) i++;
-            else lv_obj_set_parent(obj, w->content);
-        }
-    }
-    if (w->list && (previous_scroll || w->restore_place)) {
-        lv_obj_scroll_to_y(w->list, w->restore_place ? w->restore_scroll : previous_scroll, LV_ANIM_OFF);
-        orb_round_list_update(w->list);
-    }
-    if (!w->opening || complete) w->restore_place = false;
-    /* Scoped to shell consumers: orb_ui owns the material renderer and exposes
-     * no contrast setter. Rebuilding from normal styles makes turning this off
-     * restore the original palette exactly, without modifying shared styles. */
-    if (w->contrast) orb_place_increase_contrast(w->page);
-    if (w->new_card_at && lv_tick_get()-w->new_card_at < 2000 && !w->notification &&
-        w->surface != ORB_SHELL_CARD && w->surface != ORB_SHELL_NOTIFICATIONS &&
-        w->surface != ORB_SHELL_FACE && w->surface != ORB_SHELL_OFFLINE) {
-        w->notification = agents_arrival(w); /* Review #8: labelled, replaces the bare hand. */
-        if (w->notification_sound_pending) {
-            orb_sound_play(ORB_SOUND_NOTIFICATION); w->notification_sound_pending = false;
-        }
-        delight_wake(w); /* The transient did not exist when its arrival was recorded. */
-    }
-    orb_place_title_lane(w->heading, w->notification);
-    /* A replacement page may reuse the addresses of old transparent objects.
-     * Invalidate its full extent after layout so no newly exposed navigation
-     * region depends on the previous page's partial dirty rectangles. */
-    lv_obj_update_layout(w->page);
-    if (settings_surface(w->surface)) orb_kit_list_refresh(w->list);
-    for (uint32_t i = 0; i < lv_obj_get_child_count(w->page); i++) {
-        lv_obj_t *obj = lv_obj_get_child(w->page, i);
-        if (lv_obj_check_type(obj, &lv_button_class) &&
-            (int)(intptr_t)lv_obj_get_user_data(obj) == ACT_BACK) {
-            lv_obj_move_foreground(obj); break;
-        }
-    }
-    lv_obj_invalidate(w->root);
-    w->rebuilding = false;
-    return complete;
-}
-
-static void render_now(orb_workspace_t *w)
-{
-    /* Input dispatch must unwind before deleting its release target. */
-    if (!w || w->rebuilding || orb_voice_flow_held(w->voice_flow)) return;
-    if (!w->opening && !w->navigation_pending && workspace_level(w) &&
-        lv_obj_has_state(workspace_level(w), LV_STATE_PRESSED)) {
-        /* An unrelated arrival cannot delete the slider under a held finger.
-         * Retained telemetry still updates; structural changes wait for lift. */
-        w->render_retry = true;
-        if (w->open_timer) lv_timer_resume(w->open_timer);
-        return;
-    }
-    orb_round_list_cache_stats_t cache;
-    if (!w->opening && !w->navigation_pending && w->shown && w->list &&
-        orb_round_list_cache_stats(w->list, &cache) && cache.width_table_bytes &&
-        (w->nav.touch.down || w->nav.rotary.flinging || lv_obj_is_scrolling(w->list) ||
-         orb_round_list_scroll_active(w->list))) {
-        /* Model membership/notification arrivals must not replace the live
-         * scroll owner or prepare new row sources during its drag/throw.
-         * Coalesce them on the existing timer; navigation still wins. */
-        w->render_retry = true;
-        if (w->open_timer) lv_timer_resume(w->open_timer);
-        return;
-    }
-    if (!w->shown) {
-        if (workspace_page_delete(w)) w->page = NULL;
-        return;
-    }
-    if ((!w->opening || !w->scaffolded) && !settings_prepare(w, w->surface, false)) {
-        w->navigation_pending = false;
-        return;
-    }
-    int64_t started = open_now();
-    if (w->opening && !w->scaffolded) {
-        open_scaffold(w);
-        uint64_t elapsed = open_now() - started;
-        w->open.object_us += elapsed;
-        w->open.max_slice_us = LV_MAX(w->open.max_slice_us, elapsed);
-        w->open.build_slices++;
-        return;
-    }
-    if (w->opening && !w->first_presented) return;
-    play_sync_selection(w);
-    w->rebuilding = true;
-    if (w->compass) {
-        lv_obj_delete(w->compass); w->compass = NULL;
-    }
-    bool control_open = !OPEN_FIXES && w->open.active && !w->open.content_ready;
-    int previous_scroll = w->list && !w->navigation_pending && !w->opening ? lv_obj_get_scroll_y(w->list) : 0;
-    if (!w->opening) {
-        if (!workspace_page_replace(w)) { w->rebuilding = false; return; }
-        if (control_open && w->surface != ORB_SHELL_FACE) {
-            w->content = orb_place_layer_create(w->page);
-            lv_obj_set_size(w->content, 466, 466);
-        }
-    }
-    bool complete = render_compose(w, previous_scroll, control_open);
-    if (w->nav_timer && !w->fixture) {
-        nav_bind_rotary(w);
-        lv_timer_resume(w->nav_timer);
-    }
-    if (w->opening) {
-        uint64_t elapsed = open_now() - started;
-        w->open.object_us += elapsed;
-        w->open.max_slice_us = LV_MAX(w->open.max_slice_us, elapsed);
-        w->open.build_slices++;
-        if (complete) {
-            w->opening = false;
-            w->open.content_ready = true;
-            nav_preview_stop(w);
-            if (w->preview) { lv_obj_delete(w->preview); w->preview = NULL; }
-            open_settled(w);
-        } else if (w->preview) {
-            lv_obj_move_foreground(w->preview);
-            if (w->heading) lv_obj_move_foreground(w->heading);
-        }
-    } else {
-        w->navigation_pending = false;
-        if (control_open) {
-            uint64_t elapsed = open_now() - started;
-            w->open.object_us += elapsed;
-            w->open.max_slice_us = elapsed;
-            w->open.build_slices++;
-            w->open.content_ready = true;
-            lv_obj_t *feedback = w->heading;
-            if (feedback) lv_obj_get_coords(feedback, &w->open.feedback_area);
-            animate_page(w);
-        }
-    }
-    /* Deferred Back/model rebuilds can create controls after the fence was consumed.
-     * Delight §6: restore final ink without replay or a staged hidden pose. */
-    if (!w->opening && !w->open.active && !w->nav_applying && !w->nav_presenting && !w->nav_pending && !orb_settings_host_arrive_local(w->settings))
-        orb_kit_arrival_complete(w->page, false);
-}
+#include "orb_workspace_build.inc"
 
 /* Navigation depth is deliberately bounded. Retarget immediately; no animation
  * may delay an approval or service interruption (HIG §6). */
 static void navigate(orb_workspace_t *w, orb_shell_surface_t surface, bool push)
 {
     if (!w || surface > ORB_SHELL_SURFACE_LAST) return;
+    home_prewarm_stop(w);
+    lv_display_trigger_activity(w->display);
+    nav_capture_stop(w);
     int64_t input_us = open_now();
-    if (w->nav_presenting && !w->nav_applying) nav_cancel(w);
+    if ((w->nav_presenting || w->nav_pending) && !w->nav_applying) nav_cancel(w);
     if (!settings_prepare(w, surface, true)) return;
     if (!w->nav_speculative) orb_home_host_departure(w->home_host, surface,
         !w->fixture && !w->nav_benchmark, &w->home_fresh_entry);
@@ -2162,45 +1890,18 @@ static void navigate(orb_workspace_t *w, orb_shell_surface_t surface, bool push)
 
 static void launch_frame(orb_workspace_t *w, uint32_t elapsed)
 {
-    if (!w->launch_disc || orb_ui_reduce_motion()) return;
-    float t = LV_MIN(1.f, elapsed / 250.f);
-    t = (1-(1+6.2831853f*t)*expf(-6.2831853f*t)) / (1-7.2831853f*expf(-6.2831853f));
-    if (w->reverse_launch) t = 1.f - t;
-    int radius = 42 + (int)(550 * t);
-    int cx = w->icon_origin.x + (int)((233 - w->icon_origin.x) * t);
-    int cy = w->icon_origin.y + (int)((233 - w->icon_origin.y) * t);
-    lv_obj_set_size(w->launch_disc, radius * 2, radius * 2);
-    lv_obj_set_pos(w->launch_disc, cx - radius, cy - radius);
-    /* Transient launch disc, never a resting app background (delight §2). */
-    unsigned fade = elapsed > 32 ? LV_MIN(255, (elapsed - 32) * 255 / 118) : 0;
-    if (w->reverse_launch) fade = LV_MIN(255, elapsed * 255 / 250);
-    lv_obj_set_style_opa(w->launch_disc, 255 - fade, 0);
-    if (w->content) lv_obj_set_style_opa(w->content, LV_MIN(255, elapsed * 255 / 150), 0);
-    lv_obj_invalidate(w->root);
+    orb_neighbour_launch_frame(w->root, w->content, w->launch_disc,
+        w->icon_origin, w->reverse_launch, elapsed);
 }
 
 static void animate_page(orb_workspace_t *w)
 {
     w->navigation_pending = false;
     if (!w->page) return;
-    /* Keep the heading and Back at their readable, tappable resting geometry
-     * from the first frame. Only content zooms or cross-fades (HIG §§3/6/8). */
-    if ((w->launch_pending || w->reverse_launch) && !orb_ui_reduce_motion()) {
-        w->launch_disc = orb_place_layer_create(w->page);
-        lv_obj_set_style_radius(w->launch_disc, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(w->launch_disc, accent(w, w->time_launched ? ORB_DELIGHT_TEAL : orb_system_surface_accent(w->launched_app)), 0);
-        lv_obj_set_style_bg_opa(w->launch_disc, LV_OPA_COVER, 0);
-        lv_obj_move_foreground(w->launch_disc);
-        if (w->heading) lv_obj_move_foreground(w->heading);
-        launch_frame(w, 0);
-    }
-    if (orb_ui_reduce_motion() && w->content) {
-        lv_obj_set_style_opa(w->content, 1, 0);
-    } else if (w->launch_pending && w->content) {
-        lv_obj_set_style_transform_pivot_x(w->content, w->launch.x, 0);
-        lv_obj_set_style_transform_pivot_y(w->content, w->launch.y, 0);
-        lv_obj_set_style_transform_scale(w->content, (int)w->open_position, 0);
-    }
+    w->launch_disc = orb_neighbour_launch_begin(&(orb_neighbour_launch_t){.root = w->root, .page = w->page,
+        .content = w->content, .heading = w->heading, .disc = w->launch_disc, .origin = w->icon_origin,
+        .launch = w->launch, .reverse = w->reverse_launch, .pending = w->launch_pending, .position = w->open_position,
+        .accent = accent(w, w->time_launched ? ORB_DELIGHT_TEAL : orb_system_surface_accent(w->launched_app))});
     lv_timer_reset(w->open_timer);
     lv_timer_resume(w->open_timer);
 }
@@ -2210,10 +1911,18 @@ static void neighbour_prepare(void *context)
     workspace_time_save(context);
 }
 
-static orb_neighbour_t *neighbour_create(orb_workspace_t *w, orb_shell_surface_t surface)
+static orb_neighbour_t *neighbour_create(orb_workspace_t *w, orb_shell_surface_t surface, bool deferred)
 {
+    if (surface == ORB_SHELL_HOME) return orb_neighbour_home_acquire(&w->home_host, w->fixture, &(orb_home_host_shell_t){
+            .transition = home_transition, .nav = &w->nav, .input = &w->nav_input, .context = w}, w->root,
+            &(orb_app_home_model_t){.hour = orb_system_home_hour(w->status.clock_time), .contrast = w->contrast,
+                .system_navigation = !w->fixture, .deferred = !w->fixture, .fixture = w->fixture ? w->home : NULL}, w->home_fresh_entry);
+    orb_app_agents_model_t model;
+    (void)agents_project(w, surface, &model);
     orb_neighbour_t *scene = orb_neighbour_create(lv_obj_get_parent(w->root), surface,
-        &(orb_neighbour_source_t){.snapshots = &w->snapshots, .prepare = neighbour_prepare, .prepare_context = w,
+        &(orb_neighbour_source_t){.snapshots = &w->snapshots, .deferred = deferred, .prepare = neighbour_prepare, .prepare_context = w,
+            .agents_context = w->agents_host, .agents_model = &model,
+            .usage_page = w->face_usage_page, .face_launch = w->face_launch,
             .context = surface == ORB_SHELL_HOME ? w->home_host : surface == ORB_SHELL_TIME ? w->time_host : NULL,
             .status = &w->status, .place = &w->places[surface], .silent = w->silent, .control_volume = w->control_volume,
             .apps = w->apps_view, .time = &w->time, .card = w->card, .hour = orb_system_home_hour(w->status.clock_time), .contrast = w->contrast,
@@ -2232,6 +1941,7 @@ static void fonts_changed(lv_observer_t *observer, lv_subject_t *subject)
     orb_workspace_t *w = lv_observer_get_user_data(observer);
     if (w->text_notice_pending) snprintf(w->notice, sizeof(w->notice), "%s", orb_fonts_last_result() == ORB_FONTS_OK ? "" : "Not saved");
     cache_clear(w); w->text_notice_pending = false;
+    orb_nav_compositor_invalidate_all(w->compositor);
     if (w->opening) w->scaffolded = false;
     render(w);
 }
@@ -2295,27 +2005,28 @@ void orb_workspace_display_active(orb_workspace_t *w, bool active)
     orb_power_snapshot_t power = orb_shell_power_snapshot(w->ctx);
     orb_sound_set_muted(w->silent, w->face_down || (power.revision && (power.silent || power.redact)));
     if (w->display_active == active) return;
-    w->display_active = active;
+    w->display_active = active; home_prewarm_schedule(w);
     orb_faces_host_motion(w->root, faces_screen(w), active && !w->always_on && !w->face_down, w->shown && !w->covered, !active);
     if (!active) {
         nav_suspend(w);
         if (w->open_timer) lv_timer_pause(w->open_timer);
+        lv_timer_pause(w->admit_timer);
         orb_kit_material_finish(w->page);
     } else if (w->open_timer && (w->opening || w->open.active || w->render_retry)) {
         lv_timer_resume(w->open_timer);
         if (w->opening && !w->first_presented) lv_obj_invalidate(w->root);
     }
+    if (active && (w->render_retry || w->render_started || w->build_due)) lv_timer_resume(w->admit_timer);
     delight_wake(w);
-    /* Deliberate wake clears Quiet. Refresh its retained preference value even
-     * when owner brightness and the ordinary status snapshot did not change. */
+    /* A deliberate wake clears Quiet even without a new status snapshot. */
     if (active && w->shown && (w->surface == ORB_SHELL_DISPLAY || w->surface == ORB_SHELL_CONTROL_CENTER))
-        render(w);
+        render_values(w);
 }
 
 void orb_workspace_covered(orb_workspace_t *w, bool covered)
 {
     if (!w || w->covered == covered) return;
-    w->covered = covered;
+    w->covered = covered; home_prewarm_schedule(w);
     /* HIG §6: a modal retires presentation, not the retained task. Its return
      * resumes only a named wait's remaining budget, never a fresh arrival. */
     orb_kit_motion_set_active(w->root, w->shown && w->display_active && !w->always_on && !w->face_down && !covered);
@@ -2325,7 +2036,7 @@ void orb_workspace_environment(orb_workspace_t *w, float x, float y, float z, bo
 {
     if (!w || !isfinite(x) || !isfinite(y) || !isfinite(z)) return;
     bool idle_changed = w->always_on != always_on;
-    w->face_down = z < -.5f; w->always_on = always_on;
+    w->face_down = z < -.5f; w->always_on = always_on; home_prewarm_schedule(w);
     orb_faces_host_motion(w->root, faces_screen(w), w->display_active && !always_on && !w->face_down, w->shown && !w->covered, false);
     orb_power_snapshot_t power = orb_shell_power_snapshot(w->ctx);
     orb_sound_set_muted(w->silent, w->face_down || (power.revision && (power.silent || power.redact)));
@@ -2340,6 +2051,7 @@ static void workspace_payload_release(orb_workspace_t *w)
     orb_voice_flow_destroy(w->voice_flow);
     orb_notifications_host_destroy(w->notifications_host);
     orb_notification_history_destroy(w->notifications);
+    orb_workspace_snapshots_release(&w->build_snapshots);
     orb_workspace_snapshots_release(&w->snapshots);
     orb_workspace_payload_free(w);
 }
@@ -2347,17 +2059,24 @@ static void workspace_payload_release(orb_workspace_t *w)
 static void deleted(lv_event_t *e)
 {
     orb_workspace_t *w = lv_event_get_user_data(e);
+    home_prewarm_stop(w);
+    if (w->home_prewarm_timer) lv_timer_delete(w->home_prewarm_timer);
+    orb_admission_profile_finish(w, "destroyed");
     /* A live workspace can be torn down mid-drag. Retire its no-blur
      * certificate before removing the compositor's flush callback. */
     if (w->nav_presenting || w->nav_open_preview) orb_display_set_snapshot_transition(false);
     lv_async_call_cancel(render_async, w);
+    lv_async_call_cancel(values_async, w);
     lv_display_remove_event_cb_with_user_data(w->display, open_refresh, w);
     if (w->open_timer) lv_timer_delete(w->open_timer);
+    if (w->admit_timer) lv_timer_delete(w->admit_timer);
     if (w->delight_timer) lv_timer_delete(w->delight_timer);
     if (w->nav_timer) lv_timer_delete(w->nav_timer);
     lv_async_call_cancel(nav_prepare_async, w);
+    orb_neighbour_capture_destroy(w->nav_admission);
+    nav_capture_stop(w);
     if (w->compass) lv_obj_delete(w->compass); /* Its delete callback borrows w. */
-    orb_nav_compositor_destroy(w->compositor);
+    orb_home_host_cancel_presentation(w->home_host); orb_nav_compositor_destroy(w->compositor);
     cache_clear(w);
     if (w->idle) {
         if (!w->fixture) orb_model_idle_close();
@@ -2426,12 +2145,20 @@ static orb_workspace_t *workspace_create(lv_obj_t *parent, orb_shell_action_cb_t
     w->open_timer = lv_timer_create(open_tick, 1, w);
     if (!w->open_timer) { lv_timer_delete(w->delight_timer); workspace_payload_release(w); return NULL; }
     lv_timer_pause(w->open_timer);
+    w->admit_timer = lv_timer_create(admit_tick, 1, w);
+    if (!w->admit_timer) {
+        lv_timer_delete(w->open_timer); lv_timer_delete(w->delight_timer);
+        workspace_payload_release(w); return NULL;
+    }
+    lv_timer_pause(w->admit_timer);
     lv_event_dsc_t *flush = lv_display_add_event_cb(w->display, open_refresh, LV_EVENT_FLUSH_START, w);
     lv_event_dsc_t *ready = lv_display_add_event_cb(w->display, open_refresh, LV_EVENT_REFR_READY, w);
     lv_event_dsc_t *band = lv_display_add_event_cb(w->display, open_refresh, LV_EVENT_RENDER_BAND, w);
-    if (!flush || !ready || !band) {
+    lv_event_dsc_t *start = lv_display_add_event_cb(w->display, open_refresh, LV_EVENT_RENDER_START, w);
+    if (!flush || !ready || !band || !start) {
         lv_display_remove_event_cb_with_user_data(w->display, open_refresh, w);
         lv_timer_delete(w->open_timer);
+        lv_timer_delete(w->admit_timer);
         lv_timer_delete(w->delight_timer);
         workspace_payload_release(w);
         return NULL;
@@ -2451,6 +2178,7 @@ static orb_workspace_t *workspace_create(lv_obj_t *parent, orb_shell_action_cb_t
     }
     lv_obj_add_event_cb(w->root, deleted, LV_EVENT_DELETE, w);
     lv_subject_add_observer_obj(orb_fonts_subject(), fonts_changed, w->root, w);
+    if (!w->fixture) { w->home_prewarm_timer = lv_timer_create(home_prewarm_tick, 1000, w); if (w->home_prewarm_timer) lv_timer_pause(w->home_prewarm_timer); }
     w->shown = w->display_active = true;
     if (!w->fixture) w->snapshots.model->value.revision = UINT64_MAX;
     orb_workspace_poll(w);
@@ -2475,14 +2203,6 @@ orb_workspace_t *orb_workspace_create_fixture(lv_obj_t *parent, const orb_model_
     if (!w) return NULL;
     orb_notification_history_seed(w->notifications, model);
     return w;
-}
-
-/* Navigation captures are synchronous today, but retaining each generation
- * also makes a delayed preview safe across live polling or source teardown. */
-static orb_workspace_t *workspace_create_preview(lv_obj_t *parent, const orb_workspace_t *source)
-{
-    if (!source) return NULL;
-    return workspace_create(parent, NULL, NULL, NULL, NULL, NULL, source);
 }
 
 void orb_workspace_fixture_notification_age(orb_workspace_t *w, const char *id, unsigned age_ms)
@@ -2516,7 +2236,7 @@ void orb_workspace_show(orb_workspace_t *w, bool show)
         w->idle = orb_workspace_payload_alloc(sizeof(*w->idle));
         if (!w->idle || !orb_model_idle_open()) { orb_workspace_payload_free(w->idle); w->idle = NULL; }
     }
-    w->shown = show; lv_obj_set_hidden(w->root, !show);
+    w->shown = show; home_prewarm_schedule(w); lv_obj_set_hidden(w->root, !show);
     orb_kit_motion_set_active(w->root, show && w->display_active && !w->always_on && !w->face_down && !w->covered);
     if (changed && !show) {
         nav_cancel(w);
@@ -2531,42 +2251,20 @@ void orb_workspace_show(orb_workspace_t *w, bool show)
 void orb_workspace_update(orb_workspace_t *w, const orb_shell_snapshot_t *snapshot)
 {
     if (!w || !snapshot) return;
-    uint32_t previous_stack = w->surface == ORB_SHELL_STACK ? stack_signature(w) : 0;
     orb_shell_snapshot_t old = w->status;
     w->status = *snapshot;
-    bool updates_changed = orb_system_views_update(w->system_views, snapshot, &old);
-    if (w->surface == ORB_SHELL_UPDATES && updates_changed) render(w);
+    (void)orb_system_views_update(w->system_views, snapshot, &old);
     if (w->brightness_pending ||
         (workspace_level(w) && lv_obj_has_state(workspace_level(w), LV_STATE_PRESSED)))
         w->status.brightness = old.brightness;
     orb_home_host_environment(w->home_host, orb_system_home_hour(w->status.clock_time), w->contrast);
-    bool level_page = w->surface == ORB_SHELL_DISPLAY ||
-        (w->surface == ORB_SHELL_CONTROL_CENTER && !w->page_index) ||
-        (w->surface == ORB_SHELL_SOUND && orb_settings_host_page_for(w->settings, w->surface) == 1);
-    if (!w->time_open && !level_page && (old.net != snapshot->net || old.link != snapshot->link)) render(w);
-    if (w->surface == ORB_SHELL_STACK &&
-        (strcmp(old.clock_time, snapshot->clock_time) || strcmp(old.clock_date, snapshot->clock_date))) {
-        if (previous_stack != stack_signature(w)) render(w);
-        else {
-            stack_refresh(w, ORB_STACK_REFRESH_CLOCK);
-        }
-    }
-    if ((w->surface == ORB_SHELL_FACE || w->surface == ORB_SHELL_OFFLINE) && w->page) {
-        face_snapshot(w);
-    } else if (w->surface == ORB_SHELL_CHARGING) {
+    if (faces_screen(w)) face_snapshot(w);
+    if (w->surface == ORB_SHELL_CHARGING) {
         orb_charging_model_t model = orb_charging_project(snapshot, w->contrast);
         orb_charging_host_update(w->charging_host, &model);
-    } else if (w->surface == ORB_SHELL_ABOUT) {
-        if (orb_system_about_changed(&old, snapshot)) render(w);
     }
-    if (w->surface == ORB_SHELL_CONTROL_CENTER && w->page_index) {
-        const orb_home_scene_t *scene = (w->home && w->home->online && w->home->synced && w->home->available) ? orb_control_home_scene(w->home, orb_system_home_hour(w->status.clock_time)) : NULL;
-        if (strcmp(w->home_scene_id, scene ? scene->id : "")) render(w);
-    }
-    if (w->surface == ORB_SHELL_BATTERY) {
-        if (old.desk_charge_limit != snapshot->desk_charge_limit || old.battery_setting_error != snapshot->battery_setting_error)
-            render(w);
-        else if (!orb_settings_host_update_battery(w->settings, snapshot)) render(w);
+    if (!w->time_open && orb_workspace_status_values_changed(w->surface, &old, snapshot)) {
+        w->nav_revision++; w->nav_surface_revision[w->surface]++; render_values(w);
     }
     orb_workspace_poll(w);
 }
@@ -2580,7 +2278,7 @@ void orb_workspace_set_silent(orb_workspace_t *w, bool silent)
     orb_sound_set_silent(silent);
     orb_power_snapshot_t p = orb_shell_power_snapshot(w->ctx);
     orb_sound_set_muted(w->silent, w->face_down || (p.revision && (p.silent || p.redact)));
-    if (w->surface != ORB_SHELL_CONTROL_CENTER || w->page_index) render(w);
+    render_values(w);
 }
 
 bool orb_workspace_volume_control_visible(const orb_workspace_t *w)
@@ -2592,15 +2290,15 @@ bool orb_workspace_volume_control_visible(const orb_workspace_t *w)
 
 bool orb_workspace_twist(orb_workspace_t *w, int detents)
 {
+    if (w) { home_prewarm_stop(w); lv_display_trigger_activity(w->display); }
     if (w && w->shown && w->display_active && w->surface == ORB_SHELL_DISPLAY &&
         orb_settings_host_display_twist(w->settings, detents)) return true;
     if (!w || !w->shown || !w->display_active || w->nav_pending || w->nav_presenting || w->opening)
         return false;
     nav_bind_rotary(w);
     bool changed;
-    if (!orb_app_host_twist(w->home_host, detents, &changed)) changed = orb_nav_rotary_step(&w->nav, detents);
-    /* A case twist has no pointer release. Retire the cached-list ownership
-     * too, otherwise render retries wait forever for a lift that cannot come. */
+    if (!orb_home_host_twist(w->home_host, detents, &changed)) changed = orb_nav_rotary_step(&w->nav, detents);
+    /* A twist has no pointer release: retire its cached-list ownership. */
     orb_round_list_scroll_finish(nav_scroll_owner(w));
     return changed;
 }
@@ -2627,8 +2325,7 @@ static void time_poll(orb_workspace_t *w)
         (w->time.timer_remaining_us + 999999) / 1000000;
     bool stopwatch_tick = state.stopwatch_elapsed_us / 1000000 != w->time.stopwatch_elapsed_us / 1000000;
     bool page_changed = orb_app_time_page_changed(time_screen(w));
-    /* Local utility state has no hub revision. Retire stale planes after a
-     * captured drag settles: invalidating its source/target would cancel it. */
+    /* Retire local Time planes after a captured drag settles. */
     if (changed || timer_tick || stopwatch_tick || page_changed)
         w->time_nav_dirty |= 1u << ORB_SHELL_TIME;
     if (changed || timer_tick || stopwatch_tick)
@@ -2640,14 +2337,13 @@ static void time_poll(orb_workspace_t *w)
         w->time_nav_dirty = 0;
     }
     w->time = state; w->time_polled_at = now;
-    if (was_stack != stack_signature(w) && w->surface == ORB_SHELL_STACK) render(w);
+    if (was_stack != stack_signature(w) && w->surface == ORB_SHELL_STACK) render_values(w);
     if (w->shown && w->display_active) {
         orb_app_host_poll(w->time_host);
         stack_refresh(w, ORB_STACK_REFRESH_TIME);
     }
 }
 
-/* Poll these owners before observing the model generation, as before. */
 static void poll_apps(orb_workspace_t *w)
 {
     play_sync_selection(w);
@@ -2662,11 +2358,12 @@ static void poll_apps(orb_workspace_t *w)
             if (w->nav_timer) lv_timer_resume(w->nav_timer);
         }
     }
-    orb_app_host_poll(w->home_host);
+    orb_home_host_poll(w->home_host);
     if (orb_workspace_home_refresh(&w->snapshots.home, &w->home)) {
+        nav_capture_content_changed(w);
         (void)orb_control_home_wait(&w->control_home_loading, &w->control_home_wait_at, w->home);
         home_status_refresh(w);
-        if (w->surface == ORB_SHELL_STACK) render(w);
+        if (w->surface == ORB_SHELL_STACK) render_values(w);
     }
     orb_shell_app_state_t app; orb_shell_apps_snapshot(&app);
     if (app.revision != w->app_revision) {
@@ -2679,18 +2376,12 @@ static void poll_apps(orb_workspace_t *w)
 
 void orb_workspace_poll(orb_workspace_t *w)
 {
-    if (w && w->surface == ORB_SHELL_CONTROL_CENTER && !w->page_index && orb_control_level(orb_app_host_current(w->control_host))) {
-        orb_control_model_t model = orb_control_project(&w->status, orb_sound_volume(), w->silent, w->ctx && orb_shell_quiet(w->ctx), w->flashlight, w->control_volume);
-        (void)orb_control_host_update(w->control_host, &model);
-    }
-    if (w && w->surface == ORB_SHELL_DISPLAY && !orb_settings_host_update_display(w->settings, w->ctx, w->status.brightness)) render(w);
-    if (w && w->surface == ORB_SHELL_SOUND &&
-        !orb_settings_host_update_sound(w->settings, w->silent, w->model->speech_voice, w->notice)) render(w);
+    home_prewarm_schedule(w);
+    if (w && (w->surface == ORB_SHELL_CONTROL_CENTER || w->surface == ORB_SHELL_DISPLAY ||
+        w->surface == ORB_SHELL_SOUND)) render_values(w);
     if (w && w->surface == ORB_SHELL_ONBOARDING) orb_system_views_poll(system_host(w), true);
     if (!w || w->fixture) return;
-    /* Closing the pager advances the model epoch. Do it after an object iris
-     * settles; its own lifecycle update must not immediately retire that iris.
-     * Retaining it during speculation also preserves cancelled Back/entry. */
+    /* Close the pager after its iris settles, preserving cancelled Back. */
     if (w->idle && !w->nav_pending && !w->nav_presenting && !workspace_idle_retained(w)) {
         orb_model_idle_close();
         orb_workspace_payload_free(w->idle); w->idle = NULL;
@@ -2707,13 +2398,13 @@ void orb_workspace_poll(orb_workspace_t *w)
     unsigned old_card_count = w->model->card_count;
     orb_stack_entry_t previous_stack = w->surface == ORB_SHELL_STACK ? stack_selected(w) : (orb_stack_entry_t){0};
     if (!orb_workspace_model_refresh(&w->snapshots.model, &w->model)) return;
+    /* Content keys cover drawn model values: invisible publications keep planes. */
+    nav_capture_content_changed(w);
     if (!ready(w)) w->selection_external = false;
-    /* Removing an earlier request should keep the viewed live activity under
-     * the crown. A new request still rises to the current priority position. */
+    /* Preserve the viewed activity when an earlier request is removed. */
     if (w->surface == ORB_SHELL_STACK && !w->card[0] && old_card_count > w->model->card_count &&
         previous_stack.kind != ORB_STACK_CARD) stack_restore_entry(w, previous_stack);
-    /* Only confirmed Mac telemetry may drive the volume HUD. The initial
-     * snapshot is baseline, and an unacknowledged twist never invents a value. */
+    /* Only confirmed Mac telemetry, after the baseline, drives the volume HUD. */
     if (w->ctx && old_media_valid && w->model->nowplaying_valid &&
         w->model->nowplaying_supported && old_media_volume != w->model->nowplaying.volume)
         orb_shell_media_volume(w->ctx, (unsigned)w->model->nowplaying.volume);
@@ -2738,7 +2429,7 @@ void orb_workspace_poll(orb_workspace_t *w)
         orb_model_idle_snapshot(w->idle);
         /* Keep the More footer visible through pending/error. A confirmed
          * replacement starts at its first session, never an old page offset. */
-        if (loading && !w->idle->pending && !w->idle->error[0]) w->navigation_pending = true;
+        if (loading && !w->idle->pending && !w->idle->error[0]) { w->restore_place = true; w->restore_scroll = 0; }
     }
     uint8_t level = old_voice.level;
     old_voice.level = w->model->voice.level;
@@ -2756,8 +2447,7 @@ void orb_workspace_poll(orb_workspace_t *w)
     }
     if (effects.approval_cue != ORB_NOTIFICATION_CUE_NONE)
         orb_sound_play(effects.approval_cue == ORB_NOTIFICATION_CUE_DENY ? ORB_SOUND_DENY : ORB_SOUND_APPROVE);
-    /* A fast card confirmation may already be IDLE when the UI next polls.
-     * The model's answered flag owns the receipt; idle never proves delivery. */
+    /* Only the authoritative answered flag proves delivery, including fast IDLE replies. */
     const char *voice_card = old_voice.card[0] ? old_voice.card : w->model->voice.card;
     const orb_notification_record_t *spoken = orb_notification_history_find(w->notifications, voice_card);
     if (w->surface == ORB_SHELL_VOICE && spoken && (spoken->queued || spoken->resolved)) {
@@ -2773,29 +2463,17 @@ void orb_workspace_poll(orb_workspace_t *w)
     if (orb_voice_flow_held(w->voice_flow) || (level_only && w->surface == ORB_SHELL_VOICE &&
         old_phase == ORB_VOICE_RECORDING && ready(w) == was_synced)) { orb_voice_host_meter(w->voice_host); return; }
     voice_focus(w);
-    if (!w->opening && !w->navigation_pending && !w->nav_pending && !w->nav_presenting) {
-        w->nav_revision++;
-        if (agents_refresh(w)) return;
-    }
-    if (faces_screen(w)) { face_snapshot(w); return; }
+    if (w->surface == ORB_SHELL_CARD) (void)agents_refresh(w);
+    if (w->surface == ORB_SHELL_VOICE && orb_voice_host_refresh(w->voice_host)) return;
+    if ((w->surface == ORB_SHELL_FACE || w->surface == ORB_SHELL_OFFLINE) && faces_screen(w)) { face_snapshot(w); return; }
     if (w->surface == ORB_SHELL_HOME || w->time_open) return;
-    if (!new_card && (w->surface == ORB_SHELL_DISPLAY || (w->surface == ORB_SHELL_WEATHER && orb_settings_host_update_weather(w->settings, w->model)) ||
-        (w->surface == ORB_SHELL_CONTROL_CENTER && !w->page_index) ||
-        (w->surface == ORB_SHELL_SOUND && orb_settings_host_page_for(w->settings, w->surface) == 1))) return;
-    if (w->surface == ORB_SHELL_STACK && orb_stack_screen_has_metrics(orb_app_host_current(w->stack_host)) && old_card_count == w->model->card_count &&
-        previous_stack.kind == stack_selected(w).kind && previous_stack.index == stack_selected(w).index) {
-        if (previous_stack.kind == ORB_STACK_HOME) { stack_refresh(w, ORB_STACK_REFRESH_HOME); return; }
-        if (previous_stack.kind == ORB_STACK_USAGE) { stack_refresh(w, ORB_STACK_REFRESH_USAGE); return; }
-    }
-    if (w->opening) {
-        w->scaffolded = false;
-    }
-    render(w);
+    render_values(w);
 }
 
 void orb_workspace_navigate(orb_workspace_t *w, orb_shell_surface_t surface)
 {
     if (!w || surface > ORB_SHELL_SURFACE_LAST) return;
+    nav_capture_stop(w);
     /* Physical navigation must retire even an asynchronously pending snapshot.
      * Otherwise its later prepare callback can replace the button's new page. */
     if (w->nav_pending || w->nav_presenting || w->nav_fallback) nav_cancel(w);
@@ -2815,15 +2493,16 @@ void orb_workspace_navigate(orb_workspace_t *w, orb_shell_surface_t surface)
             }
         }
     }
+    if (surface == ORB_SHELL_HOME && orb_home_host_needs_build(w->home_host, w->home_fresh_entry) && nav_button(w, surface, false)) return;
     /* Preserve a final return plane before direct selection changes the live
      * surface; Back must not rebuild it during its first visible frame. */
     if (w->compositor && surface != w->surface &&
         (orb_kit_motion_settling(w->page) || w->nav_apps_preview[0]) && !nav_capture(w, w->surface, 0))
         orb_nav_compositor_invalidate(w->compositor, 0);
     if (w->compositor && surface != w->surface && w->nav_cached[0] == w->surface &&
-        orb_nav_compositor_valid(w->compositor, 0, w->nav_revision)) {
+        nav_cache_valid(w, 0)) {
         unsigned retain = w->nav_cached[1] == surface &&
-            orb_nav_compositor_valid(w->compositor, 1, w->nav_revision) ? 2 : 1;
+            nav_cache_valid(w, 1) ? 2 : 1;
         if (orb_nav_compositor_swap(w->compositor, 0, retain)) {
             orb_shell_surface_t previous = w->nav_cached[0];
             w->nav_cached[0] = w->nav_cached[retain];
@@ -2897,26 +2576,9 @@ bool orb_workspace_face_local(const orb_workspace_t *w)
 void orb_workspace_open_metrics(const orb_workspace_t *w, orb_shell_open_metrics_t *out)
 {
     if (!w || !out) return;
-    *out = w->open;
-    out->active |= orb_kit_motion_settling(w->root);
-    out->active |= w->nav_cached[0] == w->surface && w->nav_apps_preview[0];
-    out->retaining_snapshot = w->nav_settle_capture;
-    if (w->compositor) {
-        orb_nav_compositor_stats_t stats = {0};
-        orb_nav_compositor_stats(w->compositor, &stats);
-        out->cache_bytes = stats.snapshot_bytes;
-        out->cache_entries = (uint32_t)(stats.snapshot_bytes / OPEN_PIXELS);
-        out->snapshot_captures = stats.captures;
-        out->background_prepares = stats.background_prepares;
-        out->background_hits = stats.background_hits;
-        return;
-    }
-    for (unsigned i = 0; i < OPEN_CACHE_COUNT; i++) {
-        if (w->cache[i].image.data) {
-            out->cache_entries++;
-            out->cache_bytes += OPEN_PIXELS;
-        }
-    }
+    orb_workspace_page_metrics(w->root, &w->open,
+        w->nav_cached[0] == w->surface && w->nav_apps_preview[0], w->nav_settle_capture, w->compositor, w->cache, OPEN_CACHE_COUNT, out);
+    out->admission_pending = orb_workspace_admission_pending(w);
 }
 
 bool orb_workspace_increase_contrast(const orb_workspace_t *w) { return w && w->contrast; }
@@ -2926,4 +2588,9 @@ bool orb_workspace_speech_agent(const orb_workspace_t *w, orb_agent_t *agent)
     if (!w || !agent || !ready(w)) return false;
     orb_voice_state_t voice;
     return orb_model_get_voice(&voice) && orb_app_voice_speech_agent(w->model, &voice, agent);
+}
+
+void orb_workspace_render_stats(const orb_workspace_t *w, orb_workspace_render_stats_t *out)
+{
+    if (out) *out = (orb_workspace_render_stats_t){w ? w->page_rebuilds : 0, w ? w->value_updates : 0};
 }

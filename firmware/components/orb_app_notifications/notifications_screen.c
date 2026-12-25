@@ -1,6 +1,7 @@
 /* HIG §§1/4/7: retain the existing matte long look and chord-fitted list.
  * Shell route anchors and explicit age-update opportunities stay unchanged. */
 #include "orb_app_notifications.h"
+#include "orb_screen_build.h"
 #include "orb_input.h"
 #include "orb_page.h"
 
@@ -40,6 +41,19 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     (void)args;
     lv_obj_t *root = orb_screen_root(instance);
     lv_obj_set_clickable(root, false); lv_obj_set_event_bubble(root, true);
+    orb_screen_host_t *host = orb_screen_host(instance);
+    orb_screen_update_t projection = {0};
+    if (host->config.project && host->config.project(host->config.context,
+        orb_screen_descriptor(instance)->id, &projection) && projection.model &&
+        projection.model->size == sizeof(orb_app_notifications_model_t)) {
+        const orb_app_notifications_model_t *model = projection.model->data;
+        orb_notifications_page_t page = orb_app_notifications_compose(instance, model->view, &model->config);
+        if (orb_build_active() && orb_build_deferred()) {
+            orb_screen_build_defer(instance);
+            return true;
+        }
+        return page.title != NULL;
+    }
     return true;
 }
 
@@ -64,7 +78,7 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *v
     (void)instance; (void)value;
 }
 static void destroy(orb_screen_instance_t *instance)
-{ orb_notifications_view_reset(((notifications_state_t *)orb_screen_state(instance))->view); }
+{ orb_notifications_view_reset_page(((notifications_state_t *)orb_screen_state(instance))->view, orb_screen_root(instance)); }
 static bool save(const orb_screen_instance_t *instance, orb_screen_context_t *context, size_t capacity)
 { (void)instance; return capacity >= sizeof(*context); }
 static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t *context)
@@ -87,6 +101,7 @@ static bool rim(orb_screen_instance_t *instance, orb_rim_binding_t *binding)
     notifications_state_t *state = orb_screen_state(instance);
     lv_obj_t *list = state->page.viewport;
     if (!list) return false;
+    lv_obj_update_layout(list);
     int maximum = LV_MAX(0, lv_obj_get_scroll_y(list) + lv_obj_get_scroll_bottom(list));
     if (!maximum) return false;
     *binding = (orb_rim_binding_t){.property = 1, .kind = ORB_RIM_SCROLL,

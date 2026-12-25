@@ -98,6 +98,9 @@ static inline bool orb_devtools_wire_command(const char *method, const cJSON *pa
         expected = 1; named = true;
         if (!orb_devtools_wire_one_of(cJSON_GetArrayItem(args, 0), opens)) return false;
         name = "bench_open";
+    } else if (!strcmp(name, "bench_launch")) {
+        expected = 1; named = true;
+        if (!orb_devtools_wire_one_of(cJSON_GetArrayItem(args, 0), games)) return false;
     } else if (!strcmp(name, "bench_scroll") || !strcmp(name, "bench_game")) {
         expected = 2; named = true;
         if (!orb_devtools_wire_one_of(cJSON_GetArrayItem(args, 0),

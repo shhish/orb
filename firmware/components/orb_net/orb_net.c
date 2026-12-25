@@ -66,7 +66,10 @@ static const char *TAG = "net";
 
 #define NET_CORE 0             /* with Wi-Fi and the link; the UI has core 1 */
 #define NET_PRIORITY 4
-#define NET_STACK 4096         /* event handling plus the app's (non-blocking) callback */
+/* Board high-water usage: 976 B. Keep >3x for join's wifi_config_t, NVS,
+ * provisioning teardown and the nonblocking app callback; TLS runs elsewhere.
+ * Keep this stack internal: join/verified/forget can write flash. */
+#define NET_STACK 3072
 #define PROV_JOIN_ATTEMPTS 3   /* joins with new credentials before the client is told they failed */
 #define RESTART_DELAY_MS 500   /* lets the UI show UNPROVISIONED before restarting into provisioning */
 #define NVS_VERIFIED "verified"   /* u8: the stored network has had an address */

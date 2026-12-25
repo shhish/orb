@@ -13,12 +13,16 @@
 #include "orb_model.h"
 #include "orb_ui.h"
 #include "sim_display.h"
+#include "../../firmware/components/orb_display/orb_touch_ring.h"
 
 static uint32_t s_now;
 static unsigned s_checks;
 static orb_shell_t *s_shell;
 static lv_indev_t *s_developer;
 static lv_indev_data_t s_touch;
+static orb_touch_ring_t s_ring = {.delivered.kind = ORB_TOUCH_UP};
+static bool s_read_ring;
+static unsigned s_clicks, s_lost;
 
 #define CHECK(value) do { ++s_checks; if (!(value)) { \
     fprintf(stderr, "%s:%d at %u ms: %s\n", __FILE__, __LINE__, s_now, #value); exit(1); \
@@ -28,6 +32,17 @@ static uint32_t tick(void) { return s_now; }
 static void read_pointer(lv_indev_t *input, lv_indev_data_t *out)
 {
     *out = input == s_developer ? s_touch : (lv_indev_data_t){.state = LV_INDEV_STATE_RELEASED};
+    if (input != s_developer && s_read_ring) {
+        orb_touch_event_t sample;
+        bool fresh = orb_touch_ring_pop(&s_ring, &sample);
+        if (!fresh) sample = s_ring.delivered;
+        if (fresh && sample.kind == ORB_TOUCH_CANCEL) lv_indev_wait_release(input);
+        out->point = (lv_point_t){sample.x, sample.y};
+        out->state = sample.kind == ORB_TOUCH_DOWN || sample.kind == ORB_TOUCH_MOVE ?
+            LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+        out->timestamp = fresh ? (uint32_t)(sample.at_us / 1000) : 0;
+        out->continue_reading = s_ring.count > 0;
+    }
 }
 static void advance(unsigned ms)
 {
@@ -45,6 +60,51 @@ static lv_indev_t *pointer(void)
     lv_indev_set_read_cb(input, read_pointer);
     lv_indev_set_display(input, lv_display_get_default());
     return input;
+}
+static void contact_event(lv_event_t *event)
+{
+    if (lv_event_get_code(event) == LV_EVENT_CLICKED) s_clicks++;
+    if (lv_event_get_code(event) == LV_EVENT_PRESS_LOST) s_lost++;
+}
+static void buffered_contact_cancel(lv_indev_t *physical)
+{
+    lv_obj_t *saved = lv_screen_active();
+    lv_obj_t *screen = lv_obj_create(NULL);
+    lv_obj_t *target = lv_obj_create(screen);
+    lv_obj_set_size(target, 100, 100);
+    lv_obj_center(target);
+    lv_obj_set_clickable(target, true);
+    lv_obj_add_event_cb(target, contact_event, LV_EVENT_ALL, NULL);
+    lv_screen_load(screen);
+    lv_obj_update_layout(screen);
+    s_read_ring = true;
+    orb_touch_ring_sample(&s_ring, 233, 233, true, 1000);
+    lv_indev_read(physical);
+    for (unsigned i = 0; i < ORB_TOUCH_RING_SIZE; i++)
+        orb_touch_ring_sample(&s_ring, 233, 233, i % 2, 2000 + i * 1000);
+    orb_touch_ring_sample(&s_ring, 233, 233, false, 40000);
+    CHECK(s_ring.count == 1 && s_ring.events[s_ring.read].kind == ORB_TOUCH_CANCEL);
+    lv_indev_read(physical);
+    CHECK(!s_clicks && s_lost == 1); /* Real LVGL PRESS_LOST, never CLICKED. */
+    /* A subsequent real DOWN/UP works; cancellation never strands the indev. */
+    orb_touch_ring_sample(&s_ring, 233, 233, true, 50000);
+    orb_touch_ring_sample(&s_ring, 233, 233, false, 60000);
+    lv_indev_read(physical);
+    CHECK(s_clicks == 1 && !s_ring.count);
+    orb_touch_ring_sample(&s_ring, 233, 233, true, 70000);
+    lv_indev_read(physical);
+    orb_touch_ring_cancel(&s_ring, 80000); /* Persistent I2C fault. */
+    lv_indev_read(physical);
+    CHECK(s_clicks == 1 && s_lost == 2);
+    CHECK(!orb_touch_ring_sample(&s_ring, 233, 233, true, 90000));
+    CHECK(!orb_touch_ring_sample(&s_ring, 233, 233, false, 100000));
+    orb_touch_ring_sample(&s_ring, 233, 233, true, 110000);
+    orb_touch_ring_sample(&s_ring, 233, 233, false, 120000);
+    lv_indev_read(physical);
+    CHECK(s_clicks == 2);
+    s_read_ring = false;
+    lv_screen_load(saved);
+    lv_obj_delete(screen);
 }
 static lv_obj_t *semantic(lv_obj_t *root, const char *id)
 {
@@ -101,6 +161,7 @@ int main(void)
     CHECK(orb_model_init()); CHECK(orb_home_init());
     orb_model_reset(); orb_model_set_connection(true, true);
     lv_indev_t *physical = pointer();
+    buffered_contact_cancel(physical);
     s_shell = orb_shell_create(lv_screen_active(), NULL, NULL); CHECK(s_shell);
     orb_shell_snapshot_t status = {.net = ORB_SHELL_NET_CONNECTED, .link = ORB_SHELL_LINK_ONLINE,
         .battery_pct = 80, .usb = true, .brightness = 70};

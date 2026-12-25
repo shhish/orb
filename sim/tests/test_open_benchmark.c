@@ -137,6 +137,7 @@ static void settle(void)
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
     lv_init();
     lv_tick_set_cb(tick);
     lv_display_t *display = sim_display_create();

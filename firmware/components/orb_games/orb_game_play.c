@@ -1,8 +1,13 @@
 #include "orb_game_play.h"
+#include "orb_build.h"
 #include "orb_kit.h"
 #include "orb_sound.h"
-#ifdef ESP_PLATFORM
 #include "orb_memory.h"
+#include "src/draw/lv_draw_private.h"
+#include "src/core/lv_refr_private.h"
+#include "src/display/lv_display_private.h"
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
 #endif
 
 #include <math.h>
@@ -24,7 +29,8 @@ void orb_game_preview(orb_game_state_t *state, orb_game_kind_t kind)
 }
 
 struct orb_game_play_view {
-    lv_obj_t *root, *art[3], *title, *progress, *play, *dots;
+    lv_obj_t *root, *art[3], *title, *progress, *play, *dots, *heading;
+    orb_build_plan_t plan;
     /* Only the centred game is drawn as an arena (neighbours are glyphs), so
      * hold one miniature. Five full states and sprite sets exceeded the 64 KB
      * games budget on the board and the picker drew nothing. */
@@ -37,12 +43,71 @@ struct orb_game_play_view {
     unsigned index;
     bool system_input;
     bool (*input_allowed)(void *context);
+    struct orb_game_play_view *raster_next;
+    lv_draw_buf_t raster;
+    lv_area_t raster_area;
+    lv_timer_t *raster_timer;
+    uint16_t raster_row;
+    lv_color_t raster_fill;
+    uint64_t raster_used;
+    bool raster_pinned, miniature_ready, raster_deferred, raster_attempted, raster_ready, presentation_ready;
 };
 
 /* It shares the 160 KB games budget with a running game beneath it. */
 _Static_assert(sizeof(struct orb_game_play_view) <= 48 * 1024, "Play picker outgrew its games budget share");
 
 static void deleted(lv_event_t *e);
+static orb_game_play_view_t *s_rasters;
+static bool raster_can_prepare(orb_game_play_view_t *view);
+static void raster_tick(lv_timer_t *timer);
+
+static void raster_drop(orb_game_play_view_t *view)
+{
+    view->raster_ready = false;
+    view->raster_row = 0;
+    if (!view->raster.data) return;
+    /* Selection/deletion run between refreshes. Submitted image tasks retain
+     * the data pointer until both software workers have finished. */
+    lv_draw_wait_for_finish();
+    free(view->raster.data);
+    orb_memory_release(ORB_MEMORY_RASTER, view->raster.data_size);
+    memset(&view->raster, 0, sizeof(view->raster));
+    view->raster_pinned = false;
+}
+
+static uint64_t raster_oldest(void *context)
+{
+    (void)context;
+    uint64_t oldest = UINT64_MAX;
+    for (orb_game_play_view_t *v = s_rasters; v; v = v->raster_next)
+        if (v->raster.data && !v->raster_pinned && v->raster_used < oldest) oldest = v->raster_used;
+    return oldest;
+}
+
+static bool raster_evict(void *context)
+{
+    uint64_t oldest = raster_oldest(context);
+    if (oldest == UINT64_MAX) return false;
+    for (orb_game_play_view_t *v = s_rasters; v; v = v->raster_next)
+        if (v->raster.data && !v->raster_pinned && v->raster_used == oldest) {
+            raster_drop(v);
+            if (v->raster_timer) lv_timer_pause(v->raster_timer);
+            return true;
+        }
+    return false;
+}
+
+static void raster_frame_ready(lv_event_t *event)
+{
+    orb_game_play_view_t *view = lv_event_get_user_data(event);
+    if (view->raster_pinned) lv_draw_wait_for_finish();
+    view->raster_pinned = false;
+    /* Optional pixels never lengthen admission or draw from REFR_READY. A
+     * revealed native pose arms three bounded preparation callbacks instead. */
+    if (view->raster_timer && !view->raster_ready &&
+        (!view->raster_attempted || view->raster.data) && raster_can_prepare(view))
+        lv_timer_resume(view->raster_timer);
+}
 
 /* --- minimal content drawing, mirroring orb_game_view's flat shapes ---- */
 
@@ -187,6 +252,129 @@ static void draw_peek(lv_layer_t *layer, orb_game_kind_t kind, int x, int y)
     }
 }
 
+static bool raster_begin(orb_game_play_view_t *view)
+{
+    raster_drop(view);
+    view->raster_attempted = true;
+    lv_obj_t *art = view->art[1];
+    lv_obj_update_layout(art);
+    lv_area_t area;
+    lv_obj_get_coords(art, &area);
+    uint32_t width = lv_area_get_width(&area), height = lv_area_get_height(&area);
+    lv_display_t *display = lv_obj_get_display(art);
+    lv_color_format_t format = lv_display_get_color_format(display);
+    if (format != LV_COLOR_FORMAT_RGB565 && format != LV_COLOR_FORMAT_RGB565_SWAPPED) return false;
+    uint32_t stride = LV_ALIGN_UP(width * 2, 4), bytes = stride * height;
+    if (!orb_memory_cache_admit(ORB_MEMORY_RASTER, bytes)) return false;
+#ifdef ESP_PLATFORM
+    void *pixels = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    void *pixels = malloc(bytes);
+#endif
+    if (!pixels) { orb_memory_release(ORB_MEMORY_RASTER, bytes); return false; }
+    /* HIG §§1/5: the disc sits on true black. Prepare in the panel's native
+     * format so overlapping translucent sprites round exactly as live draws.
+     * Alpha/transform layers keep vectors; a prequantized image would differ. */
+    memset(pixels, 0, bytes);
+    lv_draw_buf_init(&view->raster, width, height, format, stride, pixels, bytes);
+    view->raster_area = area;
+    view->raster_used = orb_memory_cache_touch();
+    return true;
+}
+
+static bool raster_band(orb_game_play_view_t *view)
+{
+    lv_obj_t *art = view->art[1];
+    lv_display_t *display = lv_obj_get_display(art);
+    lv_area_t area = view->raster_area;
+    lv_layer_t layer;
+    lv_layer_init(&layer);
+    layer.draw_buf = &view->raster;
+    layer.display = display;
+    layer.buf_area = area;
+    layer._clip_area = area;
+    layer._clip_area.y1 += view->raster_row;
+    layer._clip_area.y2 = LV_MIN(area.y2, layer._clip_area.y1 + 59);
+    layer.phy_clip_area = layer._clip_area;
+    layer.color_format = view->raster.header.cf;
+    lv_layer_t *previous_layer = display->layer_head;
+    lv_display_t *previous_display = lv_refr_get_disp_refreshing();
+    display->layer_head = &layer;
+    lv_refr_set_disp_refreshing(display);
+    view->raster_pinned = true;
+    lv_draw_rect_dsc_t background;
+    lv_draw_rect_dsc_init(&background);
+    lv_obj_init_draw_rect_dsc(art, LV_PART_MAIN, &background);
+    view->raster_fill = background.bg_color;
+    lv_draw_rect(&layer, &background, &area);
+    draw_miniature(&layer, &view->miniature, view->sprites, view->sprite_count,
+        (area.x1 + area.x2 + 1) / 2, (area.y1 + area.y2 + 1) / 2, PICKER_SCALE);
+    layer.all_tasks_added = true;
+    while (layer.draw_task_head) {
+        lv_draw_dispatch_wait_for_request();
+        lv_draw_dispatch();
+    }
+    display->layer_head = previous_layer;
+    lv_refr_set_disp_refreshing(previous_display);
+    view->raster_pinned = false;
+    view->raster_row += 60;
+    view->raster_ready = view->raster_row >= view->raster.header.h;
+    return view->raster_ready;
+}
+
+static void raster_prepare(orb_game_play_view_t *view)
+{
+    if (raster_begin(view)) while (!raster_band(view)) {}
+}
+
+static bool raster_can_prepare(orb_game_play_view_t *view)
+{
+    if (!view->presentation_ready || !lv_obj_is_visible(view->root)) return false;
+    for (lv_obj_t *obj = view->root; obj; obj = lv_obj_get_parent(obj)) {
+        if (lv_obj_get_style_opa(obj, 0) != LV_OPA_COVER ||
+            lv_obj_get_style_transform_scale_x(obj, 0) != LV_SCALE_NONE ||
+            lv_obj_get_style_transform_scale_y(obj, 0) != LV_SCALE_NONE ||
+            lv_obj_get_style_translate_x(obj, 0) || lv_obj_get_style_translate_y(obj, 0)) return false;
+    }
+    return !orb_kit_motion_settling(view->root);
+}
+
+static void raster_tick(lv_timer_t *timer)
+{
+    orb_game_play_view_t *view = lv_timer_get_user_data(timer);
+    if (!raster_can_prepare(view)) { lv_timer_pause(timer); return; }
+    if (view->raster.data && view->raster_row &&
+        !lv_color_eq(view->raster_fill, lv_obj_get_style_bg_color(view->art[1], 0))) {
+        /* A material/contrast update between bands must not publish mixed
+         * epochs. Retire the optional source and keep exact native drawing. */
+        raster_drop(view);
+        lv_timer_pause(timer);
+        view->raster_deferred = false;
+        return;
+    }
+    if ((!view->raster.data && !raster_begin(view)) || raster_band(view)) {
+        lv_timer_pause(timer);
+        view->raster_deferred = false;
+    }
+}
+
+static bool raster_draw(orb_game_play_view_t *view, lv_layer_t *layer, const lv_area_t *area)
+{
+    lv_obj_t *art = view->art[1];
+    if (!view->raster_ready || layer->color_format != view->raster.header.cf || layer->opa != LV_OPA_COVER ||
+        lv_area_get_width(area) != view->raster.header.w || lv_area_get_height(area) != view->raster.header.h ||
+        !lv_color_eq(view->raster_fill, lv_obj_get_style_bg_color(art, 0)) ||
+        lv_obj_get_style_bg_opa(art, 0) != LV_OPA_COVER) return false;
+    lv_draw_image_dsc_t image;
+    lv_draw_image_dsc_init(&image);
+    image.base.obj = art;
+    image.src = &view->raster;
+    lv_draw_image(layer, &image, area);
+    view->raster_used = orb_memory_cache_touch();
+    view->raster_pinned = true;
+    return true;
+}
+
 static void draw(lv_event_t *e)
 {
     orb_game_play_view_t *v = lv_event_get_user_data(e);
@@ -203,7 +391,7 @@ static void draw(lv_event_t *e)
     if (direction) {
         unsigned neighbour = (v->index + ORB_GAME_COUNT + direction) % ORB_GAME_COUNT;
         draw_peek(layer, (orb_game_kind_t)neighbour, x - direction * 60, y);
-    } else {
+    } else if (!raster_draw(v, layer, &area)) {
         draw_miniature(layer, &v->miniature, v->sprites, v->sprite_count,
                        x, y, PICKER_SCALE);
     }
@@ -276,14 +464,25 @@ void orb_game_play_view_select(orb_game_play_view_t *view, orb_game_kind_t kind)
     lv_obj_set_hidden(view->progress, !view->progress_text[view->index][0]);
     /* Prepare the one retained arena while idle. Selecting with the rim may
      * update content, but no allocation or game initialization runs in draw. */
-    orb_game_preview(&view->miniature, kind);
-    view->sprite_count = orb_game_sprites(&view->miniature, view->sprites, ORB_GAME_MAX_SPRITES);
+    bool changed = !view->miniature_ready || view->miniature.kind != kind;
+    if (changed) {
+        orb_game_preview(&view->miniature, kind);
+        view->sprite_count = orb_game_sprites(&view->miniature, view->sprites, ORB_GAME_MAX_SPRITES);
+        view->miniature_ready = true;
+    }
     orb_kit_page_dots_set_active(view->dots, view->index, ORB_KIT_PLAY);
     layout(view);
+    if (view->raster_deferred && changed) {
+        raster_drop(view);
+        view->raster_attempted = false;
+    } else if (!view->raster_deferred && (changed || !view->raster_attempted)) {
+        if (orb_build_active()) orb_build_cost(ORB_BUILD_RASTER);
+        raster_prepare(view);
+    }
     for (unsigned i = 0; i < 3; i++) lv_obj_invalidate(view->art[i]);
 }
 
-orb_game_play_view_t *orb_game_play_view_create(lv_obj_t *parent,
+orb_game_play_view_t *orb_game_play_view_scaffold(lv_obj_t *parent,
                                                 orb_game_play_action_cb_t callback,
                                                 void *context,
                                                 const char *const progress[ORB_GAME_COUNT])
@@ -295,6 +494,11 @@ orb_game_play_view_t *orb_game_play_view_create(lv_obj_t *parent,
     orb_game_play_view_t *v = calloc(1, sizeof(*v));
 #endif
     if (!v) return NULL;
+    v->raster_deferred = true;
+    v->raster_next = s_rasters;
+    s_rasters = v;
+    orb_memory_cache_register(ORB_MEMORY_RASTER, raster_oldest, raster_evict, NULL);
+    lv_display_add_event_cb(lv_obj_get_display(parent), raster_frame_ready, LV_EVENT_REFR_READY, v);
     v->callback = callback;
     v->context = context;
     v->root = lv_obj_create(parent);
@@ -307,17 +511,24 @@ orb_game_play_view_t *orb_game_play_view_create(lv_obj_t *parent,
     lv_obj_set_scrollable(v->root, false);
     lv_obj_set_event_bubble(v->root, true);
     lv_obj_add_event_cb(v->root, swipe, LV_EVENT_GESTURE, v);
+    v->raster_timer = lv_timer_create(raster_tick, 16, v);
+    if (v->raster_timer) lv_timer_pause(v->raster_timer);
 
     for (unsigned i = 0; i < ORB_GAME_COUNT; ++i) {
         snprintf(v->progress_text[i], sizeof(v->progress_text[i]), "%s",
                  progress && progress[i] ? progress[i] : "");
     }
 
-    orb_kit_rim_title_create(v->root, "PLAY", ORB_KIT_PLAY);
+    return v;
+}
+
+static void build(orb_game_play_view_t *v)
+{
+    ORB_BUILD_PART(&v->plan) { v->heading = orb_kit_rim_title_create_lazy(v->root, "PLAY", ORB_KIT_PLAY); }
     /* Art is content, not glass. All three use the same kit role even though
      * the neighbour centres intentionally sit beyond the bezel (HIG §1). */
     static const int centres[] = {-30, PICKER_CX, 496};
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 3; i++) ORB_BUILD_PART(&v->plan) {
         int direction = (int)i - 1;
         lv_obj_t *art = orb_kit_disc_create(v->root, ORB_KIT_DISC_ART,
             ORB_KIT_ACCENT_FILL, ORB_GRAY6, NULL);
@@ -329,33 +540,60 @@ orb_game_play_view_t *orb_game_play_view_create(lv_obj_t *parent,
         lv_obj_add_event_cb(art, direction ? peek_clicked : clicked, LV_EVENT_CLICKED, v);
     }
 
-    v->title = lv_label_create(v->root);
-    lv_obj_set_style_text_color(v->title, ORB_LABEL, 0);
-    lv_obj_set_style_text_align(v->title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_clickable(v->title, false);
-    v->progress = lv_label_create(v->root);
-    orb_text_apply(v->progress, ORB_TEXT_FOOTNOTE2, ORB_TEXT_TABULAR, 0);
-    lv_obj_set_style_text_color(v->progress, ORB_KIT_SECONDARY, 0);
-    lv_obj_set_style_text_opa(v->progress, ORB_KIT_SECONDARY_OPA, 0);
-    lv_obj_set_style_text_align(v->progress, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(v->progress, LV_LABEL_LONG_MODE_WRAP);
-    lv_label_set_max_lines(v->progress, 1);
-    lv_obj_set_clickable(v->progress, false);
-    v->play = orb_kit_button_primary_create(v->root, "Play", ORB_KIT_PLAY);
-    lv_obj_set_event_bubble(v->play, true);
-    lv_obj_add_event_cb(v->play, clicked, LV_EVENT_CLICKED, v);
-    v->dots = orb_kit_page_dots_create(v->root, ORB_GAME_COUNT);
-    /* Review #1: the kit's r186 row sat 6 px under the Play capsule. On the
-     * rim at r214 it clears Play by 20 px; five dots stay concentric to
-     * within 0.3 px of the translated arc. */
-    lv_obj_align(v->dots, LV_ALIGN_CENTER, 0, 214 - 186);
-    orb_game_play_view_select(v, ORB_GAME_MARBLE);
-    lv_subject_add_observer_obj(orb_fonts_subject(), fonts_changed, v->root, v);
-    return v;
+    ORB_BUILD_PART(&v->plan) {
+        v->title = lv_label_create(v->root);
+        lv_obj_set_style_text_color(v->title, ORB_LABEL, 0);
+        lv_obj_set_style_text_align(v->title, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_clickable(v->title, false);
+        v->progress = lv_label_create(v->root);
+        orb_text_apply(v->progress, ORB_TEXT_FOOTNOTE2, ORB_TEXT_TABULAR, 0);
+        lv_obj_set_style_text_color(v->progress, ORB_KIT_SECONDARY, 0);
+        lv_obj_set_style_text_opa(v->progress, ORB_KIT_SECONDARY_OPA, 0);
+        lv_obj_set_style_text_align(v->progress, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(v->progress, LV_LABEL_LONG_MODE_WRAP);
+        lv_label_set_max_lines(v->progress, 1);
+        lv_obj_set_clickable(v->progress, false);
+    }
+    ORB_BUILD_PART(&v->plan) {
+        v->play = orb_kit_button_primary_create(v->root, "Play", ORB_KIT_PLAY);
+        lv_obj_set_event_bubble(v->play, true);
+        lv_obj_add_event_cb(v->play, clicked, LV_EVENT_CLICKED, v);
+    }
+    ORB_BUILD_PART(&v->plan) {
+        v->dots = orb_kit_page_dots_create(v->root, ORB_GAME_COUNT);
+        /* Review #1: the kit's r186 row sat 6 px under the Play capsule. On the
+         * rim at r214 it clears Play by 20 px; five dots stay concentric to
+         * within 0.3 px of the translated arc. */
+        lv_obj_align(v->dots, LV_ALIGN_CENTER, 0, 214 - 186);
+    }
+    ORB_BUILD_PART(&v->plan) {
+        /* Admission prepares state only. Native art remains identical while
+         * optional cache bands are prepared after the complete view reveals. */
+        v->raster_deferred = orb_build_active();
+        orb_game_play_view_select(v, ORB_GAME_MARBLE);
+        lv_subject_add_observer_obj(orb_fonts_subject(), fonts_changed, v->root, v);
+    }
+}
+
+bool orb_game_play_view_build_step(orb_game_play_view_t *v)
+{
+    if (!v) return false;
+    orb_build_plan_begin(&v->plan);
+    build(v);
+    if (v->plan.yielded) return false;
+    v->presentation_ready = orb_kit_rim_prepare_step(v->heading);
+    return v->presentation_ready;
 }
 
 static void deleted(lv_event_t *e)
 {
+    orb_game_play_view_t *view = lv_event_get_user_data(e);
+    if (view->raster_timer) lv_timer_delete(view->raster_timer);
+    lv_display_remove_event_cb_with_user_data(lv_obj_get_display(view->root), raster_frame_ready, view);
+    raster_drop(view);
+    orb_game_play_view_t **entry = &s_rasters;
+    while (*entry && *entry != view) entry = &(*entry)->raster_next;
+    if (*entry) *entry = view->raster_next;
 #ifdef ESP_PLATFORM
     orb_memory_free(lv_event_get_user_data(e));
 #else
@@ -378,8 +616,24 @@ orb_game_kind_t orb_game_play_view_selected(const orb_game_play_view_t *view)
     return view ? (orb_game_kind_t)view->index : ORB_GAME_MARBLE;
 }
 
+bool orb_game_play_view_activate(orb_game_play_view_t *view)
+{
+    if (!view || !view->art[1]) return false;
+    lv_obj_send_event(view->art[1], LV_EVENT_CLICKED, NULL);
+    return true;
+}
+
 void orb_game_play_view_set_input_guard(orb_game_play_view_t *view,
                                          bool (*allowed)(void *context))
 {
     if (view) view->input_allowed = allowed;
+}
+
+orb_game_play_view_t *orb_game_play_view_create(lv_obj_t *parent,
+    orb_game_play_action_cb_t callback, void *context,
+    const char *const progress[ORB_GAME_COUNT])
+{
+    orb_game_play_view_t *v = orb_game_play_view_scaffold(parent, callback, context, progress);
+    if (v) while (!orb_game_play_view_build_step(v)) {}
+    return v;
 }

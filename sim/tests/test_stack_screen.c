@@ -207,11 +207,11 @@ static void home_and_override(void)
     s_notice = "Try in Home"; s_home->available = false;
     assert(orb_stack_screen_refresh(instance, ORB_STACK_REFRESH_HOME));
     assert(text(parent, "Try in Home") && orb_screen_page_viewport(instance) == reader);
-    assert(action(parent, 384) == off && !lv_obj_has_state(off, LV_STATE_DISABLED));
+    assert(action(parent, 384) == off && lv_obj_has_state(off, LV_STATE_DISABLED));
     unsigned commands = s_commands;
     lv_obj_send_event(off, LV_EVENT_CLICKED, NULL);
     lv_obj_send_event(action(parent, 489), LV_EVENT_CLICKED, NULL);
-    assert(s_commands == commands + 2 && s_last.value.command.action == 489);
+    assert(s_commands == commands); /* Both retained actions reflect unavailability. */
     orb_app_host_destroy(host); lv_obj_delete(parent); quiescent();
 
     reset(); s_model->card_count = 1;

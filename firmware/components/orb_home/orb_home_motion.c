@@ -7,6 +7,8 @@
 bool orb_home_room_is_on(const orb_home_view_t *v, unsigned room)
 {
     if (!v || room >= v->model->room_count) return false;
+    if (v->summary.valid && v->summary.revision == v->model->revision &&
+        v->summary.generation == v->model->generation) return v->summary.rooms[room].lights != 0;
     for (unsigned i = 0; i < v->model->accessory_count; i++) {
         const orb_home_accessory_t *a = &v->model->accessories[i];
         if (!strcmp(a->room, v->model->rooms[room].id) && orb_home_summary_accessory(a) &&

@@ -11,7 +11,7 @@
  * only by create; NULL means the view reads the live Home service. */
 typedef struct {
     unsigned hour;
-    bool contrast, system_navigation;
+    bool contrast, system_navigation, deferred, fresh_entry;
     const orb_home_snapshot_t *fixture;
 } orb_app_home_model_t;
 
@@ -21,6 +21,13 @@ const orb_screen_descriptor_t *orb_app_home_descriptor(void);
  * ORB_INTENT_HOME_COMMAND (discrete sets, unlock, toggles, scenes, room off).
  * The host decodes, then executes; command->id borrows the intent's text. */
 bool orb_app_home_command_from_intent(const orb_intent_t *intent, orb_home_command_t *command);
+
+/* Retention never destroys the command context or admits hidden motion. */
+void orb_app_home_suspend(orb_screen_instance_t *instance);
+void orb_app_home_admitted(orb_screen_instance_t *instance);
+bool orb_app_home_build_step(orb_screen_instance_t *instance);
+bool orb_app_home_build_pending(const orb_screen_instance_t *instance);
+void orb_app_home_refresh(orb_screen_instance_t *instance, bool rebuild);
 
 /* Semantic queries for the shell's existing outer navigation and rim policy.
  * Every call accepts a NULL/closed instance and then does nothing. */
@@ -46,3 +53,6 @@ void orb_app_home_arrival_snapshot(orb_screen_instance_t *instance);
 
 /* Called by the host after commit; only a cold, unrestored active instance arms. */
 void orb_app_home_arrival_prepare(orb_screen_instance_t *instance);
+
+/* Native destination admission arms the arrival before capturing its start pose. */
+void orb_app_home_arrival_admit(orb_screen_instance_t *instance);

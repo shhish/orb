@@ -9,4 +9,14 @@ config ORB_UI_SCROLL_EDGE_SOFT
         viewport so glass samples black throughout a fling. Disable for the
         previous surface-specific fade distances in a same-source A/B.
 
+config ORB_REFRESH_PROFILE
+    bool "Attribute refreshes over 50 ms and structural render reasons"
+    default n
+    help
+        Lead-only device diagnostics. Logs one refr_prof INFO line per slow
+        refresh and render_prof structural reasons, without user content.
+        Uses fixed bounded storage (about 3 KiB on ESP32), no heap allocation.
+        Worker counters/tables stay in internal DRAM for predictable access.
+        Off builds contain no clocks, counter updates or profiler tables.
+
 endmenu

@@ -37,6 +37,9 @@ bool orb_settings_host_back_for(orb_settings_host_t *host, orb_screen_id_t scree
  * it. Commit must precede deletion of the old canonical page. */
 bool orb_settings_host_stage(orb_settings_host_t *, lv_obj_t *scene_parent,
     orb_screen_id_t, const orb_screen_model_t *);
+void orb_settings_host_budgeted(orb_settings_host_t *, bool deferred);
+int orb_settings_host_resume_staged(orb_settings_host_t *);
+bool orb_settings_host_ready(orb_settings_host_t *, orb_screen_id_t);
 bool orb_settings_host_commit_staged(orb_settings_host_t *, lv_obj_t *canonical_parent);
 void orb_settings_host_cancel_staged(orb_settings_host_t *);
 orb_screen_instance_t *orb_settings_host_staged(orb_settings_host_t *);
@@ -89,3 +92,7 @@ void orb_settings_sound_preferences(orb_sound_preferences_t *);
 
 /* Consume local argument navigation after the new page becomes visible. */
 bool orb_settings_host_arrive_local(orb_settings_host_t *);
+
+void orb_settings_host_defer_structure(orb_settings_host_t *, bool);
+
+bool orb_settings_host_surface(orb_shell_surface_t surface);

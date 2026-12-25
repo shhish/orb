@@ -1,6 +1,7 @@
 #include "orb_glass_sdf.h"
 
 #include <math.h>
+#include <stddef.h>
 
 #define RIM_WIDTH 1.5f     /* px: the hairline and the specular highlight */
 #define EDGE_WIDTH 1.5f    /* px: the darkened band just inside the rim */
@@ -96,15 +97,18 @@ static float spec(float x)
     return x2 * x2 * x2;
 }
 
-void orb_sdf_rim_light(uint8_t *a8, int stride, const orb_rim_px_t *px, int n, float lx, float ly, float amount)
+uint8_t orb_sdf_rim_alpha(const orb_rim_px_t *pixel, float lx, float ly, float amount)
 {
     float peak = 0.4f + 0.2f * amount;
-    for (int i = 0; i < n; i++) {
-        /* Intensity = peak * max(0, n.l)^p, as on a lit convex edge, plus a bounce opposite. */
-        float dot = (px[i].nx * lx + px[i].ny * ly) / 127;
-        float lit = dot > 0 ? spec(dot) : SPEC_FAR * spec(-dot);
-        a8[px[i].y * stride + px[i].x] = to_a8(px[i].ring / 255.0f * (HAIRLINE + peak * lit));
-    }
+    float dot = (pixel->nx * lx + pixel->ny * ly) / 127;
+    float lit = dot > 0 ? spec(dot) : SPEC_FAR * spec(-dot);
+    return to_a8(pixel->ring / 255.0f * (HAIRLINE + peak * lit));
+}
+
+void orb_sdf_rim_light(uint8_t *a8, int stride, const orb_rim_px_t *px, int n, float lx, float ly, float amount)
+{
+    for (int i = 0; i < n; i++)
+        a8[px[i].y * stride + px[i].x] = orb_sdf_rim_alpha(&px[i], lx, ly, amount);
 }
 
 /* Q8 distances keep the same half-pixel AA ramp without per-pixel sqrtf or
@@ -179,14 +183,16 @@ static unsigned shadow_q16(int distance, unsigned sigma)
 /* Generate all geometry together: one boundary scan, mirrored shadow spans,
  * sparse normals, and no supersampling or transcendental functions. The
  * caller zeros the masks once. Normal/tint/light are not part of this key. */
-int orb_sdf_masks(uint8_t *dark, int stride, int mw, int mh,
+static int masks_rows(uint8_t *dark, int stride, int mw, int mh,
                   orb_rim_px_t *pixels, int capacity, orb_capsule_t caster,
                   orb_capsule_t cover, int off_y, int sigma, uint8_t shadow_opa,
-                  uint8_t edge_opa)
+                  uint8_t edge_opa, int first, int rows, int n, int origin, uint8_t *rim)
 {
     int diameter = cover.w < cover.h ? cover.w : cover.h;
-    int n = 0;
-    for (int y = 0; y < cover.h; y++) {
+    int end = first + rows < mh ? first + rows : mh;
+    int y1 = first > cover.y ? first - cover.y : 0;
+    int y2 = end - cover.y < cover.h ? end - cover.y : cover.h;
+    for (int y = y1; y < y2; y++) {
         for (int x = 0; x < cover.w; x++) {
             int dx, dy;
             unsigned square = capsule_square(x + cover.x, y + cover.y, cover, &dx, &dy);
@@ -196,8 +202,10 @@ int orb_sdf_masks(uint8_t *dark, int stride, int mw, int mh,
             int d = distance_q8(square, diameter);
             unsigned ring = coverage_q8(d) - coverage_q8(d + 384);
             unsigned edge = coverage_q8(d + 384) - coverage_q8(d + 768);
-            dark[(y + cover.y) * stride + x + cover.x] = (edge * edge_opa + 128) / 256;
+            dark[(y + cover.y - origin) * stride + x + cover.x] = (edge * edge_opa + 128) / 256;
             if (ring < 1) continue;
+            if (rim) rim[x] = 255;
+            if (!pixels) { n++; continue; }
             if (n >= capacity) return -1;
             unsigned len = (unsigned)(d + diameter * 128);
             int nx = len ? (int)((dx * 127u * 128 + len / 2) / len) : 0;
@@ -220,7 +228,7 @@ int orb_sdf_masks(uint8_t *dark, int stride, int mw, int mh,
     int caster_d = caster.w < caster.h ? caster.w : caster.h;
     unsigned outer = (unsigned)(caster_d + 6 * sigma);
     outer *= outer;
-    for (int y = 0; y < mh; y++) {
+    for (int y = first; y < end; y++) {
         for (int x = 0; x < (mw + 1) / 2; x++) {
             int dx, dy;
             unsigned square = capsule_square(x, y, cover, &dx, &dy);
@@ -232,11 +240,42 @@ int orb_sdf_masks(uint8_t *dark, int stride, int mw, int mh,
             unsigned alpha = (shadow_q16(distance_q8(square, caster_d), sigma) * shadow_opa + 128) / 256;
             alpha = (alpha * outside + 32768) / 65536;
             if (alpha < SHADOW_FLOOR) continue;
-            uint8_t *a = dark + y * stride + x;
-            uint8_t *b = dark + y * stride + mw - 1 - x;
+            uint8_t *a = dark + (y - origin) * stride + x;
+            uint8_t *b = dark + (y - origin) * stride + mw - 1 - x;
             if (alpha > *a) *a = alpha;
             if (alpha > *b) *b = alpha;
         }
     }
     return n;
+}
+
+/* Row output keeps construction scratch bounded to two scanlines. With no
+ * normal output this is the exact sizing pass, including rim occupancy. */
+int orb_sdf_masks_row(uint8_t *dark, uint8_t *rim, int mw, int mh,
+                     orb_rim_px_t *pixels, int capacity, orb_capsule_t caster,
+                     orb_capsule_t cover, int off_y, int sigma, uint8_t shadow_opa,
+                     uint8_t edge_opa, int y, int n)
+{
+    return masks_rows(dark, mw, mw, mh, pixels, capacity, caster, cover,
+                      off_y, sigma, shadow_opa, edge_opa, y, 1, n, y, rim);
+}
+
+int orb_sdf_masks_rows(uint8_t *dark, int stride, int mw, int mh,
+                       orb_rim_px_t *pixels, int capacity, orb_capsule_t caster,
+                       orb_capsule_t cover, int off_y, int sigma, uint8_t shadow_opa,
+                       uint8_t edge_opa, int first, int rows, int n)
+{
+    return masks_rows(dark, stride, mw, mh, pixels, capacity, caster, cover,
+                      off_y, sigma, shadow_opa, edge_opa, first, rows, n, 0, NULL);
+}
+
+/* The synchronous reference/boot path uses the same row kernel. Production
+ * misses call rows in bounded idle slices and publish only a complete mask. */
+int orb_sdf_masks(uint8_t *dark, int stride, int mw, int mh,
+                  orb_rim_px_t *pixels, int capacity, orb_capsule_t caster,
+                  orb_capsule_t cover, int off_y, int sigma, uint8_t shadow_opa,
+                  uint8_t edge_opa)
+{
+    return orb_sdf_masks_rows(dark, stride, mw, mh, pixels, capacity, caster,
+                             cover, off_y, sigma, shadow_opa, edge_opa, 0, mh, 0);
 }

@@ -105,6 +105,10 @@ void orb_fonts_pack_cache_only(void);
 lv_font_t *orb_fonts_record_font(const uint8_t *record, size_t size, const lv_font_t *fallback);
 void orb_fonts_record_font_free(lv_font_t *font);
 
+/* Required, set-owned A8 clock masks. Called only during load/retirement. */
+size_t orb_fonts_clock_prepare(lv_font_t *font);
+void orb_fonts_clock_release(lv_font_t *font);
+
 /*
  * Platform hooks for the pack, implemented by port/orb_fonts_port_esp.c on the device and
  * by the host check (tools/fonts/lvgl_check/main.c) on the Mac.

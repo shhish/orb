@@ -1,3 +1,4 @@
+#include "sim_admission.h"
 /* Design 2.0 Agents evidence over the production shell and wire decoder.
  * All provider messages, titles, transcripts and input are process-local fakes. */
 #include <stdio.h>
@@ -57,6 +58,15 @@ static void advance(unsigned ms)
     for (unsigned i = 0; i < ms; i += 20) {
         s_now += 20; orb_shell_poll(s_shell); lv_timer_handler(); lv_refr_now(s_display);
     }
+}
+static void entry_ready(void)
+{
+    CHECK(sim_admission_wait(s_shell, advance));
+    orb_shell_open_metrics_t metrics; orb_shell_open_metrics(s_shell, &metrics);
+    for (unsigned i = 0; i < 100 && metrics.active; i++) {
+        advance(20); orb_shell_open_metrics(s_shell, &metrics);
+    }
+    CHECK(!metrics.active);
 }
 static void wire(const char *method, const char *json)
 {
@@ -120,6 +130,7 @@ static lv_obj_t *find_any(lv_obj_t *root, const char *text)
 }
 static void tap(const char *text)
 {
+    entry_ready();
     lv_obj_t *caption = exact(text); if (!caption) caption = label(text);
     if (!caption) caption = find_any(orb_shell_root(s_shell), text);
     CHECK(caption);
@@ -143,6 +154,7 @@ static void tap(const char *text)
 
 static void drag(int x1, int y1, int x2, int y2)
 {
+    entry_ready();
     s_input.point = (lv_point_t){x1, y1}; s_input.state = LV_INDEV_STATE_PRESSED;
     lv_indev_read(s_pointer); advance(40);
     for (unsigned i = 1; i <= 8; i++) {
@@ -673,6 +685,7 @@ static void voice_semantic_contract(const char *name)
 
 static void shot(const char *directory, const char *name)
 {
+    entry_ready();
     voice_semantic_contract(name);
     design_contract();
     lv_mem_monitor_t memory; lv_mem_monitor(&memory);
@@ -1228,6 +1241,7 @@ static void behaviour(void)
     s_input.point=(lv_point_t){240,419}; s_input.state=LV_INDEV_STATE_PRESSED;
     lv_indev_read(s_pointer); advance(40);
     s_input.state=LV_INDEV_STATE_RELEASED; lv_indev_read(s_pointer); advance(300);
+    CHECK(sim_admission_wait(s_shell, advance));
     CHECK(label("Which checks?")); CHECK(orb_model_pending_answers()==0);
     orb_shell_select_card(s_shell, "approval-1"); advance(100);
     wire("card.cancel", "{\"card\":\"approval-1\"}"); advance(100);

@@ -1,3 +1,4 @@
+#include "../../include/lvgl/core/lv_refr_profile.h"
 /**
  * @file lv_obj_tree.c
  *
@@ -663,6 +664,7 @@ static void obj_indev_reset(lv_indev_t * indev, lv_obj_t * obj)
 
 static void obj_delete_core(lv_obj_t * obj)
 {
+    lv_refr_profile_untag(obj);
     LV_ASSERT(obj != NULL);
     if(obj->is_deleting)
         return;

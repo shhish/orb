@@ -107,6 +107,7 @@ static void evaluate_cutoff(orb_power_controller_t *power)
 void orb_power_enter_sleep(orb_power_controller_t *power, bool immediate)
 {
     finish_automatic(power, power->now_ms);
+    power->face_down_manual_until_ms = 0;
     bool entering = power->state != ORB_POWER_SLEEP;
     set_state(power, ORB_POWER_SLEEP);
     if (immediate) {
@@ -140,7 +141,9 @@ static void enter_rest(orb_power_controller_t *power, orb_power_state_t state, u
 static void evaluate_idle(orb_power_controller_t *power)
 {
     evaluate_cutoff(power);
-    if (power->motion.face_down) {
+    if (power->motion.face_down &&
+        power->now_ms >= power->face_down_manual_until_ms) {
+        power->face_down_manual_until_ms = 0;
         orb_power_enter_sleep(power, true);
         return;
     }
@@ -216,6 +219,8 @@ bool orb_power_note_activity(orb_power_controller_t *power, uint64_t now_ms)
     reset_pickup_budget(power);
     power->automatic = false;
     power->activity_ms = now_ms;
+    if (power->motion.face_down && power->face_down_manual_until_ms)
+        power->face_down_manual_until_ms = add_deadline(now_ms, 10000);
     return true;
 }
 
@@ -236,7 +241,7 @@ orb_power_input_result_t orb_power_wake(orb_power_controller_t *power, orb_power
     bool consumed = power->state != ORB_POWER_ACTIVE || power->redact || power->quiet ||
         power->preferences.brightness_pct == 0;
     if (manual) reset_pickup_budget(power);
-    if (power->motion.face_down) return result;
+    if (power->motion.face_down && !manual) return result;
     if (!manual) {
         bool attention_over_glance = source == ORB_POWER_WAKE_ATTENTION && power->automatic && power->pickup_glance;
         if (power->quiet || power->battery_mode == ORB_POWER_BATTERY_CRITICAL ||
@@ -253,6 +258,7 @@ orb_power_input_result_t orb_power_wake(orb_power_controller_t *power, orb_power
     set_state(power, ORB_POWER_ACTIVE);
     if (manual) {
         power->automatic = false;
+        power->face_down_manual_until_ms = power->motion.face_down ? add_deadline(now_ms, 10000) : 0;
         power->activity_ms = now_ms;
         power->quiet = false;
         if (power->redact) orb_power_changed(power);
@@ -381,7 +387,10 @@ bool orb_power_imu_sample(orb_power_controller_t *power, float x, float y, float
         orb_power_changed(power);
         orb_power_enter_sleep(power, true);
     }
-    if (events & ORB_POWER_MOTION_UP) orb_power_changed(power);
+    if (events & ORB_POWER_MOTION_UP) {
+        power->face_down_manual_until_ms = 0;
+        orb_power_changed(power);
+    }
     if (events & ORB_POWER_MOTION_PICKUP) (void)orb_power_wake(power, ORB_POWER_WAKE_PICKUP, now_ms);
     evaluate_idle(power);
     return !(events & ORB_POWER_MOTION_INVALID);
@@ -438,6 +447,10 @@ orb_power_snapshot_t orb_power_get_snapshot(const orb_power_controller_t *power)
     }
     if (power->automatic && idle_inhibitors(power->inhibitors)) {
         uint64_t deadline = add_deadline(power->automatic_ms, automatic_end(power));
+        if (deadline < out.next_deadline_ms) out.next_deadline_ms = deadline;
+    }
+    if (power->face_down_manual_until_ms && power->motion.face_down && power->state != ORB_POWER_SLEEP) {
+        uint64_t deadline = power->face_down_manual_until_ms;
         if (deadline < out.next_deadline_ms) out.next_deadline_ms = deadline;
     }
     return out;

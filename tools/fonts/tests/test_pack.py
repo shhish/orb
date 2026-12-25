@@ -106,7 +106,10 @@ def test_every_complete_set_switch_has_physical_psram_headroom():
         assert switch["peak"] <= available - floor, switch
         # Retirement precedes loading. Even the worst pair stays within one
         # complete set plus the bounded streaming workspace, not two sets.
-        assert switch["peak"] <= 1_250_000, switch
+        # D1's two resident digit atlases and driver copies replace clock
+        # bitmap leases. Keep their explicit envelope separate from the old
+        # set bound, while preserving the physical/TLS floors above and below.
+        assert switch["peak"] <= 1_250_000 + 160 * 1024, switch
     # A concurrent 128 KiB TLS transient still leaves the 256 KiB reserve.
     assert max(s["peak"] for s in result["switches"]) + 128 * 1024 <= available - 256 * 1024
 

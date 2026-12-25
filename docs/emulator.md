@@ -1,5 +1,7 @@
 # Orb desktop emulator
 
+This opens the first version of the interface, from `firmware/`. For the one Orb runs now, use `make -C os/host play`.
+
 Run the real firmware UI on macOS, with the firmware LVGL fork, fonts, banded
 RGB565 renderer, `orb_shell`, navigation, Home, Time and all four registered games.
 SDL2 supplies a desktop window and input in place of the physical board.

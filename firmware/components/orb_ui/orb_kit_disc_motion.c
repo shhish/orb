@@ -101,6 +101,7 @@ static void fill_draw(kit_fill_t *fill, lv_layer_t *layer)
 static void fill_event(lv_event_t *event)
 {
     kit_fill_t *fill = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(fill))) return;
     lv_event_code_t code = lv_event_get_code(event);
     if (code == LV_EVENT_DELETE) {
         orb_kit_motion_cancel(fill->disc, fill, false);

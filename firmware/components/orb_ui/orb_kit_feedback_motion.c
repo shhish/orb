@@ -1,6 +1,7 @@
 #include "orb_kit_effects.h"
 #include "orb_kit_motion.h"
 #include "orb_kit_value.h"
+#include "orb_kit_disc_arrival.h"
 
 #include <math.h>
 #include "src/core/lv_obj_event_private.h"
@@ -10,6 +11,7 @@ typedef struct {
     orb_delight_spring_t spring;
     lv_opa_t opacity;
     int32_t scale, click_pad, pivot_x, pivot_y;
+    lv_obj_t *glyph;
     bool glass, active, advanced, hit_testing, stable;
 } kit_pop_t;
 
@@ -56,6 +58,7 @@ static void pop_hit_test(kit_pop_t *pop, lv_event_t *event)
 static void pop_delete(lv_event_t *event)
 {
     kit_pop_t *pop = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(pop))) return;
     if (lv_event_get_code(event) == LV_EVENT_HIT_TEST) pop_hit_test(pop, event);
     else if (lv_event_get_code(event) == LV_EVENT_DELETE) {
         orb_kit_motion_cancel(pop->obj, pop, false);
@@ -71,7 +74,25 @@ static bool pop_frame(void *context, uint32_t elapsed, uint32_t dt, bool finish)
     if (!finish && elapsed < 350) orb_delight_spring_step(&pop->spring, dt / 1000.f, .35f, .15f);
     bool done = finish || elapsed >= 350;
     float p = done ? 1.f : pop->spring.value;
-    lv_obj_set_style_transform_scale(pop->obj, (int32_t)lroundf(pop->scale * (.8f + .2f * p)), 0);
+    int32_t scale = (int32_t)lroundf(pop->scale * (.8f + .2f * p));
+    if (pop->glyph && !done && p > 0 && !lv_obj_raster_ready(pop->glyph)) {
+        /* An optional source rejected under pressure must preserve its pose.
+         * Fall back to the original whole-disc renderer for this entrance;
+         * never show native ink at the wrong size or retry admission here. */
+        lv_obj_set_raster_scale_spring(pop->glyph, 256);
+        lv_obj_set_style_transform_width(pop->obj, 0, 0);
+        lv_obj_set_style_transform_height(pop->obj, 0, 0);
+        pop->glyph = NULL;
+    }
+    if (pop->glyph) {
+        /* HIG §§5/6: scale the flat circle's geometry and its already prepared
+         * ink separately. A whole-disc snapshot changes the fade where ink
+         * overlaps fill; a whole-grid plane also moves the seven centres. */
+        int32_t inset = (int32_t)lroundf(lv_obj_get_width(pop->obj) * (scale / 256.f - 1.f) / 2);
+        lv_obj_set_style_transform_width(pop->obj, inset, 0);
+        lv_obj_set_style_transform_height(pop->obj, inset, 0);
+        lv_obj_set_raster_scale_spring(pop->glyph, scale);
+    } else lv_obj_set_style_transform_scale(pop->obj, scale, 0);
     /* HIG §9: glass develops its material and never alpha-fades. Ordinary
      * content may fade within the unchanged control/hit/layout rectangle. */
     if (pop->glass) orb_glass_set_amount(pop->obj, LV_CLAMP(.001f, p, 1.f));
@@ -89,7 +110,7 @@ static bool pop_frame(void *context, uint32_t elapsed, uint32_t dt, bool finish)
     return pop->active;
 }
 
-static kit_pop_t *pop_prepare(lv_obj_t *obj)
+static kit_pop_t *pop_prepare(lv_obj_t *obj, bool disc)
 {
     if (!obj || lv_obj_has_state(obj, LV_STATE_PRESSED)) return NULL;
     kit_pop_t *pop = NULL;
@@ -110,6 +131,19 @@ static kit_pop_t *pop_prepare(lv_obj_t *obj)
     pop->pivot_x = lv_obj_get_style_transform_pivot_x(obj, 0);
     pop->pivot_y = lv_obj_get_style_transform_pivot_y(obj, 0);
     pop->glass = orb_glass_set_amount(obj, 1);
+    pop->glyph = NULL;
+    /* This opt-in is deliberately narrower than generic Pop: remote pivots,
+     * glass and arbitrary composites still need their original compositor. */
+    if (disc && !pop->glass && pop->scale == 256 &&
+        lv_obj_get_width(obj) == lv_obj_get_height(obj) &&
+        lv_obj_get_style_radius(obj, 0) == LV_RADIUS_CIRCLE &&
+        !lv_obj_get_style_transform_width(obj, 0) && !lv_obj_get_style_transform_height(obj, 0) &&
+        lv_obj_get_child_count(obj) == 1) {
+        lv_obj_t *child = lv_obj_get_child(obj, 0);
+        if (lv_obj_check_type(child, &lv_label_class) && lv_obj_get_raster(child)) {
+            pop->glyph = child;
+        }
+    }
     lv_area_t click, bounds;
     lv_obj_get_click_area(obj, &click);
     lv_obj_get_coords(obj, &bounds);
@@ -133,7 +167,7 @@ static kit_pop_t *pop_prepare(lv_obj_t *obj)
 void orb_kit_pop_in(lv_obj_t *obj)
 {
     if (!orb_kit_motion_allowed(obj)) return;
-    kit_pop_t *pop = pop_prepare(obj);
+    kit_pop_t *pop = pop_prepare(obj, false);
     if (pop) orb_kit_motion_start(obj, pop, pop_frame, pop);
 }
 
@@ -156,7 +190,7 @@ static void pop_origin(kit_pop_t *pop, int32_t origin_x, int32_t origin_y)
 void orb_kit_pop_in_from(lv_obj_t *obj, int32_t origin_x, int32_t origin_y)
 {
     if (!orb_kit_motion_allowed(obj)) return;
-    kit_pop_t *pop = pop_prepare(obj);
+    kit_pop_t *pop = pop_prepare(obj, false);
     if (!pop) return;
     pop_origin(pop, origin_x, origin_y);
     orb_kit_motion_start(obj, pop, pop_frame, pop);
@@ -172,14 +206,21 @@ static void pop_arrival(void *context, bool animate)
 void orb_kit_pop_in_arrival(lv_obj_t *obj)
 {
     if (!obj || orb_ui_reduce_motion()) return;
-    kit_pop_t *pop = pop_prepare(obj);
+    kit_pop_t *pop = pop_prepare(obj, false);
+    if (pop) orb_kit_arrival_prepare(obj, pop_arrival, pop);
+}
+
+void orb_kit_disc_arrival(lv_obj_t *obj)
+{
+    if (!obj || orb_ui_reduce_motion()) return;
+    kit_pop_t *pop = pop_prepare(obj, true);
     if (pop) orb_kit_arrival_prepare(obj, pop_arrival, pop);
 }
 
 void orb_kit_pop_in_arrival_from(lv_obj_t *obj, int32_t origin_x, int32_t origin_y)
 {
     if (!obj || orb_ui_reduce_motion()) return;
-    kit_pop_t *pop = pop_prepare(obj);
+    kit_pop_t *pop = pop_prepare(obj, false);
     if (!pop) return;
     pop_origin(pop, origin_x, origin_y);
     orb_kit_arrival_prepare(obj, pop_arrival, pop);
@@ -199,11 +240,13 @@ static bool check_frame(void *context, uint32_t elapsed, uint32_t dt, bool finis
 static void check_event(lv_event_t *event)
 {
     kit_check_t *check = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(check))) return;
     if (lv_event_get_code(event) == LV_EVENT_DELETE) {
         orb_kit_motion_cancel(check->obj, check, false);
         lv_free(check);
         return;
     }
+    if (lv_event_get_code(event) != LV_EVENT_DRAW_MAIN) return;
     if (check->label && check->progress >= 1) return;
     lv_area_t box;
     lv_obj_get_coords(check->obj, &box);
@@ -255,8 +298,7 @@ lv_obj_t *orb_kit_check_create(lv_obj_t *parent, lv_color_t colour, bool deny)
     lv_obj_set_clickable(obj, false);
     lv_obj_set_scrollable(obj, false);
     *check = (kit_check_t){.obj = obj, .colour = colour, .deny = deny, .progress = 1};
-    lv_obj_add_event_cb(obj, check_event, LV_EVENT_DELETE, check);
-    lv_obj_add_event_cb(obj, check_event, LV_EVENT_DRAW_MAIN, check);
+    lv_obj_add_event_cb(obj, check_event, LV_EVENT_ALL, check);
     if (orb_kit_motion_allowed(obj)) {
         check->progress = 0;
         orb_kit_motion_start(obj, check, check_frame, check);
@@ -300,8 +342,7 @@ static kit_check_t *check_label_prepare(lv_obj_t *label)
         *check = (kit_check_t){.obj = label, .label = true,
             .colour = lv_obj_get_style_text_color(label, 0),
             .opacity = lv_obj_get_style_text_opa(label, 0)};
-        lv_obj_add_event_cb(label, check_event, LV_EVENT_DELETE, check);
-        lv_obj_add_event_cb(label, check_event, LV_EVENT_DRAW_MAIN, check);
+        lv_obj_add_event_cb(label, check_event, LV_EVENT_ALL, check);
     }
     return check;
 }
@@ -327,6 +368,8 @@ void orb_kit_check_label_arrival(lv_obj_t *label)
 static void breathe_delete(lv_event_t *event)
 {
     kit_breathe_t *breath = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(breath))) return;
+    if (lv_event_get_code(event) != LV_EVENT_DELETE) return;
     orb_kit_motion_cancel(breath->label, breath, false);
     lv_free(breath);
 }
@@ -370,7 +413,7 @@ void orb_kit_breathe_prepare(lv_obj_t *label)
     kit_breathe_t *breath = lv_malloc_zeroed(sizeof(*breath));
     if (!breath) return;
     breath->label = label;
-    lv_obj_add_event_cb(label, breathe_delete, LV_EVENT_DELETE, breath);
+    lv_obj_add_event_cb(label, breathe_delete, LV_EVENT_ALL, breath);
     orb_kit_motion_prepare(label);
 }
 

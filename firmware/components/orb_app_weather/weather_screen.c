@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_app_weather.h"
 #include "orb_app_weather_registry.h"
 #include "orb_weather_icons.h"
@@ -39,8 +41,9 @@ typedef struct {
     lv_obj_t *heading, *viewport, *state;
     lv_obj_t *glyph, *temperature, *condition, *range, *place, *updated;
     weather_hour_t hours[ORB_MODEL_MAX_WEATHER_HOURS];
-    unsigned hour_count, builds;
-    bool rows, projected, waiting;
+    unsigned hour_count, builds, state_phase;
+    int32_t build_y;
+    bool rows, projected, waiting, needs_build;
     uint32_t wait_started;
 } weather_state_t;
 
@@ -266,7 +269,7 @@ static void hour_text(weather_state_t *state, unsigned index)
     orb_kit_value_set_rolling(state->hours[index].temperature, value, NULL);
 }
 
-static void state_build(weather_state_t *state, lv_obj_t *root)
+static void state_build(weather_state_t *state, lv_obj_t *root, orb_build_plan_t *plan)
 {
     const orb_weather_screen_model_t *model = &state->model;
     const char *icon = ORB_ICON_CLOUD_ARROW_DOWN, *title = "Loading weather", *detail = model->place[0] ? model->place : "Waiting for your hub.";
@@ -280,54 +283,70 @@ static void state_build(weather_state_t *state, lv_obj_t *root)
     }
     /* HIG §7 / delight §6: the named wait breathes, without a spinner or an
      * invented command. Refresh remains owned by the hub. */
-    state->state = orb_kit_state_create(root, &(orb_kit_state_config_t){
-        .glyph = icon, .title = title, .detail = detail,
-        .secondary = ORB_KIT_SECONDARY, .secondary_opa = ORB_KIT_SECONDARY_OPA,
-        .top = 88, .bottom = 378,
-    });
-    orb_kit_state_set_waiting_since(state->state, state->waiting, state->wait_started);
+    ORB_BUILD_PART(plan) {
+        if (!orb_kit_state_create_step(root, &(orb_kit_state_config_t){
+            .glyph = icon, .title = title, .detail = detail,
+            .secondary = ORB_KIT_SECONDARY, .secondary_opa = ORB_KIT_SECONDARY_OPA,
+            .top = 88, .bottom = 378,
+        }, &state->state, &state->state_phase)) {
+            if (plan && orb_build_active()) { orb_build_plan_repeat(plan); return; }
+            while (!orb_kit_state_create_step(root, &(orb_kit_state_config_t){
+                .glyph = icon, .title = title, .detail = detail, .secondary = ORB_KIT_SECONDARY,
+                .secondary_opa = ORB_KIT_SECONDARY_OPA, .top = 88, .bottom = 378,
+            }, &state->state, &state->state_phase)) {}
+        }
+        orb_kit_state_set_waiting_since(state->state, state->waiting, state->wait_started);
+    }
 }
 
-static void data_build(weather_state_t *state)
+static void data_build(weather_state_t *state, orb_build_plan_t *plan)
 {
     const orb_weather_screen_model_t *model = &state->model;
     bool stale = state->view == ORB_WEATHER_VIEW_STALE;
     lv_obj_t *view = state->viewport;
     char value[48];
-    state->glyph = glyph(view, orb_weather_icon(model->condition, model->is_day), ORB_TEXT_TITLE2, ORB_KIT_HOME);
-    degrees(value, sizeof(value), model->temperature);
-    state->temperature = text(view, value, ORB_TEXT_LARGE_TITLE, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR, false);
-    orb_kit_value_set_rolling(state->temperature, value, NULL);
-    lv_obj_update_layout(view);
-    hero_layout(state);
-    int32_t y = HERO_TOP + lv_obj_get_height(state->temperature) + 2;
-    state->condition = text(view, orb_weather_condition_label(model->condition, model->is_day),
-        ORB_TEXT_HEADLINE, ORB_TEXT_REGULAR, false);
-    y = paragraph(state->condition, y, LANE) + 2;
-    range_text(value, sizeof(value), model);
-    state->range = text(view, value, ORB_TEXT_FOOTNOTE1, ORB_TEXT_TABULAR, true);
-    y = paragraph(state->range, y, LANE) + 14;
-    state->hour_count = LV_MIN(model->hourly_count, ORB_MODEL_MAX_WEATHER_HOURS);
-    for (unsigned i = 0; i < state->hour_count; i++) {
+    ORB_BUILD_PART(plan) {
+        state->glyph = glyph(view, orb_weather_icon(model->condition, model->is_day), ORB_TEXT_TITLE2, ORB_KIT_HOME);
+        degrees(value, sizeof(value), model->temperature);
+        state->temperature = text(view, value, ORB_TEXT_LARGE_TITLE, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR, false);
+        orb_kit_value_set_rolling(state->temperature, value, NULL);
+        lv_obj_update_layout(view); hero_layout(state);
+        state->build_y = HERO_TOP + lv_obj_get_height(state->temperature) + 2;
+    }
+    ORB_BUILD_PART(plan) {
+        state->condition = text(view, orb_weather_condition_label(model->condition, model->is_day),
+            ORB_TEXT_HEADLINE, ORB_TEXT_REGULAR, false);
+        state->build_y = paragraph(state->condition, state->build_y, LANE) + 2;
+    }
+    ORB_BUILD_PART(plan) {
+        range_text(value, sizeof(value), model);
+        state->range = text(view, value, ORB_TEXT_FOOTNOTE1, ORB_TEXT_TABULAR, true);
+        state->build_y = paragraph(state->range, state->build_y, LANE) + 14;
+        state->hour_count = LV_MIN(model->hourly_count, ORB_MODEL_MAX_WEATHER_HOURS);
+    }
+    for (unsigned i = 0; i < LV_MIN(model->hourly_count, ORB_MODEL_MAX_WEATHER_HOURS); i++) ORB_BUILD_PART(plan) {
         weather_hour_t *hour = &state->hours[i];
         hour->time = text(view, "", ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR, true);
         hour->glyph = glyph(view, "", ORB_TEXT_TITLE3, ORB_LABEL);
         hour->temperature = text(view, "", ORB_TEXT_FOOTNOTE1, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR, false);
         hour_text(state, i);
     }
-    lv_obj_update_layout(view);
-    y = hourly_layout(state, y) + (state->hour_count ? 10 : 0);
-    if (model->place[0]) {
-        state->place = text(view, model->place, ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR, true);
-        y = paragraph(state->place, y, 300);
+    ORB_BUILD_PART(plan) {
+        lv_obj_update_layout(view);
+        state->build_y = hourly_layout(state, state->build_y) + (state->hour_count ? 10 : 0);
+        if (model->place[0]) {
+            state->place = text(view, model->place, ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR, true);
+            state->build_y = paragraph(state->place, state->build_y, 300);
+        }
     }
-    updated_text(value, sizeof(value), model, stale);
-    if (value[0]) {
-        state->updated = text(view, value, ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR, !stale);
-        y = paragraph(state->updated, y, 300);
+    ORB_BUILD_PART(plan) {
+        updated_text(value, sizeof(value), model, stale);
+        if (value[0]) {
+            state->updated = text(view, value, ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR, !stale);
+            state->build_y = paragraph(state->updated, state->build_y, 300);
+        }
+        footnotes_fit(state, state->build_y); hero_ink(state, stale);
     }
-    footnotes_fit(state, y);
-    hero_ink(state, stale);
 }
 
 static void clear_view(weather_state_t *state)
@@ -349,21 +368,26 @@ static void build(orb_screen_instance_t *instance)
 {
     weather_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    clear_view(state);
-    state->view = orb_app_weather_classify(&state->model);
-    bool waiting = state->view == ORB_WEATHER_VIEW_LOADING;
-    if (waiting && !state->waiting) state->wait_started = lv_tick_get();
-    state->waiting = waiting;
-    if (has_data(state->view)) data_build(state);
-    else state_build(state, root);
-    orb_kit_scroll_arc_refresh(state->viewport);
-    /* Created once: a rebuild must not replace chrome the shell has staged.
-     * The framework observes chrome deletion, so ask it, not a cached pointer. */
-    state->heading = orb_screen_page_title(instance);
-    if (!state->heading) state->heading = orb_kit_rim_title_create(root, "Weather", ORB_KIT_HOME);
-    orb_screen_page_bind(instance, state->viewport, state->heading);
-    if (lv_obj_get_parent(state->heading) == root) lv_obj_move_foreground(state->heading);
-    state->builds++;
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        clear_view(state); state->state_phase = 0;
+        state->view = orb_app_weather_classify(&state->model);
+        bool waiting = state->view == ORB_WEATHER_VIEW_LOADING;
+        if (waiting && !state->waiting) state->wait_started = lv_tick_get();
+        state->waiting = waiting;
+    }
+    if (has_data(state->view)) data_build(state, plan);
+    else state_build(state, root, plan);
+    if (plan && plan->yielded) return;
+    ORB_BUILD_PART(plan) {
+        orb_kit_scroll_arc_refresh(state->viewport);
+        state->heading = orb_screen_page_title(instance);
+        if (!state->heading) state->heading = orb_kit_rim_title_create_lazy(root, "Weather", ORB_KIT_HOME);
+        orb_screen_page_bind(instance, state->viewport, state->heading);
+        if (lv_obj_get_parent(state->heading) == root) lv_obj_move_foreground(state->heading);
+        state->builds++;
+    }
+    (void)orb_screen_kit_finish(plan, NULL, state->heading, 0);
 }
 
 /* Live revisions change text and ink in the retained labels. Only a different
@@ -418,11 +442,15 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     weather_state_t *state = orb_screen_state(instance);
     /* Seed the exact immutable projection before composing, so the router's
      * first update() is idempotent instead of a second build. */
-    project(instance, state);
-    state->viewport = orb_kit_list_page(orb_screen_root(instance), &(orb_kit_list_page_config_t){
-        .top = VIEW_TOP, .height = 466 - VIEW_TOP, .pad_bottom = PAD_BOTTOM, .reading = true});
-    if (!state->viewport) return false;
+    if (orb_screen_build_first(instance)) project(instance, state);
+    unsigned chunk = 0;
+    ORB_SCREEN_BUILD(instance, chunk, 1) {
+        state->viewport = orb_kit_list_page(orb_screen_root(instance), &(orb_kit_list_page_config_t){
+            .top = VIEW_TOP, .height = 466 - VIEW_TOP, .pad_bottom = PAD_BOTTOM, .reading = true});
+        if (!state->viewport) return false;
+    }
     build(instance);
+    if (orb_screen_build_plan(instance)->yielded) return true;
     orb_kit_scroll_arc_attach(state->viewport);
     return state->heading && (has_data(state->view) || state->state);
 }
@@ -433,13 +461,16 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
     orb_weather_screen_model_t model = {0};
     if (update->model && update->model->data && update->model->size == sizeof(model))
         memcpy(&model, update->model->data, sizeof(model));
-    if (state->projected && !memcmp(&model, &state->model, sizeof(model))) return;
+    if (!state->needs_build && state->projected && !memcmp(&model, &state->model, sizeof(model))) return;
     bool first = !state->projected;
     state->projected = true;
-    if (!first && refresh(state, &model)) return;
+    if (!state->needs_build && !first && refresh(state, &model)) return;
+    state->needs_build = true;
+    if (!orb_screen_structure_ready(instance)) return;
     int32_t scroll = lv_obj_get_scroll_y(state->viewport);
     state->model = model;
     build(instance);
+    state->needs_build = false;
     if (scroll || lv_obj_get_scroll_y(state->viewport))
         orb_page_restore(state->viewport, &(orb_page_context_t){.scroll = scroll});
 }

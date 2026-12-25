@@ -33,6 +33,10 @@ static void settle(void)
 
 static lv_obj_t *find(lv_obj_t *root, const char *text)
 {
+    /* Retained workspace surfaces are hidden siblings of the current page.
+     * Offscreen list rows remain searchable for value/geometry assertions. */
+    lv_obj_t *parent = lv_obj_get_parent(root);
+    if (lv_obj_is_hidden(root) && parent && lv_obj_get_parent(parent) == orb_shell_root(s_shell)) return NULL;
     const char *rim = orb_kit_rim_text_get(root);
     if (rim && !strcasecmp(rim, text)) return root;
     if (lv_obj_check_type(root, &lv_label_class)) {

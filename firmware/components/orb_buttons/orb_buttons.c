@@ -27,7 +27,19 @@ static void edge(orb_buttons_t *buttons, orb_button_t button, uint64_t at_ms,
 
 void orb_buttons_init(orb_buttons_t *buttons)
 {
-    if (buttons) memset(buttons, 0, sizeof(*buttons));
+    if (!buttons) return;
+    memset(buttons, 0, sizeof(*buttons));
+    /* BOOT double is Back too, so only PWR needs a recognition window. */
+    buttons->buttons[ORB_BUTTON_PWR].double_enabled = true;
+}
+
+void orb_buttons_set_double_enabled(orb_buttons_t *buttons, orb_button_t button, bool enabled)
+{
+    if (!buttons || button < ORB_BUTTON_PWR || button >= ORB_BUTTON_COUNT) return;
+    /* Latch the capability between presses so a context change cannot split
+     * an in-flight double gesture into two unrelated actions. */
+    orb_button_state_t *state = &buttons->buttons[button];
+    if (!state->raw && !state->held && !state->pending_short) state->double_enabled = enabled;
 }
 
 void orb_buttons_poll(orb_buttons_t *buttons, uint64_t now_ms, unsigned pressed_mask)
@@ -73,6 +85,8 @@ void orb_buttons_poll(orb_buttons_t *buttons, uint64_t now_ms, unsigned pressed_
                     if (state->second_press) {
                         state->pending_short = false;
                         event(buttons, button, ORB_BUTTON_DOUBLE, at_ms, false);
+                    } else if (!state->double_enabled) {
+                        event(buttons, button, ORB_BUTTON_SHORT, at_ms, false);
                     } else {
                         state->pending_short = true;
                         state->release_at_ms = at_ms;

@@ -13,6 +13,7 @@
 #include "orb_sound.h"
 #include "orb_time.h"
 #include "orb_ui.h"
+#include "orb_glass_cache.h"
 #include "orb_kit.h"
 #include "sim_display.h"
 #include "../../firmware/components/orb_shell/orb_shell_power.h"
@@ -269,6 +270,9 @@ int main(int argc, char **argv)
     CHECK(orb_shell_quiet(s_shell));
     CHECK(orb_shell_power_snapshot(s_shell).silent);
     CHECK(orb_shell_power_snapshot(s_shell).state == ORB_POWER_ALWAYS_ON);
+    /* A large virtual jump above runs only one timer pass. Give B2's cold
+     * glass queue ordinary idle slots before asserting the quiet endpoint. */
+    for (unsigned i = 0; i < 8; i++) step(20);
     sim_display_take_changed();
     for (unsigned i = 0; i < 20; i++) step(20);
     CHECK(!sim_display_take_changed());
@@ -309,13 +313,27 @@ int main(int argc, char **argv)
     step(500 - midway);
     CHECK(!orb_shell_quiet(s_shell)); CHECK(!orb_shell_power_snapshot(s_shell).redact);
     CHECK(orb_sound_play(ORB_SOUND_NOTIFICATION));
-    /* Confirmed face-down overrides manual wakes; exit itself does not wake. */
+    /* Face-down rejects automatic wakes; deliberate PWR/touch still work. */
     for (unsigned i = 0; i < 30; i++) { step(50); orb_shell_power_imu(s_shell, 0, 0, -1, 0); }
     CHECK(orb_shell_power_snapshot(s_shell).face_down);
     CHECK(!orb_shell_power_snapshot(s_shell).panel_on);
-    CHECK(!orb_shell_power_wake(s_shell, ORB_POWER_WAKE_PWR).accepted);
+    CHECK(!orb_shell_power_wake(s_shell, ORB_POWER_WAKE_ATTENTION).accepted);
+    CHECK(!orb_shell_power_wake(s_shell, ORB_POWER_WAKE_PICKUP).accepted);
+    orb_power_input_result_t grab = orb_shell_power_wake(s_shell, ORB_POWER_WAKE_PWR);
+    CHECK(grab.accepted && grab.consume_input);
+    step(500);
+    CHECK(orb_shell_power_snapshot(s_shell).panel_on && orb_shell_power_snapshot(s_shell).face_down);
+    CHECK(!orb_sound_play(ORB_SOUND_NOTIFICATION)); /* Face-down silence persists. */
+    step(10000);
+    CHECK(orb_shell_power_snapshot(s_shell).state == ORB_POWER_SLEEP);
+    grab = orb_shell_power_wake(s_shell, ORB_POWER_WAKE_TOUCH);
+    CHECK(grab.accepted && grab.consume_input);
+    step(500);
+    CHECK(orb_shell_power_snapshot(s_shell).panel_on);
     for (unsigned i = 0; i < 40; i++) { step(50); orb_shell_power_imu(s_shell, 0, 0, 1, 0); }
     CHECK(!orb_shell_power_snapshot(s_shell).face_down);
+    CHECK(orb_shell_power_snapshot(s_shell).state == ORB_POWER_ACTIVE);
+    orb_shell_power_sleep(s_shell); step(500);
     CHECK(orb_shell_power_snapshot(s_shell).state == ORB_POWER_SLEEP);
     /* Pick-up restores the Face glance over the retained place; it never
      * clears private redaction, answers a card or plays an attention cue. */
@@ -457,6 +475,17 @@ int main(int argc, char **argv)
     orb_shell_navigate(s_shell, ORB_SHELL_ONBOARDING); step(800);
     for (unsigned i = 0; i < 60 && !label(orb_shell_root(s_shell), "Welcome to Orb"); i++) step(20);
     CHECK(label(orb_shell_root(s_shell), "Welcome to Orb")); step(100);
+    /* A notice must preserve a settled page, not an intermediate mask reveal.
+     * Give each queued slice a real UI/refresh opportunity before comparing. */
+    for (unsigned i = 0; i < 100; i++) {
+        orb_shell_open_metrics_t opened; orb_shell_open_metrics(s_shell, &opened);
+        if (opened.content_ready && !opened.active && !opened.retaining_snapshot &&
+            orb_glass_open_ready(orb_shell_root(s_shell))) break;
+        step(16);
+    }
+    orb_shell_open_metrics_t notice_ready; orb_shell_open_metrics(s_shell, &notice_ready);
+    CHECK(notice_ready.content_ready && !notice_ready.active && !notice_ready.retaining_snapshot);
+    CHECK(orb_glass_open_ready(orb_shell_root(s_shell)));
     uint8_t *before_notice = malloc(SIM_D * SIM_D * 3), *after_notice = malloc(SIM_D * SIM_D * 3);
     CHECK(before_notice && after_notice); sim_display_rgb(before_notice); shot("onboarding-before-notice");
     status.battery_pct = 20; orb_shell_update(s_shell, &status); step(20);

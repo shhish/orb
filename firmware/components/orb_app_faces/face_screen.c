@@ -2,6 +2,8 @@
  * durable preferences and asynchronous results remain in orb_settings. */
 #include "orb_app_faces.h"
 #include "orb_input.h"
+#include "orb_kit.h"
+#include "orb_screen_build.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -10,8 +12,54 @@
 typedef struct {
     orb_faces_t *view;
     uint64_t request_result;
-    bool retained;
+    bool retained, public, occluded;
 } faces_state_t;
+
+static bool public_backing_covers(faces_state_t *public, lv_obj_t *private)
+{
+    lv_obj_t *root = orb_faces_root(public->view);
+    lv_display_t *display = lv_obj_get_display(private);
+    if (!root || lv_obj_get_screen(root) != lv_display_get_layer_top(display)) return false;
+    lv_area_t target;
+    lv_obj_get_coords(private, &target);
+    for (lv_obj_t *backing = lv_obj_get_parent(root);
+            backing && backing != lv_display_get_layer_top(display); backing = lv_obj_get_parent(backing)) {
+        if (!lv_obj_is_visible(backing) || lv_obj_get_style_bg_opa(backing, 0) != LV_OPA_COVER ||
+            lv_obj_get_style_opa_recursive(backing, 0) != LV_OPA_COVER ||
+            lv_obj_get_style_radius(backing, 0) || lv_obj_get_style_transform_rotation(backing, 0) ||
+            lv_obj_get_style_transform_scale_x(backing, 0) != LV_SCALE_NONE ||
+            lv_obj_get_style_transform_scale_y(backing, 0) != LV_SCALE_NONE) continue;
+        lv_area_t area;
+        lv_obj_get_coords(backing, &area);
+        if (target.x1 >= area.x1 && target.y1 >= area.y1 &&
+            target.x2 <= area.x2 && target.y2 <= area.y2) return true;
+    }
+    return false;
+}
+
+static void face_occlusion(lv_event_t *event)
+{
+    faces_state_t *state = lv_event_get_user_data(event);
+    if (state->public || !state->view) return;
+    lv_obj_t *root = orb_faces_root(state->view);
+    lv_display_t *display = lv_obj_get_display(root);
+    bool covered = false;
+    /* LVGL cover search stops at the normal screen: the opaque Always On
+     * backing is on the top layer. Retire only this fully obscured presenter.
+     * Wake's translucent backing needs both faces for its existing crossfade;
+     * admission's retained source and the gallery's peeking neighbours also
+     * remain visible. No shell layout or visibility policy changes here. */
+    for (unsigned i = 0; i < lv_display_get_event_count(display); i++) {
+        lv_event_dsc_t *dsc = lv_display_get_event_dsc(display, i);
+        if (lv_event_dsc_get_cb(dsc) != face_occlusion) continue;
+        faces_state_t *other = lv_event_dsc_get_user_data(dsc);
+        if (other->public && other->view && public_backing_covers(other, root)) covered = true;
+    }
+    if (covered != state->occluded) {
+        state->occluded = covered;
+        lv_obj_set_hidden(root, covered);
+    }
+}
 
 #define CONTEXT_BYTES (sizeof(orb_screen_context_t) + sizeof(orb_app_faces_context_t))
 #define U32(member) {offsetof(orb_app_faces_context_t, member), sizeof(uint32_t), ORB_CONTEXT_U32}
@@ -82,12 +130,29 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     (void)args;
     faces_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_set_clickable(root, false);
-    lv_obj_set_event_bubble(root, true);
-    bool public = orb_screen_descriptor(instance)->id == ORB_APP_FACES_PUBLIC_SCREEN_ID;
-    state->view = orb_faces_create(root, &(orb_faces_config_t){.open = open_target, .context = instance,
-        .preview = orb_screen_host(instance)->config.preview, .always_on = public, .request = request});
-    return state->view != NULL;
+    unsigned chunk = 0;
+    ORB_SCREEN_BUILD(instance, chunk, 1) {
+        lv_obj_set_clickable(root, false);
+        lv_obj_set_event_bubble(root, true);
+        bool public = orb_screen_descriptor(instance)->id == ORB_APP_FACES_PUBLIC_SCREEN_ID;
+        state->public = public;
+        state->view = orb_faces_create_scaffold(root, &(orb_faces_config_t){.open = open_target, .context = instance,
+            .preview = orb_screen_host(instance)->config.preview, .always_on = public, .request = request});
+        if (!state->view) return false;
+        if (public || !orb_screen_host(instance)->config.preview)
+            lv_display_add_event_cb(lv_obj_get_display(root), face_occlusion, LV_EVENT_REFR_START, state);
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context,
+                orb_screen_descriptor(instance)->id, &projection) && projection.model &&
+            projection.model->size == sizeof(orb_app_faces_model_t))
+            orb_faces_seed(state->view, &((const orb_app_faces_model_t *)projection.model->data)->snapshot);
+    }
+    if (!orb_faces_build_step(state->view)) {
+        orb_screen_build_defer(instance);
+        return true;
+    }
+    return true;
 }
 
 static void update(orb_screen_instance_t *instance, const orb_screen_update_t *update)
@@ -113,6 +178,7 @@ static void destroy(orb_screen_instance_t *instance)
     /* Parent deletion runs the presenter's own timer/result cleanup while the
      * framework state is still alive. It never replays or cancels a write. */
     faces_state_t *state = orb_screen_state(instance);
+    lv_display_remove_event_cb_with_user_data(lv_obj_get_display(orb_screen_root(instance)), face_occlusion, state);
     state->view = NULL;
 }
 
@@ -226,16 +292,31 @@ void orb_app_faces_active(orb_screen_instance_t *instance, bool active, bool sav
     orb_faces_set_active(view_of(instance), active);
 }
 
+static void retire_contact(lv_obj_t *root)
+{
+    orb_kit_press_cancel(root);
+    lv_obj_remove_state(root, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY | LV_STATE_HOVERED | LV_STATE_PRESSED);
+    for (unsigned i = 0; i < lv_obj_get_child_count(root); i++) retire_contact(lv_obj_get_child(root, i));
+}
+
 bool orb_app_faces_retain(orb_screen_instance_t *instance, lv_obj_t *root)
 {
     faces_state_t *state = state_of(instance);
-    if (!state || state->retained || orb_screen_host(instance)->config.preview ||
-        orb_faces_mode(state->view) == ORB_FACES_FACE) return false;
+    if (!state || state->retained || orb_screen_host(instance)->config.preview) return false;
+    if (orb_faces_mode(state->view) == ORB_FACES_FACE) retire_contact(orb_screen_root(instance));
     orb_faces_set_covered(state->view, true);
     lv_obj_set_parent(orb_screen_root(instance), root);
     lv_obj_set_hidden(orb_screen_root(instance), true);
     state->retained = true;
     return true;
+}
+
+static void return_material(lv_obj_t *root)
+{
+    /* HIG §6: resume the same entrance as a newly constructed Face. The
+     * retained control keeps its geometry and mask, not an old material age. */
+    if (orb_glass_set_amount(root, 0.f)) orb_glass_materialise(root, true);
+    for (unsigned i = 0; i < lv_obj_get_child_count(root); i++) return_material(lv_obj_get_child(root, i));
 }
 
 bool orb_app_faces_resume(orb_screen_instance_t *instance, lv_obj_t *page)
@@ -245,6 +326,8 @@ bool orb_app_faces_resume(orb_screen_instance_t *instance, lv_obj_t *page)
     lv_obj_set_parent(orb_screen_root(instance), page);
     lv_obj_set_hidden(orb_screen_root(instance), false);
     state->retained = false;
+    orb_faces_set_covered(state->view, false);
+    if (orb_faces_mode(state->view) == ORB_FACES_FACE) return_material(orb_app_faces_root(instance));
     return true;
 }
 
@@ -252,4 +335,9 @@ bool orb_app_faces_retained(orb_screen_instance_t *instance)
 {
     faces_state_t *state = state_of(instance);
     return state && state->retained;
+}
+
+bool orb_app_faces_content_context(orb_screen_instance_t *instance, orb_faces_context_t *context)
+{
+    return orb_faces_save_context(view_of(instance), context);
 }

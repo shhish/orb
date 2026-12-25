@@ -122,18 +122,38 @@ the device's supported C locale supplies AM/PM and weekday names.
 
 `state.report`'s `power` object has the same shape as `hello`'s, including the additive `battery_mv` and `display_state`. `battery_mv` is the cell voltage in millivolts (-1 when unknown) and `display_state` is the panel state at sampling time. Neither field changes when a report is sent: a report still goes out every 60 s and on the existing `battery_pct`, `charging` or `usb` change, never solely because the voltage or panel state moved.
 
-After a panic reset, the first successfully sent `state.report` of that boot also
-carries `crash`: `{"task":"sound_prefs","pc":1077551104,"backtrace":[1077551104,1077560000],"corrupted":false}`.
-`task` is at most 16 bytes; `pc` and each of at most 16 `backtrace` entries are
-unsigned 32-bit instruction addresses. `corrupted` means unwinding stopped at an
-invalid frame; a bounded partial backtrace is still useful. If no valid saved
-dump can be read, `crash` instead contains `{"error":"ESP_ERR_NOT_FOUND"}` (or
-the actual ESP-IDF error name), never fabricated task/address data. The device
-keeps this report pending across reconnects until transport send succeeds, leaves
-the dump intact for developer retrieval, and does not repeat it on later reports
-or non-panic boots. The hub appends the compact summary to the device log before
-later state samples replace the live state. This is additive; older peers ignore
-the field and reporting cadence is unchanged.
+After a panic, task-WDT, interrupt-WDT or supervisor reset, the first
+successfully sent `state.report` carries an additive `crash` receipt. Legacy
+`task`, `pc`, `backtrace` (1–16 uint32 addresses), and `corrupted` fields retain
+their meaning; task names are bounded to 16 bytes. New fields are `reset_reason`
+(IDF numeric reset reason), `firmware` (running image version, at most 63 bytes),
+`elf_sha256` (running image ELF identity, 64 lowercase hex digits), `cause` and
+`vaddr` (uint32 values from the crashed image's ESP note). The running image
+identity may differ from the crashed image after an update; the retained ELF
+coredump remains authoritative for symbolization.
+
+`breadcrumb`, when captured, contains uint32 `fault` (0=panic, 1=UI stall,
+2=LVGL lock held, 3=display deadline), `progress`, `progress_age_ms`,
+`lock_hold_ms`, `display_age_ms` (UINT32_MAX if no completion), `uptime_ms`,
+`cache_illegal`, `cache_access0`, `cache_access1`, and `lock_owner` (at most
+16 printable ASCII bytes, empty when unlocked). Raw cache status is sampled at
+panic entry before reset. A shell surface is omitted: reading the shell from
+panic or supervisor context would require the very lock being diagnosed.
+If no valid dump can be read, the receipt contains `error` (the IDF error name)
+plus reset/firmware identity and any breadcrumb, never fabricated addresses.
+A repeated retained dump is reported as `error: "STALE_COREDUMP"` without old
+task/address fields. The SHA-256 dump checksum is remembered in NVS after a
+successful transport send, including across power loss; the first state report
+on a normal boot also baselines a retained dump so a later watchdog cannot
+make it look new.
+
+The receipt stays pending across reconnects or local allocation pressure until
+transport send succeeds. The dump stays intact for developer retrieval. The hub
+validates and appends the bounded receipt to the device log before later samples
+replace live state. Invalid optional `weather.state`, `usage.snapshot`,
+`nowplaying.snapshot` and `prefs.update` events are rejected without discarding
+session staging or reconnecting; malformed session transactions still resync.
+Telemetry allocation/queue pressure may drop a sample and must not close the link.
 
 **OTA offer**
 ```json
@@ -190,6 +210,7 @@ USB/Wi-Fi executor; contention returns `busy` without injecting input.
 | `devtools.bench_open` | `[surface]`, `play\|dot\|agents\|apps\|back` |
 | `devtools.bench_scroll` | `[surface,ms]`, `agents\|rooms\|settings\|notifications\|favourites` |
 | `devtools.bench_game` | `[game,ms]`, `marble\|beads\|orbit\|ring-snake\|pop` |
+| `devtools.bench_launch` | `[game]`, `marble\|beads\|orbit\|ring-snake\|pop` |
 | `devtools.bench_nav` | `[surface]`, same production navigation benchmark as `bench_open` |
 | `devtools.heap`, `devtools.top`, `devtools.power` | `[]` |
 | `devtools.lightsleep` | `["usb","on"\|"off"]`; RAM-only USB bench override, default off after reboot; does not wake, reveal or inject input |
@@ -400,6 +421,80 @@ session snapshots follow the background coalescing policy. Because a complete
 session snapshot clears the device's displayed cards, each replacement is
 followed immediately by replay of still-live, currently authorized cards.
 Cancelled or answered cards are never revived by this replay.
+
+### Surface interest v1 (additive `interest_v1` capability)
+
+This versioned capability refines delivery only; authentication, source privacy,
+actions and the v1 envelope are unchanged. Device and hub advertise `interest_v1`
+in `hello.caps`/result `caps`. A new device includes
+`interest:{version:1,streams:["usage","weather"],background:false}` in hello.
+Older hubs ignore these additive fields/capabilities. Without this capability,
+or until a valid interest descriptor arrives, the hub retains legacy delivery.
+Older devices never have their existing subscriptions restricted.
+
+After negotiation the device sends the same complete replacement descriptor as
+`interest.set` (evt device → hub, params are the descriptor), or as `interest`
+in `state.report`. Firmware uses the latter to share one radio wake with power
+reporting. Before the first surface observation, firmware interest is empty.
+Hello waits for an actual UI observation (with a bounded retry) so asynchronous
+UI creation cannot advertise an assumed boot surface. Changes settle for 150 ms
+before sending; reconnect includes current interest in hello. Invalid descriptors
+are ignored atomically. Version must be 1, background a boolean, and streams a unique subset of `agents`, `usage`,
+`nowplaying`, `weather`, `home` (at most five). Unknown versions never activate
+filtering. Interest is connection-local, never persisted as a preference.
+
+`agents` covers focus metadata, summary and `agent.stream`; `usage` covers
+`usage.snapshot`; the other names cover their existing snapshot/update events.
+An empty set is valid. Off-screen updates remain latest provider state on the
+hub; entering a stream replays its current state, not accumulated history.
+Agents re-entry sends a fresh ordered snapshot, live cards, then current streams.
+The initial sessions snapshot after hello remains immediate to initialize cards.
+An urgent card whose referenced focus session is new or changed may first send
+`sessions.snapshot` chunks with additive `urgent:true`, followed by live card
+replay. Only interest v1 peers receive this marker; it bypasses interest/power
+coalescing for that complete group so approval source labels and context remain
+correct on every surface, including background. In-flight snapshot groups finish
+atomically when navigation changes. The ordinary snapshot format/limits apply.
+Membership/order changes retain the existing snapshot plus card replay contract;
+existing upserts cannot express authoritative ordering. There is no new delta
+message for legacy decoders.
+
+While visible, agent metadata/progress is coalesced to at most 2 Hz per session
+(measured from completed writes); explicit entry/resync snapshots are exempt.
+On interest-capable links, a `session.update` may be omitted only when state and
+identity metadata are unchanged and every changed summary/updated field
+exactly matches nonempty current stream assistant text/observation time. Reason
+changes (also visible in list rows) and state transitions still use upserts.
+This suppression depends on the device deriving list/detail answer text from
+`agent.stream.assistant.text`, not directly from `Session.summary`. The retained
+`Session.summary` can lag while a matching stream is available; it is not updated
+by stream application. Dot may use it only as a fallback when no stream answer is
+available. Empty summary changes are never suppressed, preserving that fallback.
+A future client that renders `Session.summary` directly must change this contract
+before using interest v1 suppression. Legacy delivery stays at 4 Hz.
+
+With `background:true`, only urgent traffic is pushed: cards/cancellations,
+alarms, voice, OTA, responses and developer commands. Other provider state
+coalesces on the hub until visible again, with no periodic background batch.
+Power hints continue to control ping cadence independently. Interest is checked
+again at the transport write boundary, including children of pending power
+batches, so stale queued progress cannot leak onto an unrelated surface.
+
+Firmware's single interest policy maps Agents/Session/Dot/Sessions and
+Card/Notifications/Notification Detail to agents; Stack includes agents alongside
+Usage/Now Playing feeds. Entry therefore replays current card session context and
+live cards even when no new card arrives. Using the existing agents feed keeps
+project/state/source context current through the same ordered snapshot contract;
+it also admits bounded 2 Hz progress while these card surfaces are visible.
+A Stack visibility override must retain agents while session-backed cards can be
+shown. Usage maps to usage, Weather to weather, and Home to home. Face requests
+weather and just the feeds used by its selected complications. Dimmed remains visible; Always On/Sleep use background mode.
+The shell can call `orb_link_observe_surface` at navigation/power boundaries;
+its visible-feed mask can narrow Stack to the currently visible cards. The
+`ORB_LINK_VISIBLE_DEFAULT` fallback retains Stack card feeds until the shell
+supplies exact visibility; an explicit mask lasts until the surface changes.
+main also samples it in the existing power observation. It is nonblocking and
+performs no network write under the UI lock.
 
 ### Shared model and limits
 
@@ -680,7 +775,7 @@ All Agents 2.0 events retain the 4096-byte envelope and bounded delivery worker.
 | `voice.error` | evt hub → device | `{stream,code,msg}` |
 
 `stream` is an integer 1–65535, unique for the life of one WebSocket connection.
-`target` is a session ID, `dot`, or `time`. The `time` target is transcription
+`target` is a session ID, `dot`, `time`, or `assistant` (with `room`). The `time` target is transcription
 only: it does not require an agent or Dot conversation. Its result is reviewed
 on Orb and an explicit physical Save creates a local reminder. Orb cancels the
 capture/result after saving; it must never send `message.send` for `time`.
@@ -690,10 +785,10 @@ Unrecognized or ambiguous instructions retain an error receipt and create
 nothing. The hub never interprets, schedules or persists these local reminders.
 One stream per device, at most four globally (capture or transcription), max
 60 s of 16 kHz mono PCM16LE = 1,920,000 sample bytes. Capture also has a 60 s
-wall-clock deadline. At most one transcriber runs at once, with a bounded global
-admission count; it imports mlx-whisper lazily and uses a cached
+wall-clock deadline. At most one Whisper transcription runs at once.
+The hub imports mlx-whisper lazily and uses a cached
 `mlx-community/whisper-large-v3-turbo` model. No model download is initiated.
-Native transcription has a 120 s result deadline. Cancellation suppresses its
+Whisper transcription has a 120 s result deadline. Cancellation suppresses its
 result but retains its admission/serialization until native code returns;
 shutdown joins that native work. A hung native runtime therefore requires
 process supervision; there is no claim of a hard native termination deadline.
@@ -708,7 +803,8 @@ a v1 device's binary frames remain ignored. `voice.end` requires nonempty PCM.
 Disconnect/cancel releases buffers and suppresses results, including when an
 already running native transcriber cannot be interrupted. Results stay private
 to the source link. Session/Dot results are confirmed with `message.send`;
-Time results are confirmed locally as described above, never auto-delivered.
+Time results are confirmed locally as described above. Assistant results are
+routed by the hub on release, without a `message.send`.
 Refreshing `sessions.subscribe` preserves queued/in-flight voice events on that
 link. Cancelling a stream invalidates queued results and re-checks their identity
 after acquiring the transport send lock, immediately before writing. A result
@@ -966,7 +1062,8 @@ in the lock detail screen, never from list toggles or scene capsules. That hold
 is a device interaction requirement; the hub cannot prove a physical gesture
 from the wire. HomeRelay's scene API does not expose scene actions, so the hub
 cannot certify whether an arbitrary scene changes a lock. Never present a scene
-as an unlock affordance; scene execution still requires an explicit owner tap.
+as an unlock affordance. Scene execution requires an explicit owner tap in the
+Home UI or a physical hold and release with a named assistant scene command.
 
 **Doorbell.** A doorbell press creates an existing SessionHub `attention` Card,
 title `Front Door`, body containing the local time, high priority, no reply,
@@ -976,6 +1073,152 @@ independent of Claude/Codex/Dot source preferences. It carries no video. The
 device plays its doorbell chime when showing this Home attention card (identified
 by its `home-doorbell-` card ID prefix), respecting quiet hours/face-down settings.
 No new Card field, sound command or HomeRelay credential is added.
+
+### Room (additive `room` capability)
+
+The Orb is a remote for the room it is in. A device adds `"room"` to
+`hello.caps`; the hub echoes it only when its Home bridge is enabled. `room`
+requires `home`. The hub owns room grouping and room choice; the device only
+reports a carry and a manual pick.
+
+| Name | Kind / direction | Params → result |
+| --- | --- | --- |
+| `room.state` | evt hub → device | `{rooms:[OrbRoom,…],current,source}` |
+| `room.pick` | req device → hub | `{id}` → `{current}` |
+| `room.moved` | req device → hub | `{carried_ms}` → `{current,source}` |
+
+- `OrbRoom` is `{id,name,home_rooms:[roomAlias,…],auto:bool}`: an Orb room
+  groups one to four Home room aliases from the same snapshot. At most 8 Orb
+  rooms. Defaults: Living Room, Dining, Kitchen, Office, Bedroom and Bathroom,
+  one Home room each; a room called Admin never appears. `auto:true` (Living Room, Dining, Kitchen, Office, Bedroom) marks
+  rooms the hub may pick from motion; the others are reachable only by
+  `room.pick`. An optional `<hub-data>/rooms.json` replaces the defaults with
+  an array of the same objects, using case-insensitive Home room names instead
+  of aliases in `home_rooms`. IDs are 1–16 ASCII letters, digits, underscores
+  or hyphens, and display names are at most 32 UTF-8 bytes. An invalid file
+  falls back to the defaults. Each Home room belongs to at most one group.
+  When names match more than four aliases, take the first four in configured
+  name order, then alias order.
+  Only aliases visible in this device's Home snapshot are included, so
+  Server Room is available only if an accessory there has been pinned.
+- `current` is an Orb room `id`; `source` is `motion`, `pick` or `last`.
+  With no saved room visible, use the first available auto group in
+  configuration order or the empty string when there is no candidate
+  (`source:last`).
+- `room.state` follows `hello`, any snapshot that changes grouping, and every
+  change of `current`. The hub persists the selected room per paired device.
+  Home snapshots on room links precede the corresponding room state even
+  when Home is outside the device's current surface interest.
+- `room.moved` is sent once the device has been picked up and set down again.
+  `carried_ms` is the time in hand as a nonnegative 32-bit unsigned integer.
+  Below 3000 ms the hub keeps the room (`source:last`). Otherwise it picks the
+  `auto` room whose motion or occupancy
+  sensor most recently changed to detected within the last 120 s; with none,
+  the room is unchanged (`source:last`).
+- `room.pick` sets `current` (`source:pick`); unknown IDs get `not_found`.
+  Injected touches never send it.
+
+### Assistant voice target
+
+`voice.begin {stream,target:"assistant"}` starts a hold-to-talk request. Unlike
+session, Dot and Time targets it is **acted on without review**: releasing the
+hold is the confirmation. Only a real physical hold may start it; injected
+touches never do. It requires `room`.
+
+The hub streams captured audio to its local recognizer when available and
+finalizes on `voice.end`. Streaming recognizers can overlap within the global
+recording limit. The hub can fall back to cached Whisper. The same
+no-speech gate and transcript bounds apply. The hub sends `voice.result`,
+then routes the text with the device's current Orb room as context:
+
+1. **Room command** (parsed on the hub): lights on/off, brighter,
+   dimmer, a percentage, or a scene, applied to the lights of the current Orb
+   room unless the sentence names another room or light. Uses the same
+   HomeRelay writes and errors as `home.set`/`home.scene`. For multi-light
+   commands, a failed write is reported as an error even if another light
+   accepted its write.
+2. **Timer**: "a timer for N minutes/seconds" sends `assistant.timer`.
+3. **Hand-off**: a request for work on the Mac ("start a session on my Mac
+   and …", "on my Mac, …", "have Codex …", "ask Claude Code to …") starts a
+   new agent session through the hub's agents integration, never a Haiku
+   answer. Codex when the sentence names Codex, otherwise Claude Code on the
+   strongest model (`opus`). The working folder is the project under the hub's
+   projects directory whose folder name the sentence mentions (compared
+   case-insensitively, ignoring spaces, dashes, underscores and dots; the
+   longest match wins), otherwise the projects directory itself. Only
+   immediate subdirectories are matched, and links outside the projects
+   directory are excluded. The projects directory is an existing absolute
+   `projects` path in `<hub-data>/assistant.json`, else the owner's home. The task
+   given to the session is the sentence without the hand-off phrase. The reply
+   is kind `handoff`, text "On it" (spoken). Without the agents integration the
+   reply is an `error`: "Agents aren't running on the Mac". A start failure
+   during the same turn sends a final `error`, replacing the acknowledgement
+   if it was already sent. Later start failures are logged.
+4. **Message to a session**: "tell the iPlex session to …", "tell Codex in
+   Stocks …", "ask the Switchboard session whether …" sends the rest of the
+   sentence to that running agent session, as `message.send` would. The hub
+   checks this intent before hand-off. It matches against the device's enabled focus and paged sessions with
+   `can_message:true`, by project or title (same matching as hand-off folders).
+   Agent names in the address narrow the match. In "tell Codex in Stocks …",
+   use the longest known project or title at the start of the address.
+   An addressed name can also be separated from the message by "to", "that",
+   a comma or a colon. Bare "tell <name> to …" is a message only if the name
+   matches an eligible session. Bare provider hand-off phrases still start
+   new sessions. No match or a tie for longest match replies `error`
+   ("No iPlex session is running" / "Which session: iPlex or Stocks?") and
+   sends nothing. On an accepted `message.send` receipt, the hub replies
+   kind `message`, text "Sent to iPlex" (spoken "Sent"). Delivery failures
+   use kind `error` with the safe reason from `message.send`.
+   This replaces the device's old review-then-send mic.
+5. **To-do** (with `say`): "remind me to …", "add … to my list", "I need to …"
+   becomes a held to-do. The hub replies kind `todo` with a `todo` object and
+   keeps it until the Orb sends `assistant.todo` `keep`, or 30 s without a
+   change. Kept, it goes to an outbox on disk and then to Duet through
+   Switchboard; it leaves the outbox only when Duet has taken it. Only
+   sentences with one clear reading are parsed on the hub. Looser ones go to
+   Claude, which may answer with a to-do or a timer instead of words. When
+   Claude is unavailable, what sounds like something to remember becomes a
+   to-do in the owner's own words. One with a clock time is the same card with
+   `list` "Reminders" and times for `stops`; it goes to Apple Reminders.
+6. **Question or conversation**: everything else goes to Claude on the owner's
+   plan through the local `claude` CLI, fastest model, no tools. The context
+   includes room and local time, plus house mode when available. The thread
+   is kept per device and forgotten after 10 idle minutes.
+
+| Name | Kind / direction | Params |
+| --- | --- | --- |
+| `voice.reply` | evt hub → device | `{stream,kind,text,final}`; `kind` is `room`, `timer`, `handoff`, `message`, `answer`, `todo`, `game` or `error`; `text` is the reply so far (1–1024 UTF-8 bytes, display only); the last event has `final:true`; `todo` carries `{title,list,stop,stops}`, `stops` 2–5 day names of 1–16 ASCII bytes and `stop` the index of the chosen one |
+| `assistant.todo` | req device → hub | `{stream,action,stop}` → `{}`; `action` is `move`, `undo` or `keep`; `not_found` once it has gone |
+| `assistant.do` | evt hub → device | `{stream,action,value}`; the Orb itself by voice. `timer_cancel`, `timer_pause`, `timer_resume`, `timer_add` (seconds), `show` (0 clock, 1 today, 2 weather, 3 timer, 4 lights, 5 rooms, 6 games), `volume` (0–100) or `volume_by` |
+| `assistant.play` | evt hub → device | `{stream,game}`; `game` is `vault`, `echo`, `tether` or `ward`; the device starts it |
+| `assistant.notice` | evt hub → device | `{text}`; 1–32 ASCII bytes, shown above the time until tapped |
+| `agenda.state` | evt hub → device | `{available,events:[{title,start,end,color}]}`; at most 6 timed events under way or starting within 24 h, Unix seconds, `color` `#RRGGBB`; sent after `hello` and on change |
+| `assistant.timer` | evt hub → device | `{stream,seconds}`; 1–86400; the device starts its local timer |
+| `assistant.job` | evt hub → device | `{session,title,state}`; a session this device handed off changed state; `state` is `running`, `waiting`, `done` or `failed`; `title` 1–64 UTF-8 bytes (the project, else the agent's name) |
+
+The `say` capability covers `todo`, `game`, `assistant.todo`, `assistant.play`, `assistant.notice` and
+`agenda.state`. It requires `voice` and `room`.
+
+The hub sends `assistant.job` only to links of the starting device with
+`room` negotiated, once per state change and again after `hello` for the most
+recent job that changed within the last hour. Busy and idle map to
+`running` until the first agent turn finishes. A successful first turn is
+`done` even if the session returns to idle for follow-ups. Waiting maps to
+`waiting`, a closed session to `done`, and an error to `failed`.
+`done` and `failed` end the job. The hub keeps at most eight jobs per device
+and expires them after 24 hours without a state change. The device shows one
+quiet line on the room face until the owner touches or picks it up; it never
+opens a screen for it.
+A job that needs an answer also raises its usual approval card.
+
+Room commands and timers send a final `voice.reply`. The device plays its
+confirm chime. These replies do not start a `voice.speak` stream.
+A device with the `speech` descriptor can hear answers, hand-off acknowledgements
+and message acknowledgements as a `voice.speak` stream with independent stream IDs.
+Answers start speaking from the first
+sentence when synthesis is available, and `voice.reply` events carry the
+growing caption. The `--speech` flag controls agent and Dot replies.
+A newer `voice.begin` from the device stops any reply in progress.
 
 ## Proposal: Reminders (`reminder.set`)
 
@@ -1003,8 +1246,9 @@ When the user asks by voice (e.g. “remind me at 6:30 to take the second Orb to
 
 ## Hub speech synthesis and Now Playing (additive v1.1)
 
-The merged hub implements Mac speech synthesis and Now Playing observation/control
-behind independent `--speech` and `--nowplaying` flags, both off by default.
+The hub uses Mac speech synthesis for the room assistant. The independent
+`--speech` and `--nowplaying` flags enable speech for agent and Dot replies
+and Now Playing observation/control, respectively. Both flags default to off.
 Spoken replies use negotiated `voice` plus the device's top-level `speech`
 descriptor above. Trunk firmware does not send a separate `speech` entry in
 `hello.caps`; the hub also accepts/echoes that legacy entry when its Mac speech
@@ -1026,7 +1270,7 @@ The device wire format, framing, and event contract are defined authoritatively 
 - **Text sanitization**: Reply text is limited to 400 characters, safely truncated on sentence or word boundaries. Fenced code blocks, inline code markers, markdown links, images, headers, formatting, blockquotes, and HTML tags are stripped before synthesis. Sanitized text is sent in the `voice.speak` event's `text` field for on-screen captions.
 - **Voice selection**: Defaults to `'Ava (Premium)'` if installed; deterministic fallback to preferred natural English voices from `say -v ?` (Ava Enhanced/standard, Samantha Premium/Enhanced/standard, Allison, Siri, Daniel, Oliver, Alex, Victoria, Fred, or alphabetical English).
 - **Subprocesses & cache**: Subprocesses (`say`, `afconvert`) run asynchronously via asyncio subprocesses without blocking the event loop. Synthesised PCM is cached by `(text_hash, voice, rate)` for 10 minutes in a bounded cache (max 64 entries).
-- **Trigger policy**: Enabled only when started with `--speech` (default off). Spoken only when the device made an explicit voice request (`voice.result` flow / Dot ask) and the corresponding agent or Dot answer arrives. Spoken to that requesting device only, once. Never speaks unrequested agent output. Local stops (`voice.speak.stopped`) cancel streaming and drop remaining audio. A new voice request from the device preempts and stops any previous in-flight stream.
+- **Trigger policy for agent and Dot replies**: Enabled only when started with `--speech` (default off). Spoken only when the device made an explicit voice request (`voice.result` flow / Dot ask) and the corresponding agent or Dot answer arrives. Spoken to that requesting device only, once. Never speaks unrequested agent output. Local stops (`voice.speak.stopped`) cancel streaming and drop remaining audio. A new voice request from the device preempts and stops any previous in-flight stream.
 
 ### 2. Now Playing (`nowplaying`)
 

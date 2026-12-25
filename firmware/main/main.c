@@ -1,7 +1,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -16,6 +15,7 @@
 #include "orb_fonts.h"
 #include "orb_games.h"
 #include "orb_link.h"
+#include "orb_link_interest.h"
 #include "orb_mem.h"
 #include "orb_model.h"
 #include "orb_home.h"
@@ -41,7 +41,6 @@
 
 static const char *TAG = "main";
 #define TICK_MS 20
-#define GAME_INPUT_US 10000
 #define STATUS_US 1000000
 #define POWER_US 1000000
 #define STATS_US 2000000
@@ -324,8 +323,7 @@ static esp_err_t power_source(orb_link_power_t *out, void *ctx)
 {
     portENTER_CRITICAL(&s_lock);
     *out = s_box.power;
-    /* The PMU detail and panel state can refresh between report slots; they
-     * ride the existing report and never prompt one of their own. */
+    /* PMU/panel changes ride existing reports; they never prompt a report of their own. */
     out->battery_mv = s_box.battery_detail.battery_mv;
     out->display_state = s_box.display_state;
     bool valid = s_box.power_valid;
@@ -577,10 +575,9 @@ static int64_t poll_input(void)
         s_box.double_tap |= input.senses.double_tap;
     }
     portEXIT_CRITICAL(&s_lock);
-    orb_power_board_set_poll_period(policy.gyro && orb_games_motion_active() ? 10 : input.next_poll_ms);
-    return input.at_us + (policy.gyro && orb_games_motion_active() ? GAME_INPUT_US : input.next_poll_ms * 1000);
+    orb_power_board_set_poll_period(input.next_poll_ms);
+    return input.at_us + input.next_poll_ms * 1000;
 }
-
 static void wake_inputs(void)
 {
     orb_board_buttons_sleep_wake();
@@ -600,21 +597,10 @@ static void init_models(void)
         ESP_LOGE(TAG, "could not create Home model");
     }
     if (demo_preview()) {
-        /* Opt-in preview has a visible Demo identity and no network services;
-         * fixture answers remain local even if NVS contains a real pairing. */
+        /* Visible Demo identity; answers stay local and services stay off even with a saved pairing. */
         orb_model_load_demo();
         orb_home_load_demo();
         ESP_LOGW(TAG, "offline shell demo enabled; networking and service actions disabled");
-    }
-}
-
-static orb_link_display_state_t link_display_state(orb_power_state_t state)
-{
-    switch (state) {
-    case ORB_POWER_DIMMED: return ORB_LINK_DISPLAY_DIMMED;
-    case ORB_POWER_ALWAYS_ON: return ORB_LINK_DISPLAY_ALWAYS_ON;
-    case ORB_POWER_SLEEP: return ORB_LINK_DISPLAY_SLEEP;
-    default: return ORB_LINK_DISPLAY_ACTIVE;
     }
 }
 
@@ -626,7 +612,21 @@ static orb_idle_policy_t update_idle_policy(bool *changed)
     portEXIT_CRITICAL(&s_lock);
     orb_idle_policy_t policy = orb_power_services_policy(s_shell, power_valid, usb);
     lv_lock();
-    orb_link_display_state_t display_state = link_display_state(orb_shell_power_snapshot(s_shell).state);
+    orb_link_display_state_t display_state = orb_link_display_state(orb_shell_power_snapshot(s_shell).state);
+    static const orb_link_surface_t surfaces[ORB_SHELL_SURFACE_LAST + 1] = {
+        [ORB_SHELL_FACE] = ORB_LINK_SURFACE_FACE, [ORB_SHELL_STACK] = ORB_LINK_SURFACE_STACK,
+        [ORB_SHELL_AGENTS] = ORB_LINK_SURFACE_AGENTS, [ORB_SHELL_SESSION] = ORB_LINK_SURFACE_AGENTS,
+        [ORB_SHELL_SESSIONS] = ORB_LINK_SURFACE_AGENTS, [ORB_SHELL_DOT] = ORB_LINK_SURFACE_AGENTS,
+        [ORB_SHELL_USAGE] = ORB_LINK_SURFACE_USAGE, [ORB_SHELL_WEATHER] = ORB_LINK_SURFACE_WEATHER,
+        [ORB_SHELL_HOME] = ORB_LINK_SURFACE_HOME, [ORB_SHELL_CARD] = ORB_LINK_SURFACE_AGENTS,
+        [ORB_SHELL_NOTIFICATIONS] = ORB_LINK_SURFACE_AGENTS, [ORB_SHELL_NOTIFICATION_DETAIL] = ORB_LINK_SURFACE_AGENTS,
+        /* OTHER (urgent-only): APPS launcher; CONTROL_CENTER local controls; SETTINGS menu. */
+        /* DISPLAY brightness; ACCESSIBILITY text; ABOUT version; UPDATES uses urgent OTA. */
+        /* VOICE uses urgent voice events; PLAY local games; TIME local tools; COMPASS local IMU. */
+        /* IDLE_SESSIONS pages on demand; SESSION_SETTINGS, UNITS, TEMPERATURE, SOUND edit prefs. */
+        /* OFFLINE connection status; CHARGING/BATTERY local telemetry; ONBOARDING instructions. */
+    };
+    if (s_shell) orb_link_observe_surface(surfaces[orb_shell_surface(s_shell)], display_state, ORB_LINK_VISIBLE_DEFAULT);
     orb_display_set_sleep_poll(policy.minimal, sleep_ui_poll);
     lv_unlock();
     portENTER_CRITICAL(&s_lock);
@@ -639,13 +639,14 @@ static orb_idle_policy_t update_idle_policy(bool *changed)
 
 static void init_ui(void)
 {
+    extern esp_err_t orb_watchdog_start(void);
+    ESP_ERROR_CHECK(orb_watchdog_start());
     ESP_ERROR_CHECK(orb_display_start());
     orb_display_set_band_guard(orb_glass_band_guard);
     s_box.view.net = ORB_SHELL_NET_STARTING;
     s_box.view.battery_pct = -1;
     lv_lock();
-    /* Prepare only the saved pair before masks/radio compete for PSRAM and
-     * before build_ui can expose a frame with the wrong accessibility set. */
+    /* Load saved fonts before masks/radio compete for PSRAM or build_ui exposes the wrong set. */
     orb_mem_begin(ORB_MEM_FONT_PRELOAD);
     orb_fonts_set_cache_callbacks(orb_glass_cache_suspend, orb_glass_cache_resume);
     orb_fonts_err_t font_err = orb_fonts_preload_saved();
@@ -653,8 +654,7 @@ static void init_ui(void)
     if (font_err != ORB_FONTS_OK)
         ESP_LOGW(TAG, "saved font preload: %s", orb_fonts_err_name(font_err));
 #if CONFIG_ORB_GLASS_BACKDROP_CACHE
-    /* Cache only byte-verified backdrop/result pairs. Explicit PSRAM allocation
-     * keeps its bounded working set out of networking and audio's internal RAM. */
+    /* Cache byte-verified pairs in bounded PSRAM, preserving internal RAM for networking/audio. */
     const lv_draw_sw_blur_cache_config_t backdrop = {
         .budget_bytes = 192 * 1024,
         .max_entry_bytes = 96 * 1024,
@@ -681,12 +681,12 @@ void app_main(void)
     s_main_task = xTaskGetCurrentTaskHandle();
     orb_boot_prepare();
     orb_local_services_init();
+    orb_games_set_input_source(orb_input_game_sample);
     orb_apps_init(ORB_APP_NEEDS_IMU | (demo_preview() ? 0 : ORB_APP_NEEDS_NET) |
                   (orb_fs_ready() ? ORB_APP_NEEDS_STORAGE : 0));
     init_models();
     init_ui();
-    /* Register all providers before the link can send hello or receive an offer.
-     * An explicit demo never starts radio/link/OTA or reads saved credentials. */
+    /* Register before hello/offers; demo never starts radio/link/OTA or reads credentials. */
     if (!demo_preview()) ESP_ERROR_CHECK(orb_ota_start(on_ota, NULL));
     sample_power();
     if (!demo_preview()) {
@@ -769,6 +769,7 @@ void app_main(void)
         if (!policy.minimal && now >= next_stats) { log_stats(); next_stats = now + STATS_US; }
         /* Service/button edges interrupt this wait without extra I2C reads.
          * Sensor, game and debounce deadlines retain independent cadence. */
+        orb_games_service(esp_timer_get_time());
         orb_fonts_service();
         int64_t sound_deadline = orb_sound_preferences_service(esp_timer_get_time());
         int64_t next = next_input < next_buttons ? next_input : next_buttons;

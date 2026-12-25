@@ -1,0 +1,14 @@
+menu "Orb Home diagnostics"
+config ORB_HOME_PROFILE
+    bool "Profile every Home host attach"
+    default n
+    help
+        Emit exactly one INFO home_prof line per Home attach, including
+        exclusive esp_timer microsecond stages, unaccounted/other time,
+        inclusive view/row totals, rows built and all LVGL objects created.
+        Also samples the system-wide change in free PSRAM across attach;
+        concurrent tasks may contribute to that heap delta. INFO logging
+        must be enabled to see the home_prof tag.
+        Diagnostic only: object counting and timing add overhead. Disabled
+        builds contain no profile clocks, event observer or log call.
+endmenu

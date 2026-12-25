@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_app_settings.h"
 #include "orb_fonts.h"
 #include "orb_kit.h"
@@ -17,7 +19,7 @@ typedef struct {
 typedef struct {
     orb_settings_about_model_t model;
     uint32_t page;
-    lv_obj_t *heading, *list, *values[3];
+    lv_obj_t *heading, *list, *values[3], *rows[4];
 } about_state_t;
 
 static int32_t maximum_scroll(about_state_t *state)
@@ -63,23 +65,6 @@ static void licences_clicked(lv_event_t *event)
     (void)orb_app_settings_about_open_licences(instance, ORB_INPUT_TOUCH, input != NULL, &launch);
 }
 
-static lv_obj_t *preference_row(orb_screen_instance_t *instance,
-    const char *title, const char *detail, const char *icon, bool licences)
-{
-    about_state_t *state = orb_screen_state(instance);
-    lv_obj_t *row = orb_kit_row_create(state->list, &(orb_kit_row_config_t){
-        .title = title, .subtitle = detail,
-        .glyph = icon && icon[0] ? icon : ORB_ICON_INFO, .accent = ORB_KIT_GREY,
-    });
-    lv_obj_set_event_bubble(row, true);
-    if (licences) {
-        lv_obj_set_user_data(row, (void *)(uintptr_t)440);
-        lv_obj_add_event_cb(row, licences_clicked, LV_EVENT_CLICKED, instance);
-    }
-    else lv_obj_set_clickable(row, false);
-    orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
-    return row;
-}
 
 static const char *mac_text(const about_state_t *state)
 {
@@ -91,28 +76,40 @@ static void build(orb_screen_instance_t *instance)
 {
     about_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_clean(root);
-    memset(state->values, 0, sizeof(state->values));
-    state->heading = orb_kit_rim_title_create(root,
-        state->page == ORB_SETTINGS_LICENCES_PAGE ? "Licenses" : "About", ORB_KIT_SECONDARY);
-    lv_obj_update_layout(root);
-    state->list = orb_kit_list_page(root,
-        &(orb_kit_list_page_config_t){.top = 88, .height = 360, .pad_bottom = 24, .reading = true});
-    if (state->page == ORB_SETTINGS_LICENCES_PAGE) {
-        static const char *s_names[] = {"Inter", "Nunito", "Framework7 icons", "Phosphor icons"};
-        for (unsigned i = 0; i < 4; i++)
-            preference_row(instance, s_names[i], i < 2 ? "SIL Open Font License" : "MIT",
-                i < 2 ? ORB_ICON_PENCIL : ORB_ICON_APPS, false);
-    } else {
-        state->values[0] = preference_row(instance, "Version",
-            state->model.firmware_version[0] ? state->model.firmware_version : "Unavailable", ORB_ICON_GEAR, false);
-        state->values[1] = preference_row(instance, "Mac", mac_text(state), ORB_ICON_DESKTOP, false);
-        state->values[2] = preference_row(instance, "Device ID",
-            state->model.device_id[0] ? state->model.device_id : "Unavailable", ORB_ICON_WATCH, false);
-        preference_row(instance, "Licenses", "Fonts and icons", ORB_ICON_FILE_TEXT, true);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        lv_obj_clean(root);
+        memset(state->values, 0, sizeof(state->values));
+        state->heading = orb_kit_rim_title_create_lazy(root,
+            state->page == ORB_SETTINGS_LICENCES_PAGE ? "Licenses" : "About", ORB_KIT_SECONDARY);
+        state->list = orb_kit_list_page(root,
+            &(orb_kit_list_page_config_t){.top = 88, .height = 360, .pad_bottom = 24, .reading = true});
+        lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
     }
-    lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
-    orb_kit_list_page_finish(state->list, 120);
+    bool licences = state->page == ORB_SETTINGS_LICENCES_PAGE;
+    const char *names[] = {"Version", "Mac", "Device ID", "Licenses"};
+    const char *details[] = {state->model.firmware_version[0] ? state->model.firmware_version : "Unavailable",
+        mac_text(state), state->model.device_id[0] ? state->model.device_id : "Unavailable", "Fonts and icons"};
+    const char *icons[] = {ORB_ICON_GEAR, ORB_ICON_DESKTOP, ORB_ICON_WATCH, ORB_ICON_FILE_TEXT};
+    static const char *s_licenses[] = {"Inter", "Nunito", "Framework7 icons", "Phosphor icons"};
+    for (unsigned i = 0; i < 4; i++) {
+        if (!orb_screen_kit_row(plan, state->list, &state->rows[i], &(orb_kit_row_config_t){
+            .title = licences ? s_licenses[i] : names[i],
+            .subtitle = licences ? (i < 2 ? "SIL Open Font License" : "MIT") : details[i],
+            .glyph = licences ? (i < 2 ? ORB_ICON_PENCIL : ORB_ICON_APPS) : icons[i], .accent = ORB_KIT_GREY,
+        })) return;
+        ORB_BUILD_PART(plan) {
+            lv_obj_t *row = state->rows[i];
+            lv_obj_set_event_bubble(row, true);
+            if (!licences && i == 3) {
+                lv_obj_set_user_data(row, (void *)(uintptr_t)440);
+                lv_obj_add_event_cb(row, licences_clicked, LV_EVENT_CLICKED, instance);
+            } else lv_obj_set_clickable(row, false);
+            if (!licences && i < 3) state->values[i] = row;
+            orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+        }
+    }
+    if (!orb_screen_kit_finish(plan, state->list, state->heading, 120)) return;
     lv_obj_move_foreground(state->heading);
     orb_screen_page_bind(instance, state->list, state->heading);
 }
@@ -120,17 +117,19 @@ static void build(orb_screen_instance_t *instance)
 static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *args)
 {
     about_state_t *state = orb_screen_state(instance);
-    state->page = args->page == ORB_SETTINGS_LICENCES_PAGE ? ORB_SETTINGS_LICENCES_PAGE : ORB_SETTINGS_ABOUT_PAGE;
-    /* A style-free wrapper adds neither ink nor a semantic control to parity
-     * traces. Bubble input to the shell's existing gesture policy. */
-    lv_obj_set_clickable(orb_screen_root(instance), false);
-    lv_obj_set_event_bubble(orb_screen_root(instance), true);
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context,
-        ORB_SETTINGS_ABOUT_SCREEN_ID, &projection) && projection.model &&
-        projection.model->data && projection.model->size == sizeof(state->model))
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
+    if (orb_screen_build_first(instance)) {
+        state->page = args->page == ORB_SETTINGS_LICENCES_PAGE ? ORB_SETTINGS_LICENCES_PAGE : ORB_SETTINGS_ABOUT_PAGE;
+        /* A style-free wrapper adds neither ink nor a semantic control to parity
+         * traces. Bubble input to the shell's existing gesture policy. */
+        lv_obj_set_clickable(orb_screen_root(instance), false);
+        lv_obj_set_event_bubble(orb_screen_root(instance), true);
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context,
+            ORB_SETTINGS_ABOUT_SCREEN_ID, &projection) && projection.model &&
+            projection.model->data && projection.model->size == sizeof(state->model))
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+    }
     build(instance);
     return state->heading && state->list;
 }
@@ -172,7 +171,8 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
     if (value.page > ORB_SETTINGS_LICENCES_PAGE) return false;
     if (state->page != value.page) {
         state->page = value.page;
-        build(instance);
+        orb_screen_restore_rebuild(instance, build);
+        return true;
     }
     set_scroll(state, value.scroll);
     return true;

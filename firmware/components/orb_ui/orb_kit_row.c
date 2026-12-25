@@ -1,3 +1,4 @@
+#include "orb_home_profile.h"
 #include "orb_kit_row.h"
 #include "orb_kit_value.h"
 #include "orb_kit_effects.h"
@@ -43,116 +44,6 @@ static lv_obj_t *plain(lv_obj_t *parent)
     return obj;
 }
 
-/* ---- List flow ---------------------------------------------------------------------- */
-
-static void flow_event(lv_event_t *e)
-{
-    orb_ui_free(lv_event_get_user_data(e));
-}
-
-static kit_flow_t *flow_find(lv_obj_t *child, bool create)
-{
-    kit_row_t *state = event_state(child, row_event);
-    if (state) {
-        if (!state->flowed && !create) return NULL;
-        state->flowed = true;
-        return &state->flow;
-    }
-    kit_flow_t *flow = event_state(child, flow_event);
-    if (flow || !create) return flow;
-    flow = orb_ui_alloc(sizeof(*flow));
-    if (!flow) return NULL;
-    *flow = (kit_flow_t){0};
-    if (!lv_obj_add_event_cb(child, flow_event, LV_EVENT_DELETE, flow)) {
-        orb_ui_free(flow);
-        return NULL;
-    }
-    return flow;
-}
-
-typedef struct {
-    lv_obj_t *obj;
-    int32_t design, style, delta;
-    unsigned index;
-} kit_flow_item_t;
-
-static int flow_compare(const void *a, const void *b)
-{
-    /* Child order breaks ties, so the restack is deterministic. */
-    const kit_flow_item_t *x = a, *y = b;
-    if (x->design != y->design) return x->design < y->design ? -1 : 1;
-    return x->index < y->index ? -1 : x->index > y->index;
-}
-
-static void grow_event(lv_event_t *e)
-{
-    orb_ui_free(lv_event_get_user_data(e));
-}
-
-/* A plain (non-scrolling) stack sized for 84 px steps, such as a reader's
- * choices, grows with its rows instead of clipping the last ones. The growth
- * is recorded like a push, so a return to 72 px rows restores its height. */
-static void row_stack_grow(lv_obj_t *list, int32_t shift, int32_t bottom)
-{
-    int32_t style = lv_obj_get_style_height(list, 0);
-    if (lv_obj_is_scrollable(list) || style <= 0 || style >= LV_COORD_MAX) return;
-    kit_flow_t *grow = event_state(list, grow_event);
-    int32_t applied = grow && grow->placed_style == style ? grow->delta : 0;
-    /* Pushed rows move the stack's end; a last row that grew in place
-     * overflows it. Either way the stack keeps its trailing row gap. */
-    shift = LV_MAX(shift, bottom + ROW_LIST_GAP - (style - applied));
-    shift = LV_MAX(0, shift);
-    if (!grow && !shift) return;
-    if (!grow) {
-        grow = orb_ui_alloc(sizeof(*grow));
-        if (!grow) return;
-        *grow = (kit_flow_t){0};
-        if (!lv_obj_add_event_cb(list, grow_event, LV_EVENT_DELETE, grow)) { orb_ui_free(grow); return; }
-    }
-    int32_t height = style - applied + shift;
-    if (height != style) lv_obj_set_height(list, height);
-    *grow = (kit_flow_t){.delta = shift, .placed_style = height};
-}
-
-/* Callers place rows at fixed 84 px steps or below the previous child. A row
- * that grew pushes everything after it down until the 12 px row gap holds;
- * the push is recorded, so a later return to 72 px rows restores the caller's
- * own positions. Lists whose rows all stay 72 px never move. */
-static void row_restack(lv_obj_t *list)
-{
-    if (!list) return;
-    lv_obj_update_layout(list);
-    unsigned count = lv_obj_get_child_count(list);
-    kit_flow_item_t *items = count ? orb_ui_alloc(count * sizeof(*items)) : NULL;
-    if (!items) return;
-    unsigned used = 0;
-    for (unsigned i = 0; i < count; i++) {
-        lv_obj_t *child = lv_obj_get_child(list, i);
-        if (lv_obj_is_floating(child)) continue;
-        kit_flow_t *flow = flow_find(child, false);
-        int32_t style = lv_obj_get_style_y(child, 0);
-        int32_t delta = flow && flow->placed_style == style ? flow->delta : 0;
-        items[used++] = (kit_flow_item_t){child, lv_obj_get_y(child) - delta, style, delta, i};
-    }
-    qsort(items, used, sizeof(*items), flow_compare);
-    int32_t shift = 0, floor = INT32_MIN, bottom = 0;
-    for (unsigned i = 0; i < used; i++) {
-        kit_flow_item_t *item = &items[i];
-        int32_t y = item->design + shift;
-        if (y < floor) { shift += floor - y; y = floor; }
-        int32_t style = item->style - item->delta + shift;
-        kit_flow_t *flow = flow_find(item->obj, shift != 0);
-        if (style != item->style) lv_obj_set_y(item->obj, style);
-        if (flow) *flow = (kit_flow_t){.delta = shift, .placed_style = style};
-        int32_t height = lv_obj_get_height(item->obj);
-        bool grown = event_state(item->obj, row_event) && height > ORB_KIT_ROW_H && !lv_obj_is_hidden(item->obj);
-        floor = grown ? y + height + ROW_LIST_GAP : INT32_MIN;
-        if (grown) bottom = LV_MAX(bottom, y + height);
-    }
-    orb_ui_free(items);
-    row_stack_grow(list, shift, bottom);
-}
-
 /* ---- Rows ----------------------------------------------------------------------------- */
 
 static void row_live_sync(kit_row_t *state)
@@ -175,10 +66,11 @@ static void row_fonts(lv_observer_t *observer, lv_subject_t *subject)
     (void)subject;
     lv_obj_t *row = lv_observer_get_target_obj(observer);
     kit_row_t *state = event_state(row, row_event);
-    if (state) {
+    if (state && !state->building) {
         orb_kit_row_layout(row, state);
-        row_restack(state->list);
+        orb_kit_row_restack(state->list);
         row_live_sync(state);
+        orb_kit_row_icon_cache(state->live_glyph);
     }
 }
 
@@ -210,7 +102,7 @@ static void row_disc_overlay(kit_row_t *state, const lv_area_t *parent)
     int32_t scale = LV_MIN(width, height) * 256 / ORB_KIT_DISC_ROW;
     if (lv_obj_get_style_transform_scale_x(state->live_glyph, 0) != scale)
         lv_obj_set_style_transform_scale(state->live_glyph, scale, 0);
-    lv_obj_update_layout(state->live_glyph);
+    orb_home_profile_layout(state->live_glyph);
     int32_t pivot_x = lv_obj_get_style_transform_pivot_x(state->live_glyph, 0);
     int32_t pivot_y = lv_obj_get_style_transform_pivot_y(state->live_glyph, 0);
     x = (width - lv_obj_get_width(state->live_glyph) * scale / 256) / 2 - pivot_x * (256 - scale) / 256;
@@ -340,6 +232,8 @@ static void row_toggle_deleted(lv_event_t *e)
 static void row_event(lv_event_t *e)
 {
     kit_row_t *state = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, orb_ui_reclaim_size(state, sizeof(*state)) + lv_display_reclaim_callbacks(e, state->overlay_display, state) + lv_mem_get_size(state->live_template[0]) +
+        lv_mem_get_size(state->live_template[1]) + lv_mem_get_size(state->live_template[2]))) return;
     lv_obj_t *row = lv_event_get_current_target(e);
     if (lv_event_get_code(e) == LV_EVENT_DELETE) {
         if (state->list) lv_obj_remove_event_cb_with_user_data(state->list, row_list_event, state);
@@ -360,36 +254,102 @@ static void row_event(lv_event_t *e)
     }
 }
 
+void orb_kit_row_populate_switch(lv_obj_t *row, bool checked)
+{
+    kit_row_t *state = orb_kit_row_state(row);
+    if (!state || state->toggle) return;
+    lv_obj_t *list = state->list;
+    /* HIG §§1/7: keep immutable row ink in the chord cache; the touched
+     * glass/travelling knob lives above it. A transparent aligned anchor
+     * participates in the existing trailing-rail geometry and hit map. */
+    state->anchor = plain(row);
+    lv_obj_set_size(state->anchor, 80, 46);
+    lv_obj_align(state->anchor, LV_ALIGN_RIGHT_MID, -28, 0);
+    /* List switches use system green; identity stays on the leading disc. */
+    state->toggle = orb_kit_switch_create(list, checked, ORB_KIT_PLAY);
+    if (state->toggle) {
+        /* Reserve floating pose properties before any refresh hook. */
+        lv_obj_set_pos(state->toggle, 0, 0);
+        /* Lists have two prepared presentation sizes (100% and82%).
+         * Standalone switches need only the native glass geometry. */
+        orb_kit_switch_row_glass(state->toggle);
+        state->trailing = 108;
+        lv_obj_set_floating(state->toggle, true);
+        lv_obj_set_ignore_layout(state->toggle, true);
+        lv_obj_set_hidden(state->toggle, true);
+        lv_obj_add_event_cb(state->toggle, row_switch_changed, LV_EVENT_VALUE_CHANGED, row);
+        lv_obj_add_event_cb(state->toggle, row_toggle_deleted, LV_EVENT_DELETE, state);
+        lv_obj_add_event_cb(list, row_list_event, LV_EVENT_ALL, state);
+        row_overlay_observe(state);
+    }
+    /* Ordinary populate still owns its final layout; a deferred switch
+     * arrives after populate and must update that same trailing rail once. */
+    if (!state->building) {
+        orb_kit_row_layout(row, state);
+        orb_kit_row_restack(list);
+    }
+}
+
 lv_obj_t *orb_kit_row_create(lv_obj_t *list, const orb_kit_row_config_t *config)
 {
     if (!list || !config) return NULL;
-    lv_obj_update_layout(list);
+    int32_t y = orb_kit_row_next_y(list);
+    lv_obj_t *row = plain(list);
+    lv_obj_set_pos(row, (lv_obj_get_width(list) - 418) / 2, y);
+    return orb_kit_row_populate(row, config);
+}
+
+lv_obj_t *orb_kit_row_populate(lv_obj_t *row, const orb_kit_row_config_t *config)
+{
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_ROW);
+    if (!row || !config) return NULL;
+    lv_obj_t *list = lv_obj_get_parent(row);
     kit_row_t *state = orb_ui_alloc(sizeof(*state));
     if (!state) return NULL;
     memset(state, 0, sizeof(*state));
-    int32_t y = 0;
-    for (unsigned i = 0; i < lv_obj_get_child_count(list); i++) {
-        lv_obj_t *child = lv_obj_get_child(list, i);
-        if (lv_obj_is_floating(child)) continue;
-        kit_flow_t *flow = flow_find(child, false);
-        int32_t delta = flow && flow->placed_style == lv_obj_get_style_y(child, 0) ? flow->delta : 0;
-        int32_t height = event_state(child, row_event) ? ORB_KIT_ROW_H : lv_obj_get_height(child);
-        y = LV_MAX(y, lv_obj_get_y(child) - delta + height + ROW_LIST_GAP);
-    }
-    lv_obj_t *row = plain(list);
+    state->fixed = lv_obj_get_user_flag(row, 0);
+    state->building = true;
+
+    orb_home_profile_row_built();
     state->row = row;
     state->list = list;
-    lv_obj_set_size(row, 418, ORB_KIT_ROW_H);
-    lv_obj_set_pos(row, (lv_obj_get_width(list) - 418) / 2, y);
+    lv_obj_set_width(row, 418);
+    if (!state->fixed) lv_obj_set_height(row, ORB_KIT_ROW_H);
     lv_obj_set_clickable(row, true);
     /* The visible row owns taps, while the shell still sees edge contacts to
      * arbitrate rim/list gestures. Cancellation prevents a scroll from acting. */
     lv_obj_set_event_bubble(row, true);
-    lv_obj_set_style_radius(row, ORB_KIT_ROW_H / 2, 0);
-    lv_obj_set_style_bg_color(row, ORB_GRAY6, 0);
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    lv_obj_t *disc = orb_kit_disc_create(row, ORB_KIT_DISC_KIND_ROW, ORB_KIT_ACCENT_FILL,
-                                        config->accent, config->glyph ? config->glyph : "");
+    static lv_style_t s_style;
+    static bool s_style_ready;
+    if (!s_style_ready) {
+        s_style_ready = true;
+        lv_style_init(&s_style);
+        lv_style_set_radius(&s_style, ORB_KIT_ROW_H / 2);
+        lv_style_set_bg_color(&s_style, ORB_GRAY6);
+        lv_style_set_bg_opa(&s_style, LV_OPA_COVER);
+    }
+    lv_obj_add_style(row, &s_style, 0);
+    /* A live disc uses its native sibling for all ink. Its immutable source
+     * needs only geometry: no duplicate press state, mask leases or icon
+     * raster/decode that would immediately become transparent. */
+    lv_obj_t *disc;
+    if (config->live_accent) {
+        ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_DISC);
+        disc = plain(row);
+        lv_obj_set_size(disc, ORB_KIT_DISC_ROW, ORB_KIT_DISC_ROW);
+        lv_obj_t *glyph = lv_label_create(disc);
+        orb_icon_apply(glyph, ORB_TEXT_FOOTNOTE2, ORB_TEXT_EMPHASIZED, 0);
+        lv_label_set_text(glyph, config->glyph ? config->glyph : "");
+        /* Match the existing transparent raster anchor's visibility contract
+         * without preparing/decoding a bitmap that no frame can draw. */
+        lv_obj_set_raster(glyph, true);
+        lv_obj_set_raster_opa(glyph, LV_OPA_TRANSP);
+        lv_obj_center(glyph);
+    } else {
+        ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_DISC);
+        disc = orb_kit_disc_create(row, ORB_KIT_DISC_KIND_ROW, ORB_KIT_ACCENT_FILL,
+                                   config->accent, config->glyph ? config->glyph : "");
+    }
     lv_obj_set_clickable(disc, false);
     state->disc = disc;
     lv_obj_set_pos(disc, 16, (ORB_KIT_ROW_H - ORB_KIT_DISC_ROW) / 2);
@@ -406,32 +366,13 @@ lv_obj_t *orb_kit_row_create(lv_obj_t *list, const orb_kit_row_config_t *config)
         lv_label_set_text(state->subtitle, config->subtitle);
         lv_label_set_long_mode(state->subtitle, LV_LABEL_LONG_MODE_DOTS);
     }
-    orb_kit_press_apply(row);
+    {
+        ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_GLASS);
+        orb_kit_press_apply(row);
+    }
     lv_obj_add_event_cb(row, row_event, LV_EVENT_ALL, state);
     if (config->show_switch) {
-        /* HIG §§1/7: keep immutable row ink in the chord cache; the touched
-         * glass/travelling knob lives above it. A transparent aligned anchor
-         * participates in the existing trailing-rail geometry and hit map. */
-        state->anchor = plain(row);
-        lv_obj_set_size(state->anchor, 80, 46);
-        lv_obj_align(state->anchor, LV_ALIGN_RIGHT_MID, -28, 0);
-        /* List switches use system green; identity stays on the leading disc. */
-        state->toggle = orb_kit_switch_create(list, config->checked, ORB_KIT_PLAY);
-        if (state->toggle) {
-            /* Reserve floating pose properties before any refresh hook. */
-            lv_obj_set_pos(state->toggle, 0, 0);
-            /* Lists have two prepared presentation sizes (100% and82%).
-             * Standalone switches need only the native glass geometry. */
-            orb_kit_switch_row_glass(state->toggle);
-            state->trailing = 108;
-            lv_obj_set_floating(state->toggle, true);
-            lv_obj_set_ignore_layout(state->toggle, true);
-            lv_obj_set_hidden(state->toggle, true);
-            lv_obj_add_event_cb(state->toggle, row_switch_changed, LV_EVENT_VALUE_CHANGED, row);
-            lv_obj_add_event_cb(state->toggle, row_toggle_deleted, LV_EVENT_DELETE, state);
-            lv_obj_add_event_cb(list, row_list_event, LV_EVENT_ALL, state);
-            row_overlay_observe(state);
-        }
+        if (!config->deferred) orb_kit_row_populate_switch(row, config->checked);
     } else if (config->value) {
         state->value = lv_label_create(row);
         orb_text_apply(state->value, ORB_TEXT_CAPTION2, ORB_TEXT_REGULAR, 0);
@@ -442,11 +383,21 @@ lv_obj_t *orb_kit_row_create(lv_obj_t *list, const orb_kit_row_config_t *config)
         lv_label_set_text(state->value, config->value);
         lv_obj_align(state->value, LV_ALIGN_RIGHT_MID, -28, 0);
     }
+    state->building = false;
     orb_kit_row_layout(row, state);
+    if (config->full_title) orb_kit_row_show_full_title(row, ORB_TEXT_REGULAR);
+    if (config->live_subtitle && !config->deferred)
+        orb_kit_row_set_live_text(row, ORB_KIT_ROW_TEXT_SUBTITLE, config->subtitle, config->live_subtitle);
+    if (config->live_value && !config->deferred)
+        orb_kit_row_set_live_value(row, config->value, config->live_value);
+    if (config->live_accent && !config->deferred)
+        orb_kit_row_set_live_accent(row, config->accent, orb_kit_accent_ink(config->accent));
     /* Record growth from the ordinary 72 px cadence even when the list is
      * first created at AX3, so reducing text size restores the same rhythm. */
-    row_restack(list);
+    orb_kit_row_restack(list);
+    state->building = true;
     lv_subject_add_observer_obj(orb_fonts_subject(), row_fonts, row, NULL);
+    state->building = false;
     return row;
 }
 
@@ -472,6 +423,7 @@ static void row_live_clip_deleted(lv_event_t *e)
 static void row_live_text_set(lv_obj_t *row, orb_kit_row_text_role_t role,
                               const char *text, const char *reserve_template, bool rolling)
 {
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_TEXT);
     kit_row_t *state = event_state(row, row_event);
     if (!state || !state->list || role > ORB_KIT_ROW_TEXT_VALUE) return;
     lv_obj_t **labels[] = {&state->title, &state->subtitle, &state->value};
@@ -526,7 +478,7 @@ static void row_live_text_set(lv_obj_t *row, orb_kit_row_text_role_t role,
         reservation = copy;
         if (native_text) text = copy;
         lv_label_set_text(anchor, reservation);
-        orb_kit_row_layout(row, state);
+        if (!state->building) orb_kit_row_layout(row, state);
         lv_obj_set_style_text_font(live, lv_obj_get_style_text_font(anchor, 0), 0);
         lv_obj_set_style_text_letter_space(live, lv_obj_get_style_text_letter_space(anchor, 0), 0);
         lv_obj_set_style_text_color(live, lv_obj_get_style_text_color(anchor, 0), 0);
@@ -538,8 +490,10 @@ static void row_live_text_set(lv_obj_t *row, orb_kit_row_text_role_t role,
         lv_obj_set_style_text_opa(anchor, LV_OPA_TRANSP, 0);
         /* A new reservation can move a trailing value under its title at AX3.
          * Grow the shared flow before publishing this changed row source. */
-        row_restack(state->list);
-        orb_round_list_update(state->list);
+        if (!state->building) {
+            orb_kit_row_restack(state->list);
+            orb_round_list_update(state->list);
+        }
     }
     if (rolling) orb_kit_value_set_rolling(live, text, reserve_template);
     else orb_kit_value_set(live, text, reserve_template);
@@ -575,7 +529,7 @@ void orb_kit_row_set_text(lv_obj_t *row, orb_kit_row_text_role_t role, const cha
     if (!strcmp(lv_label_get_text(labels[role]), text)) return;
     lv_label_set_text(labels[role], text);
     orb_kit_row_layout(row, state);
-    row_restack(state->list);
+    orb_kit_row_restack(state->list);
     row_live_sync(state);
     orb_round_list_update(state->list);
 }
@@ -588,6 +542,7 @@ static void row_live_disc_deleted(lv_event_t *e)
 
 void orb_kit_row_set_live_accent(lv_obj_t *row, lv_color_t fill, lv_color_t ink)
 {
+    ORB_HOME_PROFILE_STAGE(ORB_HOME_PROF_DISC);
     kit_row_t *state = event_state(row, row_event);
     if (!state || !state->list) return;
     if (!state->live_disc) {
@@ -629,6 +584,7 @@ void orb_kit_row_set_live_accent(lv_obj_t *row, lv_color_t fill, lv_color_t ink)
         lv_obj_set_style_bg_color(state->live_disc, fill, 0);
     if (!lv_color_eq(lv_obj_get_style_text_color(state->live_glyph, 0), ink))
         lv_obj_set_style_text_color(state->live_glyph, ink, 0);
+    orb_kit_row_icon_cache(state->live_glyph);
     row_overlay_update(state);
 }
 
@@ -642,7 +598,7 @@ bool orb_kit_row_set_text_role(lv_obj_t *row, orb_kit_row_text_role_t role,
     else if (role == ORB_KIT_ROW_TEXT_SUBTITLE) state->subtitle_variant = variant;
     else state->value_variant = variant;
     orb_kit_row_layout(row, state);
-    row_restack(state->list);
+    orb_kit_row_restack(state->list);
     row_live_sync(state);
     orb_round_list_update(lv_obj_get_parent(row));
     return true;
@@ -706,7 +662,7 @@ void orb_kit_row_set_enabled(lv_obj_t *row, bool enabled)
 void orb_kit_list_refresh(lv_obj_t *list)
 {
     if (!list) return;
-    lv_obj_update_layout(list);
+    orb_home_profile_layout(list);
     orb_round_list_update(list);
     for (unsigned i = 0; i < lv_obj_get_child_count(list); i++) {
         kit_row_t *state = event_state(lv_obj_get_child(list, i), row_event);
@@ -715,12 +671,12 @@ void orb_kit_list_refresh(lv_obj_t *list)
     lv_obj_send_event(list, LV_EVENT_REFRESH, NULL);
 }
 
-bool orb_kit_list_apply(lv_obj_t *list)
+static bool list_apply(lv_obj_t *list, bool deferred)
 {
     if (!list) return false;
-    row_restack(list);
+    orb_kit_row_restack(list);
     bool result = orb_round_list_apply(list, &(orb_round_list_config_t){
-        .margin = 24, .fade = 38, .stepped = true, .chord_fit = true, .visible_cache = true,
+        .margin = 24, .fade = 38, .stepped = true, .chord_fit = true, .visible_cache = true, .deferred = deferred,
     });
     for (unsigned i = 0; i < lv_obj_get_child_count(list); i++) {
         kit_row_t *state = event_state(lv_obj_get_child(list, i), row_event);
@@ -728,7 +684,7 @@ bool orb_kit_list_apply(lv_obj_t *list)
     }
     /* Explicit preparation publishes coordinates immediately for hit testing
      * and iris anchors; scroll callbacks only update the prepared styles. */
-    lv_obj_update_layout(list);
+    orb_home_profile_layout(list);
     return result;
 }
 
@@ -737,5 +693,9 @@ void orb_kit_row_set_live_glyph(lv_obj_t *row, const char *glyph)
     kit_row_t *state = event_state(row, row_event);
     if (!state || !state->live_glyph) return;
     orb_kit_value_set(state->live_glyph, glyph, NULL);
+    orb_kit_row_icon_cache(state->live_glyph);
     row_overlay_update(state);
 }
+
+bool orb_kit_list_apply(lv_obj_t *list) { return list_apply(list, false); }
+bool orb_kit_list_apply_deferred(lv_obj_t *list) { return list_apply(list, true); }

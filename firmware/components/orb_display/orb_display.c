@@ -362,11 +362,17 @@ static void cadence_wait(int64_t began, uint32_t next)
 #define TRANSFER_BYTES (ORB_LCD_W * 84 * 2)
 
 typedef struct {
+    atomic_uint completed;
+    bool result;
+} display_completion_t;
+
+typedef struct {
     const uint8_t *px;   /* NULL: a brightness change instead */
     lv_area_t area;
     int brightness;
     int panel_request;  /* 0: ordinary job; +/-1: awake/asleep request. */
-    bool command_fence;
+    uint32_t generation;
+    display_completion_t *completion;
     bool last;
     bool power_owned;    /* Sender releases this job's CPU-frequency reference. */
     int64_t frame_start;
@@ -386,13 +392,14 @@ typedef struct {
 
 static lv_display_t *s_disp;
 static QueueHandle_t s_jobs;
-static SemaphoreHandle_t s_flush_done, s_drain_done;
-static SemaphoreHandle_t s_panel_done;
+static SemaphoreHandle_t s_flush_done;
+static atomic_uint s_generation, s_flush_completed;
+static uint32_t s_flush_generation;
 static TaskHandle_t s_ui_task;
 static lv_timer_t *s_power_timer;
 static atomic_bool s_external_wake, s_sleep_poll, s_service_wake;
 static void (*s_sleep_poll_callback)(void);
-static bool s_panel_on = true, s_panel_result;
+static bool s_panel_on = true;
 static orb_display_band_guard_t s_guard;
 static portMUX_TYPE s_pipeline_lock = portMUX_INITIALIZER_UNLOCKED;
 static orb_pipeline_t s_pipeline;
@@ -530,6 +537,9 @@ static void sender_wake(void *arg)
     xTaskNotifyGive((TaskHandle_t)arg);
 }
 
+/* Recovery port supplied by orb_watchdog, wired by the project CMake. */
+_Noreturn void orb_watchdog_display_fault(void);
+
 static void sender_wait_until(int64_t until)
 {
     int64_t remaining;
@@ -537,7 +547,7 @@ static void sender_wait_until(int64_t until)
         if (remaining <= 200) {
             esp_rom_delay_us((uint32_t)remaining);
         } else if (s_sender_wake && esp_timer_start_once(s_sender_wake, remaining) == ESP_OK) {
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            if (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000))) orb_watchdog_display_fault();
         } else {
             TickType_t ticks = pdMS_TO_TICKS((remaining + 999) / 1000);
             vTaskDelay(ticks ? ticks : 1);
@@ -661,6 +671,8 @@ static bool send_band(const job_t *j)
     return ok;
 }
 
+#include "orb_display_wait.h"
+
 static void send_task(void *arg)
 {
     const esp_timer_create_args_t wake_args = {
@@ -686,13 +698,13 @@ static void send_task(void *arg)
             continue;
         }
         if (!j.px) {
-            if (j.panel_request) {
-                s_panel_result = orb_board_panel_awake(j.panel_request > 0) == ESP_OK;
-                xSemaphoreGive(s_panel_done);
-            } else if (j.brightness >= 0) {
-                s_panel_result = orb_board_panel_set_brightness(j.brightness) == ESP_OK;
-            } else xSemaphoreGive(s_drain_done);
-            if (j.command_fence) xSemaphoreGive(s_panel_done);
+            bool result = true;
+            if (j.panel_request) result = orb_board_panel_awake(j.panel_request > 0) == ESP_OK;
+            else if (j.brightness >= 0) result = orb_board_panel_set_brightness(j.brightness) == ESP_OK;
+            if (j.completion) {
+                j.completion->result = result;
+                atomic_store_explicit(&j.completion->completed, j.generation, memory_order_release);
+            }
             continue;
         }
 #if CONFIG_ORB_DISPLAY_TE_PACING
@@ -719,6 +731,7 @@ static void send_task(void *arg)
          * not when pixels reached the panel and can cross a TE boundary. */
         int64_t completed = ok ? s_last_dma_done_us : esp_timer_get_time();
         bool frame_ok = orb_frame_complete(&frame, j.frame_start, ok, j.last);
+        if (ok) orb_watchdog_display_complete();
         if (frame_ok) SCROLL_TRACE(ORB_SCROLL_TRACE_COMPLETE, completed, 0, 0);
         portENTER_CRITICAL(&s_st_lock);
         if (!transmit) s_st.pipeline_dropped++;
@@ -781,7 +794,7 @@ static void send_task(void *arg)
              * were drained (or the disabled pipeline discarded the job). */
             BaseType_t returned = xQueueSend(s_free_slots, &slot, 0);
             assert(returned == pdTRUE);
-        } else xSemaphoreGive(s_flush_done);
+        } else flush_complete(j.generation);
         /* Wake the renderer before releasing transport protection, so a ready
          * UI task can retain the CPU through its normal RTOS PM lock. */
         band_power_release(j.power_owned);
@@ -796,7 +809,8 @@ static bool snapshot_band(job_t *job)
     if (!enabled) return false;
     unsigned slot;
     int64_t waited = esp_timer_get_time();
-    xQueueReceive(s_free_slots, &slot, portMAX_DELAY);
+    if (xQueueReceive(s_free_slots, &slot, pdMS_TO_TICKS(3000)) != pdTRUE)
+        orb_watchdog_display_fault();
     portENTER_CRITICAL(&s_st_lock);
     s_st.queue_wait_us += esp_timer_get_time() - waited;
     portEXIT_CRITICAL(&s_st_lock);
@@ -871,17 +885,23 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 #endif
     int64_t waited = esp_timer_get_time();
     s_flush_pending = true;
-    xQueueSend(s_jobs, &job, portMAX_DELAY);
+    queue_job(&job);
+    s_flush_generation = job.generation;
     portENTER_CRITICAL(&s_st_lock);
     s_st.queue_wait_us += esp_timer_get_time() - waited;
     if (copied) s_st.pipeline_bands++;
     portEXIT_CRITICAL(&s_st_lock);
-    if (copied) xSemaphoreGive(s_flush_done);
+    if (copied) flush_complete(job.generation);
 }
 
 static void flush_wait_cb(lv_display_t *disp)
 {
-    xSemaphoreTake(s_flush_done, portMAX_DELAY);
+    int64_t deadline = esp_timer_get_time() + 3000000;
+    while (atomic_load(&s_flush_completed) != s_flush_generation) {
+        int64_t remaining = deadline - esp_timer_get_time();
+        if (remaining <= 0) orb_watchdog_display_fault();
+        xSemaphoreTake(s_flush_done, pdMS_TO_TICKS((remaining + 999) / 1000));
+    }
     s_flush_pending = false;
 }
 
@@ -1083,10 +1103,11 @@ static void cadence_refresh_phase(lv_display_t *disp, lv_display_refresh_phase_t
     if (s_phase_clock.active) orb_display_phase_mark(&s_phase_clock, esp_timer_get_time(), phase);
 }
 
-static void cadence_timer(lv_timer_cb_t callback, bool entering)
+static void observe_timer(lv_timer_cb_t callback, bool entering)
 {
-    if (s_phase_clock.active)
-        orb_display_phase_timer(&s_phase_clock, esp_timer_get_time(), (uintptr_t)callback, entering);
+    int64_t now = esp_timer_get_time();
+    orb_display_attribute((uintptr_t)callback, entering, now);
+    if (s_phase_clock.active) orb_display_phase_timer(&s_phase_clock, now, (uintptr_t)callback, entering);
 }
 
 static void refresh_memory(bool started, int64_t now)
@@ -1250,6 +1271,7 @@ static void ui_wake(void *arg)
  * console/draw workers to run without charging every frame a whole tick. */
 static void ui_wait(esp_timer_handle_t wake, uint32_t next)
 {
+    orb_watchdog_awake(s_panel_on);
     if (!s_panel_on && orb_display_sleep_poll()) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         return;
@@ -1263,7 +1285,7 @@ static void ui_wait(esp_timer_handle_t wake, uint32_t next)
     SCROLL_TRACE(ORB_SCROLL_TRACE_WAIT_BEGIN, started, delay_us, reason);
 #endif
     if (wake && esp_timer_start_once(wake, delay_us) == ESP_OK) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
         esp_timer_stop(wake); /* A physical input may beat this deadline. */
     } else {
         /* Allocation/start failure preserves responsiveness, albeit at the
@@ -1292,6 +1314,7 @@ static uint32_t ui_handle(void)
 
 static void ui_task(void *arg)
 {
+    orb_watchdog_ui_start();
     SemaphoreHandle_t started = arg;
     s_ui_task = xTaskGetCurrentTaskHandle();
 
@@ -1367,15 +1390,13 @@ static void ui_task(void *arg)
         int64_t cadence_locked = cadence_began ? esp_timer_get_time() : 0;
         uint32_t animation_before = cadence_animation_before();
         uint64_t cadence_refresh_before = s_cadence.refresh_us;
-        if (cadence_began) {
-            orb_display_phase_begin(&s_phase_clock, cadence_locked);
-            lv_timer_set_observer_cb(cadence_timer);
-        }
+        if (cadence_began) orb_display_phase_begin(&s_phase_clock, cadence_locked);
+        lv_timer_set_observer_cb(observe_timer);
 #if CONFIG_ORB_DISPLAY_RENDER_ACCOUNTING
         s_iteration_start = esp_timer_get_time();
 #endif
         uint32_t next = ui_handle();
-        if (cadence_began) lv_timer_set_observer_cb(NULL);
+        lv_timer_set_observer_cb(NULL);
         cadence_loop_handled(cadence_began, cadence_locked, animation_before, cadence_refresh_before);
 #if CONFIG_ORB_DISPLAY_SCROLL_TRACE
         int64_t handled = esp_timer_get_time();
@@ -1394,6 +1415,7 @@ static void ui_task(void *arg)
         if (redraw) lv_obj_invalidate(lv_screen_active());
         try_double_buffer();
         lv_unlock();
+        orb_watchdog_progress();
         int64_t cadence_wait_began = s_cadence.active ? esp_timer_get_time() : 0;
         ui_wait(wake, next);
         cadence_wait(cadence_wait_began, next);
@@ -1457,26 +1479,20 @@ void orb_display_set_band_guard(orb_display_band_guard_t guard)
 void orb_display_brightness(int pct)
 {
     /* Commands queue behind bands, so they never cut into one. */
-    const job_t j = { .brightness = pct };
-    xQueueSend(s_jobs, &j, portMAX_DELAY);
+    job_t j = { .brightness = pct };
+    queue_job(&j);
 }
 
 bool orb_display_panel_awake(bool awake)
 {
-    if (!s_panel_done) s_panel_done = xSemaphoreCreateBinary();
-    if (!s_panel_done) return false;
-    const job_t job = { .brightness = -1, .panel_request = awake ? 1 : -1 };
-    if (xQueueSend(s_jobs, &job, portMAX_DELAY) != pdTRUE) return false;
-    return xSemaphoreTake(s_panel_done, portMAX_DELAY) == pdTRUE && s_panel_result;
+    job_t job = { .brightness = -1, .panel_request = awake ? 1 : -1 };
+    return command_wait(&job);
 }
 
 bool orb_display_set_brightness(int pct)
 {
-    if (!s_panel_done) s_panel_done = xSemaphoreCreateBinary();
-    if (!s_panel_done) return false;
-    const job_t job = { .brightness = pct, .command_fence = true };
-    if (xQueueSend(s_jobs, &job, portMAX_DELAY) != pdTRUE) return false;
-    return xSemaphoreTake(s_panel_done, portMAX_DELAY) == pdTRUE && s_panel_result;
+    job_t job = { .brightness = pct };
+    return command_wait(&job);
 }
 
 bool orb_display_panel_ready(bool awake)
@@ -1700,27 +1716,33 @@ void orb_display_account_cold_prepare(uint64_t elapsed_us)
 #endif
 }
 
-bool orb_display_capture_snapshot(lv_obj_t *object, lv_draw_buf_t *destination)
+orb_display_snapshot_result_t orb_display_capture_snapshot_step(orb_display_snapshot_job_t *job)
 {
-    if (!s_panel_on || !orb_board_panel_ready(true) || !s_disp || !s_draw_buf || !orb_display_drain()) return false;
+    if (!s_panel_on || !orb_board_panel_ready(true) || !s_disp || !s_draw_buf || !orb_display_drain()) return ORB_SNAPSHOT_FAILED;
     lv_draw_wait_for_finish();
     /* Both adaptive halves alias this arena. The FIFO/SPI fence above retires
      * their transport ownership before cold drawing borrows the full view. */
 #if CONFIG_ORB_DISPLAY_INTERNAL_DOUBLE_BUFFER
     install_draw_buffers(false);
 #endif
-    return orb_display_snapshot_bands(object, destination, s_draw_buf, BAND_BYTES, s_guard);
+    return orb_display_snapshot_step(job, s_draw_buf, BAND_BYTES, s_guard);
+}
+
+bool orb_display_capture_snapshot(lv_obj_t *object, lv_draw_buf_t *destination)
+{
+    orb_display_snapshot_job_t job;
+    if (!orb_display_snapshot_begin(&job, object, destination)) return false;
+    orb_display_snapshot_result_t result;
+    do { result = orb_display_capture_snapshot_step(&job); } while (result == ORB_SNAPSHOT_MORE);
+    return result == ORB_SNAPSHOT_DONE;
 }
 
 bool orb_display_drain(void)
 {
     /* UI-thread benchmark seam: FIFO barrier includes actual SPI result drain
      * for all queued jobs, even the old optional snapshot pipeline. */
-    if (!s_drain_done) s_drain_done = xSemaphoreCreateBinary();
-    if (!s_drain_done) return false;
     job_t barrier = { .brightness = -1 };
-    if (xQueueSend(s_jobs, &barrier, portMAX_DELAY) != pdTRUE) return false;
-    if (xSemaphoreTake(s_drain_done, portMAX_DELAY) != pdTRUE) return false;
+    if (!command_wait(&barrier)) return false;
     if (s_flush_pending) {
         xSemaphoreTake(s_flush_done, 0);
         s_flush_pending = false;

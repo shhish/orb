@@ -133,6 +133,9 @@ typedef struct {
     int32_t padding;
     bool dependencies_valid, map_valid, base_valid, raw_valid, background_valid;
     bool restored, skip_blur, capturing, filter_pending, suspended;
+#ifdef ESP_PLATFORM
+    uint64_t used;
+#endif
 } material_t;
 
 static material_t * s_materials[MATERIAL_SLOTS];
@@ -153,6 +156,37 @@ static material_t * find(const lv_obj_t * object)
     }
     return NULL;
 }
+
+#ifdef ESP_PLATFORM
+/* ORB PATCH: hidden material is optional. A frame currently consuming it
+ * pins the whole display; unregister joins draw workers before freeing. */
+static material_t * oldest_material(void)
+{
+    material_t *oldest = NULL;
+    for(unsigned i = 0; i < MATERIAL_SLOTS; i++) {
+        material_t *m = s_materials[i];
+        if(!m || lv_obj_get_display(m->object)->rendering_in_progress || lv_obj_is_visible(m->object)) continue;
+        if(!oldest || m->used < oldest->used) oldest = m;
+    }
+    return oldest;
+}
+
+static uint64_t material_oldest(void *context)
+{
+    LV_UNUSED(context);
+    material_t *m = oldest_material();
+    return m ? m->used : UINT64_MAX;
+}
+
+static bool material_evict(void *context)
+{
+    LV_UNUSED(context);
+    material_t *m = oldest_material();
+    if(!m) return false;
+    lv_obj_material_unregister(m->object);
+    return true;
+}
+#endif
 
 static void drain(lv_layer_t * layer)
 {
@@ -381,7 +415,18 @@ bool lv_obj_material_register(lv_obj_t * object, int32_t width, int32_t height, 
     /* Registration runs on the UI owner before dispatch. Visible controls pin
      * their material; shared pressure evicts idle sources/masks before falling
      * back to the ordinary exact blur renderer. */
+    orb_memory_cache_register(ORB_MEMORY_GLASS, material_oldest, material_evict, NULL);
     if(!orb_memory_cache_admit(ORB_MEMORY_GLASS, total + registry_bytes)) return false;
+    /* Eviction can retire the final material and its shared revision table.
+     * Charge that table again before publishing a new material. */
+    if(!s_revisions && !new_registry) {
+        registry_bytes = sizeof(revision_t) * REVISION_SLOTS;
+        if(!orb_memory_cache_admit(ORB_MEMORY_GLASS, registry_bytes)) {
+            orb_memory_release(ORB_MEMORY_GLASS, total);
+            return false;
+        }
+        new_registry = true;
+    }
 #endif
     if(new_registry) {
         s_revisions = allocate(registry_bytes);
@@ -405,6 +450,9 @@ bool lv_obj_material_register(lv_obj_t * object, int32_t width, int32_t height, 
     s_stats.bytes += registry_bytes;
     lv_memzero(m, sizeof(*m));
     m->object = object;
+#ifdef ESP_PLATFORM
+    m->used = orb_memory_cache_touch();
+#endif
     m->release = release;
     m->charge = total;
     m->raw_capacity = raw;
@@ -419,6 +467,21 @@ bool lv_obj_material_register(lv_obj_t * object, int32_t width, int32_t height, 
     s_stats.entries++;
     s_stats.peak_bytes = LV_MAX(s_stats.peak_bytes, s_stats.bytes);
     return true;
+}
+
+size_t lv_obj_material_reclaim_bytes(lv_obj_t * root)
+{
+    size_t bytes = 0;
+    unsigned owned = 0;
+    for(unsigned i = 0; i < MATERIAL_SLOTS; i++) {
+        material_t * m = s_materials[i];
+        if(!m) continue;
+        lv_obj_t * p = m->object;
+        while(p && p != root) p = lv_obj_get_parent(p);
+        if(p) { bytes += m->charge; owned++; }
+    }
+    if(owned && owned == s_stats.entries && s_revisions) bytes += sizeof(revision_t) * REVISION_SLOTS;
+    return bytes;
 }
 
 void lv_obj_material_unregister(lv_obj_t * object)
@@ -493,6 +556,9 @@ void lv_obj_material_restore(lv_layer_t * layer, lv_obj_t * object)
 {
     material_t * m = find(object);
     if(!m) return;
+#ifdef ESP_PLATFORM
+    m->used = orb_memory_cache_touch();
+#endif
     m->restored = m->skip_blur = m->capturing = m->filter_pending = false;
     if(backdrop_moving(object)) {
         /* HIG §2/§6: the live backdrop stays exact while scrolling. Retention
@@ -641,6 +707,7 @@ bool lv_obj_material_register(lv_obj_t * object, int32_t width, int32_t height, 
     LV_UNUSED(object); LV_UNUSED(width); LV_UNUSED(height); LV_UNUSED(padding);
     LV_UNUSED(allocate); LV_UNUSED(release); return false;
 }
+size_t lv_obj_material_reclaim_bytes(lv_obj_t * root) { LV_UNUSED(root); return 0; }
 void lv_obj_material_unregister(lv_obj_t * object) { LV_UNUSED(object); }
 void lv_obj_material_capture_base(lv_layer_t * layer, lv_obj_t * object) { LV_UNUSED(layer); LV_UNUSED(object); }
 void lv_obj_material_set_enabled(bool enabled) { LV_UNUSED(enabled); }

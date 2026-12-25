@@ -33,7 +33,7 @@ static uint64_t now_us(void)
 #endif
 }
 
-static lv_obj_t *plain(lv_obj_t *parent)
+lv_obj_t *game_plain(lv_obj_t *parent)
 {
     lv_obj_t *o = lv_obj_create(parent);
     lv_obj_remove_style_all(o);
@@ -41,7 +41,7 @@ static lv_obj_t *plain(lv_obj_t *parent)
     return o;
 }
 
-static lv_obj_t *text(lv_obj_t *parent, const char *value, int x, int y,
+lv_obj_t *game_text(lv_obj_t *parent, const char *value, int x, int y,
                       int width, orb_text_style_t style)
 {
     lv_obj_t *o = lv_label_create(parent);
@@ -266,7 +266,7 @@ static void draw(lv_event_t *e)
     }
 }
 
-static void clicked(lv_event_t *e)
+void game_clicked(lv_event_t *e)
 {
     orb_game_view_t *v = lv_event_get_user_data(e);
     if (!v->callback) return;
@@ -383,36 +383,6 @@ static void field_contact(lv_event_t *e)
     }
 }
 
-static lv_obj_t *action_button(orb_game_view_t *v, const char *value, int action, bool primary)
-{
-    lv_obj_t *obj = primary ? orb_kit_button_primary_create(v->root, value, game_accent(v->kind)) :
-        orb_kit_button_secondary_create(v->root, value);
-    lv_obj_set_user_data(obj, (void *)(intptr_t)action);
-    lv_obj_add_event_cb(obj, clicked, LV_EVENT_CLICKED, v);
-    return obj;
-}
-
-/* The kit caches immutable ink at creation; its children are private, so read
- * the caption through the kit. Replace an action only at an idle scene boundary;
- * never rebuild ink while its material opacity is zero. Sizes stay factory-owned. */
-void game_action_content(orb_game_view_t *v, lv_obj_t **slot,
-                           const char *caption, int action, bool primary)
-{
-    if (strcmp(orb_kit_button_get_text(*slot), caption)) {
-        lv_obj_delete(*slot);
-        *slot = action_button(v, caption, action, primary);
-        orb_glass_set_amount(*slot, 0);
-        lv_obj_set_hidden(*slot, true);
-    }
-    lv_obj_set_user_data(*slot, (void *)(intptr_t)action);
-}
-
-static void controls_changed(lv_event_t *e)
-{
-    orb_game_view_t *v = lv_event_get_user_data(e);
-    if (v->callback) v->callback(ORB_GAME_CONTROLS, 0, 0, v->context);
-}
-
 static void enter_play(orb_game_view_t *v)
 {
     /* A retracting reading surface must not leave ink or hit targets over
@@ -469,7 +439,7 @@ orb_game_view_t *orb_game_view_create(lv_obj_t *parent, orb_game_kind_t kind,
     if (!v) return NULL;
     prepare_content_caches(v, kind);
     v->kind = kind; v->callback = callback; v->context = context; v->first = true;
-    v->root = plain(parent);
+    v->root = game_plain(parent);
     lv_obj_set_size(v->root, 466, 466);
     lv_obj_set_style_bg_color(v->root, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(v->root, LV_OPA_COVER, 0);
@@ -484,96 +454,34 @@ orb_game_view_t *orb_game_view_create(lv_obj_t *parent, orb_game_kind_t kind,
         lv_obj_add_event_cb(v->root, field_contact, LV_EVENT_PRESS_LOST, v);
         lv_obj_add_event_cb(v->root, field_contact, LV_EVENT_SHORT_CLICKED, v);
     }
-    v->canvas = plain(v->root);
+    v->canvas = game_plain(v->root);
     lv_obj_set_size(v->canvas, 466, 466);
     lv_obj_set_clickable(v->canvas, false);
     lv_obj_add_event_cb(v->canvas, draw, LV_EVENT_DRAW_MAIN, v);
 
-    /* HIG §§1/2/7: artwork and text are content. Only factory controls
-     * carry glass; all sizes, press cancellation and focus come from the kit. */
-    v->art = orb_kit_disc_create(v->root, ORB_KIT_DISC_ART, ORB_KIT_ACCENT_FILL, ORB_GRAY6, NULL);
-    lv_obj_set_clickable(v->art, false);
-    game_place(v->art, 233, ART_Y);
-    lv_obj_move_to_index(v->art, 0);
-    v->title = orb_kit_rim_title_create(v->root, orb_game_name(kind), game_accent(kind));
-    v->detail = text(v->root, "", 233, 274, 346, ORB_TEXT_FOOTNOTE1);
-    v->best = text(v->root, v->best_text, 233, 247, 326, ORB_TEXT_CAPTION2);
-    v->hud_title = text(v->root, "", 233, 120, 280, ORB_TEXT_FOOTNOTE2);
-    v->close = orb_kit_disc_create(v->root, ORB_KIT_DISC_KIND_MINI,
-        ORB_KIT_NEUTRAL_GLASS, ORB_KIT_GREY, ORB_ICON_X);
-    game_place(v->close, 101, 101);
-    lv_obj_set_user_data(v->close, (void *)(intptr_t)ORB_GAME_CLOSE);
-    lv_obj_add_event_cb(v->close, clicked, LV_EVENT_CLICKED, v);
-    /* Reserve the longest semantic label at creation: content changes reuse
-     * the factory's prepared geometry instead of resizing glass during play. */
-    v->primary = action_button(v, "Resume", ORB_GAME_START, true);
-    v->finish = action_button(v, "End round", ORB_GAME_FINISH, false);
-    v->done = action_button(v, "Exit", ORB_GAME_CLOSE, false);
-    v->replay = action_button(v, "Play again", ORB_GAME_RESTART, true);
-    if (game_tilt(kind)) {
-        if (kind == ORB_GAME_MARBLE) {
-            /* Keepsakes use the existing star until the next glyph release
-             * supplies a flower. The Garden stays reachable before/after a
-             * round without a fourth glass action on Pause (HIG §§2/7). */
-            v->garden = orb_kit_disc_create(v->root, ORB_KIT_DISC_KIND_MINI,
-                ORB_KIT_NEUTRAL_GLASS, ORB_KIT_GREY, ORB_ICON_STAR);
-            game_place(v->garden, 365, 101);
-            lv_obj_set_user_data(v->garden, (void *)(intptr_t)ORB_GAME_GARDEN);
-            lv_obj_add_event_cb(v->garden, clicked, LV_EVENT_CLICKED, v);
-        }
-        v->settings_list = plain(v->root);
-        lv_obj_set_size(v->settings_list, 466, ORB_KIT_ROW_H);
-        lv_obj_set_y(v->settings_list, 184);
-        lv_obj_set_clickable(v->settings_list, false);
-        /* Review #32: the input option names itself with a hand in the
-         * game's own accent, never Play's green transport glyph. */
-        v->settings = plain(v->settings_list);
-        lv_obj_set_style_radius(v->settings, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(v->settings, ORB_GRAY6, 0);
-        lv_obj_set_style_bg_opa(v->settings, LV_OPA_COVER, 0);
-        lv_obj_set_clickable(v->settings, true);
-        orb_kit_press_apply(v->settings);
-        v->settings_icon = orb_kit_disc_create(v->settings, ORB_KIT_DISC_KIND_ROW,
-            ORB_KIT_ACCENT_FILL, game_accent(kind), ORB_ICON_HAND_TAP);
-        lv_obj_set_clickable(v->settings_icon, false);
-        v->settings_label = text(v->settings, "Touch controls", 0, 0, 240, ORB_TEXT_FOOTNOTE2);
-        lv_obj_set_style_text_align(v->settings_label, LV_TEXT_ALIGN_LEFT, 0);
-        v->controls_track = orb_kit_switch_create(v->settings, false, game_accent(kind));
-        lv_obj_add_event_cb(v->settings, controls_changed, LV_EVENT_CLICKED, v);
-        lv_obj_add_event_cb(v->controls_track, controls_changed, LV_EVENT_VALUE_CHANGED, v);
+    v->title = orb_kit_rim_title_create(v->root, "", game_accent(kind));
+    v->hud_title = game_text(v->root, "", 233, 120, 280, ORB_TEXT_FOOTNOTE2);
+    if (kind == ORB_GAME_ORBIT || kind == ORB_GAME_POP || kind == ORB_GAME_SNAKE) {
+        v->score_hit = orb_kit_disc_create(v->root, ORB_KIT_DISC_STANDARD,
+            ORB_KIT_NEUTRAL_GLASS, ORB_KIT_GREY, NULL);
+        lv_obj_set_user_data(v->score_hit, (void *)(intptr_t)ORB_GAME_PAUSE);
+        lv_obj_add_event_cb(v->score_hit, game_clicked, LV_EVENT_CLICKED, v);
+        v->score_clip = game_plain(v->score_hit);
+        lv_obj_set_size(v->score_clip, 80, 42);
+        lv_obj_set_y(v->score_clip, 19);
+        lv_obj_set_clickable(v->score_clip, false);
+        v->old_score = game_text(v->score_clip, v->old_score_text, 40, 21, 80, ORB_TEXT_FOOTNOTE2);
+        v->score = game_text(v->score_clip, v->score_text, 40, 21, 80, ORB_TEXT_FOOTNOTE2);
+        game_hud_create(v);
     }
-    v->score_hit = orb_kit_disc_create(v->root, ORB_KIT_DISC_STANDARD,
-        ORB_KIT_NEUTRAL_GLASS, ORB_KIT_GREY, NULL);
-    lv_obj_set_user_data(v->score_hit, (void *)(intptr_t)ORB_GAME_PAUSE);
-    lv_obj_add_event_cb(v->score_hit, clicked, LV_EVENT_CLICKED, v);
-    v->score_clip = plain(v->score_hit);
-    lv_obj_set_size(v->score_clip, 80, 42);
-    lv_obj_set_y(v->score_clip, 19);
-    lv_obj_set_clickable(v->score_clip, false);
-    v->old_score = text(v->score_clip, v->old_score_text, 40, 21, 80, ORB_TEXT_FOOTNOTE2);
-    v->score = text(v->score_clip, v->score_text, 40, 21, 80, ORB_TEXT_FOOTNOTE2);
-    game_hud_create(v);
-    v->big_score = text(v->root, v->big_score_text, 233, 171, 326, ORB_TEXT_TITLE1);
-    lv_obj_set_style_text_color(v->big_score, ORB_LABEL, 0);
-    v->bonus = text(v->root, v->bonus_text, 233, 233, 120, ORB_TEXT_FOOTNOTE2);
-    lv_obj_set_style_text_color(v->bonus, game_accent(kind), 0);
-    for (unsigned i = 0; i < 4; ++i) {
-        static const char *const glyphs[] = {ORB_ICON_ARROW_LEFT, ORB_ICON_ARROW_RIGHT,
-            ORB_ICON_ARROW_UP, ORB_ICON_ARROW_DOWN};
-        v->arrows[i] = orb_kit_glyph_button_create(v->root, glyphs[i], false, ORB_KIT_GREY);
-        lv_obj_set_user_data(v->arrows[i], (void *)(intptr_t)(ORB_GAME_LEFT + i));
-        lv_obj_add_event_cb(v->arrows[i], clicked, LV_EVENT_CLICKED, v);
-        game_place(v->arrows[i], i == 0 ? 183 : i == 1 ? 283 : 233, i < 2 ? 302 : i == 2 ? 183 : 343);
+    if (kind == ORB_GAME_MARBLE) {
+        v->stage_dots = orb_kit_page_dots_create(v->root, ORB_MARBLE_STAGES);
+        /* Review #34: the kit's r186 dots sat on Marble's outer wall (r182–194).
+         * Translating the whole row puts them on the rim at r214, inside the
+         * 10 px glass margin; three dots stay concentric to within 0.1 px. */
+        lv_obj_align(v->stage_dots, LV_ALIGN_CENTER, 0, 214 - 186);
     }
-    v->stage_dots = orb_kit_page_dots_create(v->root, ORB_MARBLE_STAGES);
-    /* Review #34: the kit's r186 dots sat on Marble's outer wall (r182–194).
-     * Translating the whole row puts them on the rim at r214, inside the
-     * 10 px glass margin; three dots stay concentric to within 0.1 px. */
-    lv_obj_align(v->stage_dots, LV_ALIGN_CENTER, 0, 214 - 186);
-    v->timer_ring = orb_kit_ring_create(v->root, 218, 10, ORB_KIT_HOME);
-    /* Review #33: the thumbnail is a real round's opening pose, the same
-     * still the Play picker shows (HIG §1), never a staged arrangement. */
-    orb_game_preview(&v->preview, kind);
+    if (kind == ORB_GAME_POP) v->timer_ring = orb_kit_ring_create(v->root, 218, 10, ORB_KIT_HOME);
     /* Start scene-specific chrome hidden for safe cold entry and transitions. */
     for (uint32_t i = 0; i < lv_obj_get_child_count(v->root); ++i) {
         lv_obj_t *child = lv_obj_get_child(v->root, (int32_t)i);
@@ -594,8 +502,7 @@ static uint32_t damage_area(orb_game_view_t *v, lv_area_t a)
      * glass too. Retain their full backdrops, but keep damage bounded when no
      * visible control depends on the changed sprite pixels. */
     lv_obj_t *chrome[] = {v->close, v->primary, v->replay, v->done,
-        v->finish, v->garden, v->score_hit,
-        v->arrows[0], v->arrows[1], v->arrows[2], v->arrows[3]};
+        v->finish, v->garden, v->score_hit};
     for (unsigned i = 0; i < sizeof(chrome) / sizeof(chrome[0]); ++i) {
         if (!chrome[i]) continue;
         if (lv_obj_is_hidden(chrome[i])) continue;
@@ -1026,6 +933,7 @@ static void marble_update(orb_game_view_t *v, const orb_game_state_t *state,
     bool scene_changed = v->first || scene != v->scene;
     if (scene_changed) {
         lv_obj_invalidate(v->canvas);
+        game_scene_prepare(v, scene);
         v->scene = scene; v->scene_at = now;
         if (scene == SCENE_PLAY) enter_play(v);
         v->repaint_chrome = !v->first;
@@ -1131,6 +1039,7 @@ static void beads_update(orb_game_view_t *v, const orb_game_state_t *state,
     v->controls = state->controls;
     if (scene_changed || prefs || controls_changed) {
         lv_obj_invalidate(v->canvas);
+        game_scene_prepare(v, scene);
         v->scene = scene; v->scene_at = now;
         if (scene == SCENE_PLAY) enter_play(v);
         v->repaint_chrome = !v->first;
@@ -1211,6 +1120,7 @@ void orb_game_view_update(orb_game_view_t *v, const orb_game_state_t *state,
          * fixed-step play continues to invalidate old/new sprite bounds. */
         lv_obj_invalidate(v->canvas);
         v->repaint_chrome = !v->first;
+        game_scene_prepare(v, scene);
         v->scene = scene; v->scene_at = now;
         if (scene == SCENE_PLAY) enter_play(v);
     }

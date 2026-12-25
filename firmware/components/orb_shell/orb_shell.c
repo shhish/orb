@@ -93,7 +93,7 @@ static void button_sheet(orb_shell_t *s, bool paused);
 static bool volume_control_visible(const orb_shell_t *s)
 {
     /* A retained editor behind another modal is not what the owner sees. */
-    return s->view == VIEW_HOME && !s->button_sheet && !alarm_view(s) &&
+    return s->view == VIEW_HOME && !s->button_sheet && !s->alarm_host &&
         !orb_sound_overlay_has_speech(&s->sound_overlay) && orb_workspace_volume_control_visible(s->workspace);
 }
 
@@ -982,7 +982,7 @@ bool orb_shell_face_snapshot(const orb_shell_t *s, orb_faces_snapshot_t *snapsho
 
 bool orb_shell_notice_allowed(const orb_shell_t *s)
 {
-    return s && s->view == VIEW_HOME && s->workspace && !alarm_view(s) &&
+    return s && s->view == VIEW_HOME && s->workspace && !s->alarm_host &&
         !s->button_sheet && !s->app_overlay && !orb_apps_active() && !s->talk_held && !orb_sound_overlay_has_speech(&s->sound_overlay);
 }
 
@@ -997,7 +997,7 @@ void orb_shell_environment(orb_shell_t *s, float x, float y, float z, bool alway
 
 bool orb_shell_time_alert_active(const orb_shell_t *s)
 {
-    return s && alarm_view(s);
+    return s && s->alarm_host;
 }
 
 void orb_shell_display_active(orb_shell_t *s, bool active)
@@ -1008,7 +1008,7 @@ void orb_shell_display_active(orb_shell_t *s, bool active)
         orb_sound_overlay_set_motion_active(&s->sound_overlay, active && !s->system_always_on);
         if (!active) system_nav_stop(s);
     }
-    if (s && s->workspace) orb_workspace_display_active(s->workspace, active && !alarm_view(s));
+    if (s && s->workspace) orb_workspace_display_active(s->workspace, active && !s->alarm_host);
 }
 
 static void close_time_presentation(orb_shell_t *s)
@@ -1037,7 +1037,7 @@ void orb_shell_poll(orb_shell_t *s)
     bool needs_attention = alarm.alarm_ringing || alarm.reminder_due ||
                            alarm.timer_state == ORB_TIME_FINISHED;
     if (needs_attention) {
-        if (!alarm_view(s) && !s->alarm_presentation_dismissed) {
+        if ((!s->alarm_host || orb_app_host_admission_failed(s->alarm_host)) && !s->alarm_presentation_dismissed) {
             orb_shell_calm_alert(s->calm, true);
             close_button_sheet(s);
             if (s->speech_stop) s->speech_stop(s->speech_stop_ctx);
@@ -1120,7 +1120,7 @@ void orb_shell_poll(orb_shell_t *s)
     orb_shell_calm_poll(s->calm);
     /* The alert owns its own opaque surface above privacy. Keep the retained
      * task covered while making alert actions and BOOT Listening visible. */
-    if (alarm_view(s)) lv_obj_move_foreground(orb_screen_root(alarm_view(s)));
+    orb_app_host_foreground(s->alarm_host);
     orb_power_snapshot_t power = orb_shell_power_snapshot(s);
     if (s->button_sheet) {
         /* Retain Resume through lock, but never raise app controls over the
@@ -1182,7 +1182,7 @@ static bool resume_workspace(orb_shell_t *s)
 
 void orb_shell_navigate(orb_shell_t *s, orb_shell_surface_t surface)
 {
-    if (!s || alarm_view(s)) return;
+    if (!s || s->alarm_host) return;
     if (surface == ORB_SHELL_UPDATES && s->snapshot.ota != ORB_SHELL_OTA_IDLE) {
         s->ota_background = false;
         render(s);
@@ -1193,7 +1193,7 @@ void orb_shell_navigate(orb_shell_t *s, orb_shell_surface_t surface)
 
 orb_shell_surface_t orb_shell_surface(const orb_shell_t *s)
 {
-    if (s && alarm_view(s)) return ORB_SHELL_TIME;
+    if (s && s->alarm_host) return ORB_SHELL_TIME;
     if (s && (s->view == VIEW_UPDATES || s->view == VIEW_DOWNLOAD ||
               s->view == VIEW_VERIFY || s->view == VIEW_READY || s->view == VIEW_FAILED)) return ORB_SHELL_UPDATES;
     return s && s->workspace ? orb_workspace_surface(s->workspace) : ORB_SHELL_FACE;
@@ -1209,12 +1209,13 @@ void orb_shell_open_metrics(const orb_shell_t *s, orb_shell_open_metrics_t *out)
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (s && s->workspace) orb_workspace_open_metrics(s->workspace, out);
+    out->admission_pending = s && ((s->view == VIEW_HOME && s->system_display_active && (!orb_shell_power_snapshot(s).revision || !orb_shell_power_snapshot(s).redact) && out->admission_pending) || (s->alarm_host && !alarm_view(s)));
 }
 
 void orb_shell_back(orb_shell_t *s)
 {
     if (s && orb_shell_calm_dismiss_notice(s->calm)) return;
-    if (s && alarm_view(s)) {
+    if (s && s->alarm_host) {
         /* Back dismisses only this presentation. Time's service retains its
          * ringing latch until the owner chooses Stop or Snooze in Time. */
         s->alarm_presentation_dismissed = true;
@@ -1361,7 +1362,7 @@ bool orb_shell_twist(orb_shell_t *s, int detents)
         orb_sound_overlay_has_speech(&s->sound_overlay)) return false;
     /* Main 2.0: a twist belongs to visible content. The volume HUD is output
      * only, and a game or ringing alarm never acquires a hidden volume owner. */
-    if (alarm_view(s) || (orb_apps_active() && !s->app_overlay &&
+    if (s->alarm_host || (orb_apps_active() && !s->app_overlay &&
         orb_shell_surface(s) != ORB_SHELL_TIME)) return false;
     if (s->view != VIEW_HOME) {
         if (!system_reader(s) || !lv_obj_is_visible(system_reader(s))) return false;
@@ -1416,8 +1417,8 @@ void orb_shell_button(orb_shell_t *s, const orb_button_event_t *event)
         }
         else if (event->gesture == ORB_BUTTON_HOLD && !s->talk_held) {
             bool sheet_owned_pause = s->button_sheet && s->sheet.pauses_runtime && !s->sheet.runtime_was_paused;
-            s->talk_from_alert = alarm_view(s) != NULL;
-            if (alarm_view(s)) {
+            s->talk_from_alert = s->alarm_host != NULL;
+            if (s->alarm_host) {
                 /* BOOT hold deliberately enters voice. Dismiss only the alert
                  * presentation, retaining its service latch and the task lock.
                  * Carry its pause ownership into the ordinary voice overlay. */

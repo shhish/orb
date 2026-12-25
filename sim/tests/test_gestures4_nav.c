@@ -385,6 +385,7 @@ static void face_capture_freshness(void)
         advance(1200); boot(); place(ORB_SHELL_APPS);
         hold_drag(12, 233, 160, 0);
         sim_display_rgb(fresh ? s_expected : s_actual);
+        save(fresh ? "face-preview-fresh" : "face-preview-live");
         release(); advance(1400); place(ORB_SHELL_FACE);
     }
     CHECK(!memcmp(s_expected, s_actual, sizeof(s_expected)));
@@ -482,6 +483,7 @@ int main(int argc, char **argv)
             layer_back_axes(); nested_back(); face_capture_freshness(); repeated_layers();
             retired_compass_hold(); continue;
         }
+        if (argc > 2 && !strcmp(argv[2], "early")) { early_home_taps(); continue; }
         face_swipes(); home_fresh_entry(); early_home_taps(); routes(); direct_layer_replacement(); no_actions();
         layer_back_axes(); nested_back(); face_capture_freshness();
         remaining_surfaces();

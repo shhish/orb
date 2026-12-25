@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_app_settings_sources.h"
 #include "orb_fonts.h"
 #include "orb_input.h"
@@ -24,7 +26,9 @@ typedef struct {
     int32_t changed_row;
     uint64_t observed_operation;
     uint32_t wait_started;
-    lv_obj_t *heading, *list, *rows[ORB_SETTINGS_SOURCE_COUNT];
+    lv_obj_t *heading, *list, *rows[ORB_SETTINGS_SOURCE_COUNT], *recent, *status;
+    int32_t status_top;
+    bool subtitles[ORB_SETTINGS_SOURCE_COUNT];
 } sources_state_t;
 
 /* Retain developer/harness action metadata; typed intent keys are separate. */
@@ -132,15 +136,21 @@ static lv_obj_t *preference_row(orb_screen_instance_t *instance, const char *tit
     const char *detail, const char *glyph, unsigned action)
 {
     sources_state_t *state = orb_screen_state(instance);
-    lv_obj_t *row = orb_kit_row_create(state->list, &(orb_kit_row_config_t){
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    if (!orb_screen_kit_row(plan, state->list, &state->recent, &(orb_kit_row_config_t){
         .title = title, .subtitle = detail,
         .glyph = glyph && glyph[0] ? glyph : ORB_ICON_INFO, .accent = ORB_KIT_GREY,
-    });
-    lv_obj_set_user_data(row, (void *)(uintptr_t)action);
-    lv_obj_set_event_bubble(row, true);
-    if (action) lv_obj_add_event_cb(row, clicked, LV_EVENT_CLICKED, instance);
-    else lv_obj_set_clickable(row, false);
-    orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+    })) return NULL;
+    lv_obj_t *row = state->recent;
+    int bind = orb_build_plan_chunk(plan);
+    if (bind < 0) return NULL;
+    if (bind) {
+        lv_obj_set_user_data(row, (void *)(uintptr_t)action);
+        lv_obj_set_event_bubble(row, true);
+        if (action) lv_obj_add_event_cb(row, clicked, LV_EVENT_CLICKED, instance);
+        else lv_obj_set_clickable(row, false);
+        orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+    }
     return row;
 }
 
@@ -150,7 +160,7 @@ static const char *feedback(const sources_state_t *state)
         state->model.error[0] ? ORB_ICON_WARNING " Not saved" : NULL;
 }
 
-static void source_rows(orb_screen_instance_t *instance)
+static void source_row(orb_screen_instance_t *instance, unsigned i)
 {
     sources_state_t *state = orb_screen_state(instance);
     static const char *s_names[] = {"Claude", "Codex", "Dot"};
@@ -160,18 +170,20 @@ static void source_rows(orb_screen_instance_t *instance)
     /* Offline before the hub confirmed anything, the defaults are not facts:
      * say Unknown and show no switch, rather than a dimmed "Off" (review #12). */
     bool known = state->model.known || state->model.ready;
-    for (unsigned i = 0; i < ORB_SETTINGS_SOURCE_COUNT; i++) {
-        bool on = state->model.sources[i];
-        char detail[96];
-        /* The switch already says On/Off; the focused row gives save failures
-         * the whole subtitle lane instead of truncating them after that state. */
-        snprintf(detail, sizeof(detail), "%s", status && state->changed_row == (int)i ? status :
-            !known ? "Unknown" : "");
-        lv_obj_t *row = orb_kit_row_create(state->list, &(orb_kit_row_config_t){
-            .title = s_names[i], .subtitle = detail,
-            .glyph = s_glyphs[i], .accent = accents[i], .show_switch = known, .checked = on,
-        });
-        state->rows[i] = row;
+    bool on = state->model.sources[i];
+    char detail[96];
+    /* The switch already says On/Off; the focused row gives save failures
+     * the whole subtitle lane instead of truncating them after that state. */
+    snprintf(detail, sizeof(detail), "%s", status && state->changed_row == (int)i ? status :
+        !known ? "Unknown" : "");
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    if (!orb_screen_kit_row(plan, state->list, &state->rows[i], &(orb_kit_row_config_t){
+        .title = s_names[i], .subtitle = detail,
+        .glyph = s_glyphs[i], .accent = accents[i], .show_switch = known, .checked = on,
+    })) return;
+    ORB_BUILD_PART(plan) {
+        lv_obj_t *row = state->rows[i];
+        state->rows[i] = row; state->subtitles[i] = detail[0] != 0;
         orb_kit_row_set_waiting_since(row, ORB_KIT_ROW_TEXT_SUBTITLE,
             state->model.pending && state->changed_row == (int)i, state->wait_started);
         lv_obj_set_user_data(row, (void *)(uintptr_t)(SOURCE_ROW_BASE + i));
@@ -185,26 +197,43 @@ static void source_rows(orb_screen_instance_t *instance)
     }
 }
 
-static void build(orb_screen_instance_t *instance)
+static void source_rows(orb_screen_instance_t *instance)
+{
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    for (unsigned i = 0; i < ORB_SETTINGS_SOURCE_COUNT; i++) {
+        source_row(instance, i);
+        if (plan && plan->yielded) return;
+    }
+}
+
+static void build_list(orb_screen_instance_t *instance)
 {
     sources_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    lv_obj_clean(root);
-    state->heading = orb_kit_rim_title_create(root, "Sessions", ORB_KIT_SECONDARY);
-    lv_obj_update_layout(root);
-    state->list = orb_kit_list_page(root,
-        &(orb_kit_list_page_config_t){.top = 88, .height = 360, .pad_bottom = 24});
-    lv_obj_set_scroll_elastic(state->list, !orb_ui_reduce_motion());
-    if (ORB_UI_SOFT_EDGES) orb_scroll_edge_follow(state->list, 32, 48);
-    else {
-        orb_scroll_edge_apply(state->list, 0, 24);
-        lv_obj_add_event_cb(state->list, list_edge, LV_EVENT_SCROLL, NULL);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        if (state->list) lv_obj_delete(state->list);
+        if (state->status) lv_obj_delete(state->status);
+        state->list = orb_kit_list_page(root,
+            &(orb_kit_list_page_config_t){.top = 88, .height = 360, .pad_bottom = 24});
+        lv_obj_set_scroll_elastic(state->list, !orb_ui_reduce_motion());
+        if (ORB_UI_SOFT_EDGES) orb_scroll_edge_follow(state->list, 32, 48);
+        else {
+            orb_scroll_edge_apply(state->list, 0, 24);
+            lv_obj_add_event_cb(state->list, list_edge, LV_EVENT_SCROLL, NULL);
+        }
+        lv_obj_set_style_pad_bottom(state->list, 200, 0);
+        state->status = orb_settings_list_page_status(root, state->list,
+            state->model.known ? ORB_KIT_OFFLINE_CAPTION : "Mac offline");
+        state->status_top = lv_obj_get_y(state->list);
+        if (state->model.ready) {
+            lv_obj_set_hidden(state->status, true);
+            lv_obj_set_y(state->list, 88); lv_obj_set_height(state->list, 360);
+        }
+        lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
     }
-    lv_obj_set_style_pad_bottom(state->list, 200, 0);
-    if (!state->model.ready)
-        orb_settings_list_page_status(root, state->list, state->model.known ? ORB_KIT_OFFLINE_CAPTION : "Mac offline");
-    lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
     source_rows(instance);
+    if (plan && plan->yielded) return;
     char value[96];
     const char *status = feedback(state);
     if (status && state->changed_row == ORB_SETTINGS_SOURCE_COUNT) snprintf(value, sizeof(value), "%s", status);
@@ -213,57 +242,76 @@ static void build(orb_screen_instance_t *instance)
     else snprintf(value, sizeof(value), "%u min", (unsigned)state->model.idle_minutes);
     lv_obj_t *recent = preference_row(instance,
         "Recent activity", value, ORB_ICON_CLOCK, RECENT_ROW);
-    orb_kit_row_set_waiting_since(recent, ORB_KIT_ROW_TEXT_SUBTITLE,
-        state->model.pending && state->changed_row == ORB_SETTINGS_SOURCE_COUNT, state->wait_started);
-    orb_kit_row_set_enabled(recent, !state->model.pending && state->model.ready);
-    /* HIG §§1/7: this explanation is ordinary text, not a dead settings row. */
-    lv_obj_update_layout(recent);
-    int32_t footnote_y = lv_obj_get_y(recent) + lv_obj_get_height(recent) + 20;
-    /* The round compositor captures each direct child's descendants; keep
-     * this label in a transparent, noninteractive content group. */
-    lv_obj_t *note = lv_obj_create(state->list);
-    lv_obj_remove_style_all(note);
-    lv_obj_set_scrollable(note, false);
-    lv_obj_set_clickable(note, false);
-    lv_obj_set_event_bubble(note, true);
-    lv_obj_set_width(note, 418);
-    lv_obj_set_pos(note, 24, footnote_y);
-    lv_obj_t *footnote = lv_label_create(note);
-    orb_text_apply(footnote, ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR, 0);
-    lv_label_set_text(footnote, "Includes recently changed sessions");
-    lv_obj_set_style_text_color(footnote, ORB_KIT_SECONDARY, 0);
-    lv_obj_set_style_text_opa(footnote, ORB_KIT_SECONDARY_OPA, 0);
-    lv_obj_set_style_text_align(footnote, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(footnote, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_width(footnote, 314);
-    lv_obj_set_pos(footnote, 52, 0);
-    lv_obj_set_clickable(footnote, false);
-    lv_obj_update_layout(footnote);
-    lv_obj_set_height(note, lv_obj_get_height(footnote));
-    orb_kit_list_page_finish(state->list, 200);
+    if (!recent) return;
+    ORB_BUILD_PART(plan) {
+        orb_kit_row_set_waiting_since(recent, ORB_KIT_ROW_TEXT_SUBTITLE,
+            state->model.pending && state->changed_row == ORB_SETTINGS_SOURCE_COUNT, state->wait_started);
+        orb_kit_row_set_enabled(recent, !state->model.pending && state->model.ready);
+        /* HIG §§1/7: this explanation is ordinary text, not a dead settings row. */
+        lv_obj_update_layout(recent);
+        int32_t footnote_y = lv_obj_get_y(recent) + lv_obj_get_height(recent) + 20;
+        /* The round compositor captures each direct child's descendants; keep
+         * this label in a transparent, noninteractive content group. */
+        lv_obj_t *note = lv_obj_create(state->list);
+        lv_obj_remove_style_all(note);
+        lv_obj_set_scrollable(note, false);
+        lv_obj_set_clickable(note, false);
+        lv_obj_set_event_bubble(note, true);
+        lv_obj_set_width(note, 418);
+        lv_obj_set_pos(note, 24, footnote_y);
+        lv_obj_t *footnote = lv_label_create(note);
+        orb_text_apply(footnote, ORB_TEXT_FOOTNOTE2, ORB_TEXT_REGULAR, 0);
+        lv_label_set_text(footnote, "Includes recently changed sessions");
+        lv_obj_set_style_text_color(footnote, ORB_KIT_SECONDARY, 0);
+        lv_obj_set_style_text_opa(footnote, ORB_KIT_SECONDARY_OPA, 0);
+        lv_obj_set_style_text_align(footnote, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(footnote, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_width(footnote, 314);
+        lv_obj_set_pos(footnote, 52, 0);
+        lv_obj_set_clickable(footnote, false);
+        lv_obj_update_layout(footnote);
+        lv_obj_set_height(note, lv_obj_get_height(footnote));
+    }
+    if (!orb_screen_kit_finish(plan, state->list, state->heading, 200)) return;
     if (state->model.error[0] && state->changed_row >= 0 && state->changed_row < ORB_SETTINGS_SOURCE_COUNT)
         orb_settings_list_page_focus(state->list, state->rows[state->changed_row]);
     lv_obj_move_foreground(state->heading);
     orb_screen_page_bind(instance, state->list, state->heading);
 }
 
+static void build(orb_screen_instance_t *instance)
+{
+    sources_state_t *state = orb_screen_state(instance);
+    lv_obj_t *root = orb_screen_root(instance);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        lv_obj_clean(root);
+        state->list = state->status = NULL;
+        state->heading = orb_kit_rim_title_create_lazy(root, "Sessions", ORB_KIT_SECONDARY);
+        lv_obj_update_layout(root);
+    }
+    build_list(instance);
+}
+
 static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *args)
 {
     (void)args;
     sources_state_t *state = orb_screen_state(instance);
-    state->changed_row = -1;
-    lv_obj_set_clickable(orb_screen_root(instance), false);
-    lv_obj_set_event_bubble(orb_screen_root(instance), true);
-    /* The initial public projection must precede row preparation. An empty
-     * placeholder rebuild can otherwise leave stale fitting/scroll events. */
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context,
-        ORB_SETTINGS_SOURCES_SCREEN_ID, &projection) && projection.model &&
-        projection.model->data && projection.model->size == sizeof(state->model))
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
-    if (state->model.pending) state->wait_started = lv_tick_get();
-    (void)reconcile_operation(state);
+    if (orb_screen_build_first(instance)) {
+        state->changed_row = -1;
+        lv_obj_set_clickable(orb_screen_root(instance), false);
+        lv_obj_set_event_bubble(orb_screen_root(instance), true);
+        /* The initial public projection must precede row preparation. An empty
+         * placeholder rebuild can otherwise leave stale fitting/scroll events. */
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context,
+            ORB_SETTINGS_SOURCES_SCREEN_ID, &projection) && projection.model &&
+            projection.model->data && projection.model->size == sizeof(state->model))
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+        if (state->model.pending) state->wait_started = lv_tick_get();
+        (void)reconcile_operation(state);
+    }
     build(instance);
     return state->heading && state->list;
 }
@@ -281,17 +329,53 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
     orb_settings_sources_model_t model = {0};
     if (update->model && update->model->data && update->model->size == sizeof(model))
         memcpy(&model, update->model->data, sizeof(model));
-    bool rebuild = !same_content(&state->model, &model);
+    bool changed = !same_content(&state->model, &model);
+    bool layout = (state->model.known || state->model.ready) != (model.known || model.ready) ||
+        state->model.pending != model.pending || strcmp(state->model.error, model.error) ||
+        strcmp(state->model.notice, model.notice) || model.hub_pref_operation > state->observed_operation;
+    if (layout && !orb_screen_structure_ready(instance)) return;
     if (model.pending && !state->model.pending) state->wait_started = lv_tick_get();
     state->model = model;
-    rebuild |= reconcile_operation(state);
-    if (!rebuild) return;
-    int32_t scroll = lv_obj_get_scroll_y(state->list);
-    build(instance);
-    if (scroll && !state->model.error[0]) {
-        lv_obj_scroll_to_y(state->list, scroll, LV_ANIM_OFF);
-        orb_round_list_update(state->list);
+    changed |= reconcile_operation(state);
+    if (!changed) return;
+    if (layout) {
+        int top = lv_obj_get_scroll_y(state->list);
+        build_list(instance); /* Optional status/switch lanes changed; retain the page and title. */
+        if (top && !model.error[0]) lv_obj_scroll_to_y(state->list, top, LV_ANIM_OFF);
+        return;
     }
+    const char *status = feedback(state);
+    for (unsigned i = 0; i < ORB_SETTINGS_SOURCE_COUNT; i++) {
+        const char *detail = status && state->changed_row == (int)i ? status : !model.known && !model.ready ? "Unknown" : "";
+        if (state->subtitles[i] != (detail[0] != 0)) {
+            /* A subtitle lane appeared/disappeared: replace only this row. */
+            int index = lv_obj_get_index(state->rows[i]), y = lv_obj_get_y(state->rows[i]);
+            lv_obj_delete(state->rows[i]); source_row(instance, i);
+            lv_obj_move_to_index(state->rows[i], index); lv_obj_set_y(state->rows[i], y);
+        }
+        orb_kit_row_set_text(state->rows[i], ORB_KIT_ROW_TEXT_SUBTITLE, detail);
+        lv_obj_t *toggle = orb_kit_row_switch(state->rows[i]);
+        if (toggle) orb_kit_switch_set_checked(toggle, model.sources[i], false);
+        orb_kit_row_set_enabled(state->rows[i], !model.pending && model.ready);
+        orb_kit_row_set_waiting_since(state->rows[i], ORB_KIT_ROW_TEXT_SUBTITLE,
+            model.pending && state->changed_row == (int)i, state->wait_started);
+    }
+    char recent[96];
+    if (status && state->changed_row == ORB_SETTINGS_SOURCE_COUNT) snprintf(recent, sizeof(recent), "%s", status);
+    else if (!model.known && !model.ready) snprintf(recent, sizeof(recent), "Unknown");
+    else if (!model.idle_minutes) snprintf(recent, sizeof(recent), "Off");
+    else snprintf(recent, sizeof(recent), "%u min", (unsigned)model.idle_minutes);
+    orb_kit_row_set_text(state->recent, ORB_KIT_ROW_TEXT_SUBTITLE, recent);
+    orb_kit_row_set_enabled(state->recent, !model.pending && model.ready);
+    orb_kit_row_set_waiting_since(state->recent, ORB_KIT_ROW_TEXT_SUBTITLE,
+        model.pending && state->changed_row == ORB_SETTINGS_SOURCE_COUNT, state->wait_started);
+    const char *offline = model.known ? ORB_KIT_OFFLINE_CAPTION : "Mac offline";
+    if (strcmp(lv_label_get_text(state->status), offline)) lv_label_set_text(state->status, offline);
+    lv_obj_set_hidden(state->status, model.ready);
+    int top = model.ready ? 88 : state->status_top;
+    lv_obj_set_y(state->list, top); lv_obj_set_height(state->list, 448 - top);
+    if (model.error[0] && state->changed_row >= 0 && state->changed_row < ORB_SETTINGS_SOURCE_COUNT)
+        orb_settings_list_page_focus(state->list, state->rows[state->changed_row]);
 }
 
 static void destroy(orb_screen_instance_t *instance)
@@ -328,7 +412,7 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
     /* The current projection can carry an accepted Temperature/source action
      * newer than this saved Sources context. Apply it before choosing feedback. */
     (void)reconcile_operation(state);
-    if (state->changed_row != previous || wait_changed) build(instance);
+    if (state->changed_row != previous || wait_changed) { orb_screen_restore_rebuild(instance, build); return true; }
     if (value.scroll || lv_obj_get_scroll_y(state->list))
         orb_page_restore(state->list, &(orb_page_context_t){.scroll = value.scroll});
     return true;

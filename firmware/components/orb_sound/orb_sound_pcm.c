@@ -4,7 +4,6 @@
 #include <string.h>
 #ifdef ESP_PLATFORM
 #include "orb_assets.h"
-#include "esp_heap_caps.h"
 #else
 #include <stdio.h>
 #endif
@@ -59,7 +58,7 @@ bool orb_sound_pcm_init(void)
 #endif
     if (orb_sound_pcm_bind(data, bytes)) return true;
 #ifdef ESP_PLATFORM
-    heap_caps_free(data);
+    orb_assets_free_sounds(data);
 #else
     free(data);
 #endif

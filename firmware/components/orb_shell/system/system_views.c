@@ -164,3 +164,17 @@ void orb_system_views_poll(orb_system_views_t *views, bool onboarding)
         views->save_state = state; event(views, ORB_SYSTEM_VIEW_CHANGED);
     }
 }
+
+bool orb_system_views_refresh(orb_system_views_t *views, orb_shell_surface_t surface)
+{
+    if (!views) return false;
+    bool onboarding = surface == ORB_SHELL_ONBOARDING;
+    orb_app_host_t *host = onboarding ? views->onboarding : views->updates;
+    orb_onboarding_model_t model = {.save_state = views->save_state,
+        .wait_started = views->onboarding_wait_started};
+    if (!orb_app_host_current(host)) return false;
+    if (!orb_app_host_set_model(host, onboarding ? (const void *)&model : &views->model,
+        onboarding ? sizeof(model) : sizeof(views->model))) return false;
+    orb_app_host_poll(host);
+    return true;
+}

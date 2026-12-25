@@ -142,6 +142,11 @@ static void preview_equal(orb_shell_surface_t destination)
     for (unsigned i = 0; i < 20 && !s_workspace->nav_presenting; i++) advance(20);
     CHECK(s_workspace->nav_presenting && s_workspace->nav_back);
     CHECK(s_workspace->nav_target == destination);
+    /* The early plane is a scaffold; hold the presentation while its live
+     * refresh and any missing-mask patches finish in real opportunities. */
+    orb_nav_compositor_drag(s_workspace->compositor, .62f);
+    for (unsigned slice = 0; slice < 100 && s_workspace->nav_pending; slice++) advance(16);
+    CHECK(!s_workspace->nav_pending);
     const uint16_t *preview = orb_nav_compositor_pixels(s_workspace->compositor, s_workspace->nav_to);
     CHECK(preview);
     memcpy(s_live, preview, sizeof(s_live));
@@ -149,12 +154,24 @@ static void preview_equal(orb_shell_surface_t destination)
      * destination build at the same tick so age labels cannot change. */
     orb_nav_compositor_drag(s_workspace->compositor, .62f);
     lv_obj_invalidate(s_workspace->nav_overlay); lv_refr_now(s_display); capture(s_case);
-    nav_build_live(s_workspace); nav_accept(s_workspace);
+    for (unsigned slice = 0; slice < 16 && !s_workspace->nav_live; slice++) nav_build_live(s_workspace);
+    CHECK(s_workspace->nav_live); nav_accept(s_workspace);
     CHECK(s_workspace->surface == destination);
     lv_draw_buf_t draw; static uint16_t live[466 * 466];
     CHECK(lv_draw_buf_init(&draw, 466, 466, LV_COLOR_FORMAT_RGB565, 932, live, sizeof(live)) == LV_RESULT_OK);
     lv_obj_update_layout(s_workspace->page); lv_obj_raster_prepare(s_workspace->page);
     CHECK(orb_display_capture_snapshot(s_workspace->page, &draw));
+    if (memcmp(s_live, live, sizeof(live))) {
+        unsigned count = 0; int x1 = 466, y1 = 466, x2 = 0, y2 = 0;
+        for (unsigned i = 0; i < 466 * 466; i++) if (s_live[i] != live[i]) {
+            int x = i % 466, y = i / 466;
+            if (x < x1) x1 = x; if (x > x2) x2 = x;
+            if (y < y1) y1 = y; if (y > y2) y2 = y;
+            if (!count) fprintf(stderr, "preview first mismatch %d,%d %04x != %04x\n", x,y,s_live[i],live[i]);
+            count++;
+        }
+        fprintf(stderr, "preview differences=%u bbox=%d,%d,%d,%d\n",count,x1,y1,x2,y2);
+    }
     CHECK(!memcmp(s_live, live, sizeof(live)));
 }
 static void preview_display(void)

@@ -422,6 +422,12 @@ class WeatherProvider:
             self._generation += 1
             self._readings.clear()
 
+    def mark_failed(self, units: Iterable[str] = ("C", "F")):
+        for unit in units:
+            if unit in ("C", "F"):
+                reading = self._readings.setdefault(unit, _Reading())
+                reading.failed = True
+
     def snapshot(self, unit: str) -> dict:
         if unit not in ("C", "F"):
             raise WeatherDataError("invalid weather unit")
@@ -471,7 +477,7 @@ class WeatherProvider:
                         self._session = _session()
                     raw = await _get_json(self._session, FORECAST_URL, params)
                 value = parse_forecast(raw, location, unit, now=self._clock())
-            except (aiohttp.ClientError, OSError, TimeoutError, ValueError, TypeError):
+            except (aiohttp.ClientError, OSError, TimeoutError, ValueError, TypeError, LookupError):
                 if generation != self._generation:
                     return False
                 reading.failed = True

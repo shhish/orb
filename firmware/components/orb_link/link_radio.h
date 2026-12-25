@@ -14,6 +14,7 @@ bool link_radio_wait_prompt(void);
 int64_t link_radio_wait_until(int64_t until, int64_t now);
 void link_radio_wait_end(void);
 void link_radio_reset(void);
+bool link_radio_wait_surface(void (*pump)(int64_t), const bool *ended);
 bool link_radio_hello(cJSON *hello);
 void link_radio_accept(const cJSON *result);
 bool link_radio_changed(void);
@@ -26,3 +27,6 @@ bool link_radio_model_prompt(void);
 void link_radio_rx(size_t bytes);
 void link_radio_tx(size_t bytes);
 void link_radio_connect(void);
+
+void link_radio_tx_text(const char *text, size_t bytes);
+void link_radio_rx_message(const char *text, size_t bytes, bool binary);

@@ -1,5 +1,6 @@
 #include "orb_notifications_host.h"
 #include "orb_app.h"
+#include "orb_build.h"
 #include "orb_input.h"
 #include "orb_page.h"
 #include "orb_screen_lifecycle.h"
@@ -243,6 +244,47 @@ static void empty_and_teardown(void)
     assert(!s_destroy_on_command);
     orb_notification_history_destroy(empty); lv_obj_delete(owner); assert(used() == baseline);
 }
+
+static void staged_age_lifetime(bool received)
+{
+    orb_notification_history_t *original = s_history;
+    s_history = orb_notification_history_create(); assert(s_history);
+    s_model->card_count = 2;
+    s_model->cards[1] = (orb_card_t){.id = "other-notice", .session = "session", .kind = ORB_CARD_MESSAGE,
+        .title = "Another notification", .body = "Keep its list age separate"};
+    orb_notification_history_seed(s_history, s_model);
+    orb_notification_history_fixture_age(s_history, "notice", received, 1000, s_now);
+    orb_notification_history_fixture_age(s_history, "other-notice", true, 1000, s_now);
+    orb_notifications_host_t *host = orb_notifications_host_create(false); assert(host);
+    lv_obj_t *owner = page_create(lv_screen_active()), *list = page_create(owner);
+    orb_notifications_view_config_t projection = config(list);
+    assert(orb_notifications_host_compose(host, &projection, false, accept).viewport);
+    lv_obj_t *detail = page_create(owner);
+    projection = config(detail);
+    bool ready = false;
+    for (unsigned slice = 0; slice < 100 && !ready; slice++) {
+        orb_build_slice_begin();
+        ready = orb_notifications_host_compose(host, &projection, true, accept).viewport != NULL;
+        orb_build_end();
+        if (!ready) {
+            /* The route has changed while the list is still the held source.
+             * A minute tick must not reinterpret its rows as detail labels. */
+            s_now += 60000;
+            assert(!orb_notifications_host_tick(host, s_history, true, s_now));
+            assert(!orb_notifications_host_tick(host, s_history, false, s_now));
+        }
+    }
+    assert(ready);
+    orb_notifications_host_detach(host, list); lv_obj_delete(list);
+    s_now += 60000;
+    assert(orb_notifications_host_tick(host, s_history, true, s_now) == received);
+    assert(!orb_notifications_host_tick(host, s_history, false, s_now));
+    orb_notifications_host_detach(host, detail); lv_obj_delete(detail);
+    s_now += 60000;
+    assert(!orb_notifications_host_tick(host, s_history, true, s_now));
+    orb_notifications_host_destroy(host); lv_obj_delete(owner);
+    orb_notification_history_destroy(s_history); s_history = original; s_model->card_count = 1;
+}
 static void pointer_read(lv_indev_t *input, lv_indev_data_t *data) { (void)input; *data = s_pointer; }
 static void physical(bool synthetic)
 {
@@ -277,6 +319,7 @@ int main(void)
     for (unsigned preview = 0; preview < 2; preview++)
         for (unsigned detail = 0; detail < 2; detail++) host_lifetime(preview, detail);
     fallback(false); fallback(true); empty_and_teardown(); physical(false); physical(true);
+    staged_age_lifetime(true); staged_age_lifetime(false);
     orb_notification_history_destroy(s_history); free(s_model);
     assert(!used());
     puts("app_notifications: lifecycle, borrowed projections, input, fallback and teardown passed");

@@ -15,6 +15,22 @@ bool voice_projection_current(voice_state_t *state)
         !update.model || update.model->size != sizeof(orb_app_voice_model_t)) return false;
     const orb_app_voice_model_t *model = update.model->data;
     if (!model || !model->model || !model->flow) return false;
+    if (orb_screen_build_plan(state->instance)) {
+        if (!state->build_projected) {
+            state->build_projection = *model;
+            state->build_model_revision = model->model->revision;
+            if (model->selection) {
+                state->build_selection = *model->selection;
+                state->build_projection.selection = &state->build_selection;
+            }
+            snprintf(state->build_notice, sizeof(state->build_notice), "%s", model->notice ? model->notice : "");
+            state->build_projection.notice = state->build_notice;
+            state->build_projected = true;
+        }
+        if (state->build_model_revision != model->model->revision) return false;
+        state->build_projection.model = model->model;
+        model = &state->build_projection;
+    }
     state->model = model->model; state->selection = model->selection; state->flow = model->flow;
     state->has_selection = model->selection != NULL; state->selection_external = model->selection_external;
     state->notice = model->notice; state->fixture = model->fixture; state->materialise = model->materialise;
@@ -26,6 +42,7 @@ bool voice_projection_current(voice_state_t *state)
 
 void voice_projection_end(voice_state_t *state)
 {
+    state->build_projection.model = NULL;
     state->model = NULL; state->selection = NULL; state->flow = NULL; state->notice = NULL;
 }
 
@@ -37,6 +54,9 @@ static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *arg
     lv_obj_set_clickable(state->page, false); lv_obj_set_event_bubble(state->page, true);
     if (!voice_projection_current(state)) return false;
     voice_render(state);
+    state->built_phase = state->model->voice.phase;
+    snprintf(state->review_text, sizeof(state->review_text), "%s", state->model->voice.text);
+    state->built_blocked = state->send && lv_obj_has_state(state->send, LV_STATE_DISABLED);
     orb_screen_page_bind(instance, state->list, state->heading);
     voice_projection_end(state);
     return true;
@@ -52,9 +72,10 @@ void orb_app_voice_meter(orb_screen_instance_t *instance)
 
 static void update(orb_screen_instance_t *instance, const orb_screen_update_t *update)
 {
-    /* The shell invokes the retained meter at its original poll boundary.
-     * Stage updates must not fit hidden idle text or advance phase state. */
-    (void)instance; (void)update;
+    (void)update;
+    voice_state_t *state = orb_screen_state(instance);
+    state->refreshable = voice_projection_current(state) && voice_refresh_controls(state);
+    voice_projection_end(state);
 }
 
 static void destroy(orb_screen_instance_t *instance) { voice_projection_end(orb_screen_state(instance)); }
@@ -179,4 +200,9 @@ void voice_hold(lv_event_t *event)
     if (begin && (lv_obj_has_state(control, LV_STATE_DISABLED) || orb_kit_press_is_cancelled(control))) return;
     orb_app_voice_activate(state->instance, begin ? ORB_APP_VOICE_TOUCH_START : ORB_APP_VOICE_TOUCH_RELEASE,
         ORB_INPUT_TOUCH, !orb_input_is_synthetic(lv_indev_active()));
+}
+
+bool orb_app_voice_refreshable(orb_screen_instance_t *instance)
+{
+    return orb_screen_alive(instance) && ((voice_state_t *)orb_screen_state(instance))->refreshable;
 }

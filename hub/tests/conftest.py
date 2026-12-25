@@ -44,6 +44,7 @@ def isolated(short_tmp, monkeypatch):
     monkeypatch.setenv("ORB_HUB_DATA", str(short_tmp / "data"))
     monkeypatch.setenv("ORB_HUB_LOGS", str(short_tmp / "logs"))
     monkeypatch.setenv("ORB_HUB_SECURITY", "/usr/bin/false")
+    monkeypatch.setenv("ORB_SPEECHD", str(short_tmp / "missing-speechd"))
     monkeypatch.delenv("ORB_SIGNING_KEY", raising=False)
     monkeypatch.setattr(units, "read_temperature_unit", lambda: "C")
     # Tests must not inherit the owner's temperature setting or read their preferences plist.

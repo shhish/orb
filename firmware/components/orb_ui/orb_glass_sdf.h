@@ -68,3 +68,19 @@ int orb_sdf_masks(uint8_t *dark, int stride, int mw, int mh,
                   orb_rim_px_t *pixels, int capacity, orb_capsule_t caster,
                   orb_capsule_t cover, int off_y, int sigma, uint8_t shadow_opa,
                   uint8_t edge_opa);
+
+/* Generate padded rows [first, first+rows), returning the cumulative rim count.
+ * The caller owns the zeroed buffers and carries n between slices. */
+int orb_sdf_masks_rows(uint8_t *dark, int stride, int mw, int mh,
+                       orb_rim_px_t *pixels, int capacity, orb_capsule_t caster,
+                       orb_capsule_t cover, int off_y, int sigma, uint8_t shadow_opa,
+                       uint8_t edge_opa, int first, int rows, int n);
+
+/* Exact single-row output; rim receives occupancy for compact layout sizing.
+ * pixels==NULL counts normals without retaining the construction upper bound. */
+int orb_sdf_masks_row(uint8_t *dark, uint8_t *rim, int mw, int mh,
+                     orb_rim_px_t *pixels, int capacity, orb_capsule_t caster,
+                     orb_capsule_t cover, int off_y, int sigma, uint8_t shadow_opa,
+                     uint8_t edge_opa, int y, int n);
+/* Same lighting arithmetic as the dense oracle, one compact rim sample. */
+uint8_t orb_sdf_rim_alpha(const orb_rim_px_t *pixel, float lx, float ly, float amount);

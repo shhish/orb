@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -21,10 +22,14 @@ enum { ESP_PARTITION_MMAP_DATA };
 esp_err_t esp_partition_mmap(const esp_partition_t *part, size_t offset, size_t size,
                             int flags, const void **data, esp_partition_mmap_handle_t *handle);
 void esp_partition_munmap(esp_partition_mmap_handle_t handle);
+bool esp_secure_boot_enabled(void);
+bool esp_flash_encryption_enabled(void);
 esp_err_t esp_secure_boot_verify_signature(uint32_t address, uint32_t length);
 typedef struct { uint8_t bytes[4096]; } ets_secure_boot_signature_t;
 esp_err_t esp_secure_boot_verify_sbv2_signature_block(const ets_secure_boot_signature_t *signature,
                                                      const uint8_t *digest, uint8_t *verified);
+typedef struct { uint8_t key_digests[3][32]; unsigned num_digests; } esp_image_sig_public_key_digests_t;
+esp_err_t esp_secure_boot_get_signature_blocks_for_running_app(bool digest, esp_image_sig_public_key_digests_t *keys);
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2
 #define MALLOC_CAP_INTERNAL 4
@@ -55,7 +60,7 @@ void vTaskSuspend(TaskHandle_t handle);
 unsigned uxTaskGetStackHighWaterMark(TaskHandle_t handle);
 #define portMAX_DELAY UINT32_MAX
 #define pdPASS 1
-typedef struct { int active; } psa_hash_operation_t;
+typedef struct { int active; size_t offset; uint8_t digest[32]; } psa_hash_operation_t;
 #define PSA_HASH_OPERATION_INIT {0}
 #define PSA_ALG_SHA_256 1
 #define PSA_SUCCESS 0

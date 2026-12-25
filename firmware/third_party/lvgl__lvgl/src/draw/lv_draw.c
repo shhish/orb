@@ -1,3 +1,4 @@
+#include "../../include/lvgl/core/lv_refr_profile.h"
 /**
  * @file lv_draw.c
  *
@@ -565,6 +566,7 @@ void * lv_draw_layer_alloc_buf(lv_layer_t * layer)
         return layer->draw_buf->data;
     }
 
+    uint64_t refr_alloc_started = lv_refr_profile_start();
     /*If the buffer of the layer is not allocated yet, allocate it now*/
     int32_t w = lv_area_get_width(&layer->buf_area);
     int32_t h = lv_area_get_height(&layer->buf_area);
@@ -594,6 +596,7 @@ void * lv_draw_layer_alloc_buf(lv_layer_t * layer)
     if(lv_color_format_has_alpha(layer->color_format)) {
         lv_draw_buf_clear(layer->draw_buf, NULL);
     }
+    lv_refr_profile_record(LV_REFR_PROF_LAYER_ALLOC, NULL, refr_alloc_started, layer_size_byte);
 
     LV_PROFILER_DRAW_END;
     return layer->draw_buf->data;

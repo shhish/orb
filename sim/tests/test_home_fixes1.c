@@ -309,6 +309,7 @@ static void shell_context(void)
     home_check(orb_model_upsert_session(&background), "invalidate return cache while Home is behind Control Center");
     orb_button_event_t back = {.button=ORB_BUTTON_BOOT, .gesture=ORB_BUTTON_SHORT, .at_ms=s_home.now};
     orb_shell_button(s_shell, &back); shell_advance(200);
+    for (unsigned wait = 0; wait < 1000 && !sim_display_snapshot_transition_active(); wait += 16) shell_advance(16);
     home_check(sim_display_snapshot_transition_active(), "Home return preview is captured before the live endpoint");
     capture("home-return-preview"); shell_advance(800);
     mode = home_find_text(orb_shell_root(s_shell), "Heat"); list = mode ? lv_obj_get_parent(mode) : NULL;
@@ -341,6 +342,13 @@ static void shell_iris(void)
     shell_advance(100); capture("home-accessory-back");
     shell_advance(1000);
     orb_shell_back(s_shell); shell_advance(24);
+    /* Returning from a room constructs a cold landing. Its old plane stays
+     * put while the same budgeted job used by shell admission prepares it. */
+    unsigned waited = 0;
+    while (!sim_display_snapshot_transition_active() && waited < 1600) {
+        shell_advance(16); waited += 16;
+    }
+    home_check(waited < 1600, "room Back yields and completes landing admission");
     home_check(sim_display_snapshot_transition_active(), "room Back presents reciprocal iris");
     shell_advance(100); capture("home-room-back");
     shell_advance(1000);

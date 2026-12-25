@@ -158,7 +158,16 @@ void lv_draw_sw_fill(lv_draw_task_t * t, lv_draw_fill_dsc_t * dsc, const lv_area
          * It saves calculating the final opa in lv_draw_sw_blend*/
         lv_memset(mask_buf, opa, clipped_w);
         blend_dsc.mask_res = lv_draw_sw_mask_apply(mask_list, mask_buf, blend_area.x1, top_y, clipped_w);
-        if(blend_dsc.mask_res == LV_DRAW_SW_MASK_RES_FULL_COVER) blend_dsc.mask_res = LV_DRAW_SW_MASK_RES_CHANGED;
+        if(blend_dsc.mask_res == LV_DRAW_SW_MASK_RES_FULL_COVER) {
+            if(grad_dir == LV_GRAD_DIR_NONE) {
+                /* ORB PATCH: the unchanged mask contains opa, not necessarily
+                 * 255. Radius spans widen toward the centre, so later rows
+                 * cannot need the mask again after this first full cover. */
+                blend_dsc.mask_buf = NULL;
+                blend_dsc.opa = opa;
+            }
+            else blend_dsc.mask_res = LV_DRAW_SW_MASK_RES_CHANGED;
+        }
 
         bool hor_grad_processed = false;
         if(top_y >= clipped_coords.y1) {

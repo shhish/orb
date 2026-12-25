@@ -122,9 +122,15 @@ class Session:
     # A hook can first see a later turn; canonical first-prompt metadata may
     # improve that fallback, but must never displace a provider's real name.
     title_source: Literal["name", "prompt", "hook", ""] = ""
+    # Consumers can recover the first result after idle. The existing
+    # turn.completed event carries it without emitting a metadata-only change.
+    first_turn_outcome: Literal["done", "error"] | None = field(
+        default=None, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
+        result.pop("first_turn_outcome")
         result["updated_at"] = self.updated_at.isoformat()
         return result
 
@@ -133,6 +139,9 @@ class Session:
 class Decision:
     decision: ApprovalDecision
     message: str | None = None
+    # Why it resolved. Only "user" is somebody's answer; "timeout", "external",
+    # "closed" and the like fall back to deny for callers with no other prompt.
+    reason: str = "external"
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,3 +1,5 @@
+#include "orb_screen_build.h"
+#include "orb_screen_kit.h"
 #include "orb_app_settings_sound.h"
 #include "orb_fonts.h"
 #include "orb_input.h"
@@ -25,7 +27,9 @@ typedef struct {
     uint32_t page, changed, save_state, wait_started;
     int32_t scroll[3], volume, hour, rim_start;
     bool projected, render_requested, arrival;
-    lv_obj_t *heading, *list, *level, *volume_row, *hour_value;
+    unsigned row_index;
+    lv_obj_t *rows[ORB_SOUND_CUE_COUNT + 8];
+    lv_obj_t *heading, *list, *level, *volume_row, *hour_value, *voice_row, *silent_row, *speech_row, *quiet_row;
 } sound_state_t;
 
 enum {
@@ -247,16 +251,23 @@ static lv_obj_t *sound_row(orb_screen_instance_t *instance, const char *title,
     const char *subtitle, const char *value, const char *glyph, unsigned action, bool toggle, bool checked)
 {
     sound_state_t *state = orb_screen_state(instance);
-    lv_obj_t *row = orb_kit_row_create(state->list, &(orb_kit_row_config_t){
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    unsigned slot = state->row_index++;
+    if (!orb_screen_kit_row(plan, state->list, &state->rows[slot], &(orb_kit_row_config_t){
         .title = title, .subtitle = subtitle, .value = value, .glyph = glyph,
         .accent = ORB_KIT_SOUND, .show_switch = toggle, .checked = checked,
-    });
-    lv_obj_set_user_data(row, (void *)(uintptr_t)action);
-    if (action) lv_obj_add_event_cb(row, clicked, toggle ? LV_EVENT_VALUE_CHANGED : LV_EVENT_CLICKED, instance);
-    else lv_obj_set_clickable(row, false);
-    orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
-    orb_kit_row_set_waiting_since(row, ORB_KIT_ROW_TEXT_SUBTITLE,
-        state->model.prefs.saving && subtitle && !strcmp(subtitle, "Saving…"), state->wait_started);
+    })) return NULL;
+    lv_obj_t *row = state->rows[slot];
+    int bind = orb_build_plan_chunk(plan);
+    if (bind < 0) return NULL;
+    if (bind) {
+        lv_obj_set_user_data(row, (void *)(uintptr_t)action);
+        if (action) lv_obj_add_event_cb(row, clicked, toggle ? LV_EVENT_VALUE_CHANGED : LV_EVENT_CLICKED, instance);
+        else lv_obj_set_clickable(row, false);
+        orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+        orb_kit_row_set_waiting_since(row, ORB_KIT_ROW_TEXT_SUBTITLE,
+            state->model.prefs.saving && subtitle && !strcmp(subtitle, "Saving…"), state->wait_started);
+    }
     return row;
 }
 
@@ -264,17 +275,23 @@ static void sound_list(orb_screen_instance_t *instance, const char *title)
 {
     sound_state_t *state = orb_screen_state(instance);
     lv_obj_t *root = orb_screen_root(instance);
-    state->heading = orb_kit_rim_title_create(root, title, ORB_KIT_SECONDARY);
-    state->list = orb_kit_list_page(root,
-        &(orb_kit_list_page_config_t){.top = 84, .height = 344, .pad_bottom = 108});
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        state->heading = orb_kit_rim_title_create_lazy(root, title, ORB_KIT_SECONDARY);
+        state->list = orb_kit_list_page(root,
+            &(orb_kit_list_page_config_t){.top = 84, .height = 344, .pad_bottom = 108});
+    }
 }
 
-static void sound_list_end(sound_state_t *state)
+static void sound_list_end(orb_screen_instance_t *instance)
 {
-    lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
-    orb_scroll_edge_follow(state->list, 32, 48);
-    orb_kit_list_apply(state->list);
-    orb_kit_scroll_arc_attach(state->list);
+    sound_state_t *state = orb_screen_state(instance);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
+        orb_scroll_edge_follow(state->list, 32, 48);
+    }
+    (void)orb_screen_kit_finish(plan, state->list, state->heading, 108);
 }
 
 static void root_content(orb_screen_instance_t *instance)
@@ -284,25 +301,27 @@ static void root_content(orb_screen_instance_t *instance)
     sound_list(instance, "Sound");
     char volume[12]; snprintf(volume, sizeof(volume), "%u%%", prefs->volume);
     state->volume_row = sound_row(instance, "Volume", "", volume, ORB_ICON_SPEAKER_HIGH, OPEN_VOLUME, false, false);
-    orb_kit_row_set_live_value(state->volume_row, volume, "100%");
+    ORB_BUILD_PART(orb_screen_build_plan(instance)) {
+        orb_kit_row_set_live_value(state->volume_row, volume, "100%");
+    }
     /* Polish review #14: the root shows the worker's save state itself, on the
      * same rows that report a failure; Saving is not a Quiet Hours detail. */
     const char *saving = prefs->save_error ? ORB_ICON_WARNING " Not saved" : prefs->saving ? "Saving…" : NULL;
-    sound_row(instance, "Spoken replies", saving ? saving : "", NULL,
+    state->speech_row = sound_row(instance, "Spoken replies", saving ? saving : "", NULL,
         ORB_ICON_WAVEFORM, TOGGLE_SPEECH, true, prefs->spoken_replies);
-    sound_row(instance, "Silent", saving ? saving : "Alarms ring", NULL,
+    state->silent_row = sound_row(instance, "Silent", saving ? saving : "Alarms ring", NULL,
         ORB_ICON_BELL_SLASH, TOGGLE_SILENT, true, state->model.silent);
     if (state->model.speech_voice[0])
-        sound_row(instance, "Voice", state->model.speech_voice, NULL, ORB_ICON_WAVEFORM, 0, false, false);
+        state->voice_row = sound_row(instance, "Voice", state->model.speech_voice, NULL, ORB_ICON_WAVEFORM, 0, false, false);
     sound_row(instance, "System sounds", "Tap to preview", NULL, ORB_ICON_SPEAKER_LOW, OPEN_PALETTE, false, false);
     char quiet[80], starts[32], ends[32];
     orb_time_format_clock(starts, sizeof(starts), prefs->quiet_start, 0);
     orb_time_format_clock(ends, sizeof(ends), prefs->quiet_end, 0);
     snprintf(quiet, sizeof(quiet), "%s · %s–%s", prefs->quiet_enabled ? "On" : "Off", starts, ends);
-    sound_row(instance, "Quiet hours", saving ? saving : quiet, NULL,
+    state->quiet_row = sound_row(instance, "Quiet hours", saving ? saving : quiet, NULL,
         ORB_ICON_MOON, OPEN_QUIET, false, false);
     sound_row(instance, "Always On", "Quiet while idle", NULL, ORB_ICON_CLOCK, OPEN_DISPLAY, false, false);
-    sound_list_end(state);
+    sound_list_end(instance);
 }
 
 static void palette_content(orb_screen_instance_t *instance)
@@ -316,13 +335,15 @@ static void palette_content(orb_screen_instance_t *instance)
     sound_list(instance, "System sounds");
     for (unsigned i = 0; i < ORB_SOUND_CUE_COUNT; i++)
         sound_row(instance, s_names[i], "", NULL, ORB_ICON_SPEAKER_HIGH, PREVIEW_BASE + i, false, false);
-    if (state->model.notice[0]) {
-        label(orb_screen_root(instance), state->model.notice, ORB_TEXT_FOOTNOTE2,
-            false, 70, 330, ORB_KIT_SECONDARY);
-        lv_obj_set_y(state->list, 116);
-        lv_obj_set_height(state->list, 312);
+    ORB_BUILD_PART(orb_screen_build_plan(instance)) {
+        if (state->model.notice[0]) {
+            label(orb_screen_root(instance), state->model.notice, ORB_TEXT_FOOTNOTE2,
+                false, 70, 330, ORB_KIT_SECONDARY);
+            lv_obj_set_y(state->list, 116);
+            lv_obj_set_height(state->list, 312);
+        }
     }
-    sound_list_end(state);
+    sound_list_end(instance);
 }
 
 static void list_edge(lv_event_t *event)
@@ -338,16 +359,21 @@ static void quiet_row(orb_screen_instance_t *instance, unsigned index,
     sound_state_t *state = orb_screen_state(instance);
     static const char *s_glyphs[] = {ORB_ICON_MOON, ORB_ICON_CLOCK, ORB_ICON_ALARM};
     bool toggle = action == TOGGLE_QUIET;
-    lv_obj_t *row = orb_kit_row_create(state->list, &(orb_kit_row_config_t){
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    unsigned slot = state->row_index++;
+    if (!orb_screen_kit_row(plan, state->list, &state->rows[slot], &(orb_kit_row_config_t){
         .title = title, .subtitle = detail, .glyph = s_glyphs[index], .accent = ORB_KIT_GREY,
         .show_switch = toggle, .checked = state->model.prefs.quiet_enabled,
-    });
-    lv_obj_set_user_data(row, (void *)(uintptr_t)action);
-    lv_obj_set_event_bubble(row, true);
-    lv_obj_add_event_cb(row, clicked, toggle ? LV_EVENT_VALUE_CHANGED : LV_EVENT_CLICKED, instance);
-    orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
-    orb_kit_row_set_waiting_since(row, ORB_KIT_ROW_TEXT_SUBTITLE,
-        state->model.prefs.saving && !strcmp(detail, "Saving…"), state->wait_started);
+    })) return;
+    ORB_BUILD_PART(plan) {
+        lv_obj_t *row = state->rows[slot];
+        lv_obj_set_user_data(row, (void *)(uintptr_t)action);
+        lv_obj_set_event_bubble(row, true);
+        lv_obj_add_event_cb(row, clicked, toggle ? LV_EVENT_VALUE_CHANGED : LV_EVENT_CLICKED, instance);
+        orb_kit_row_wrap_title(row, ORB_TEXT_REGULAR);
+        orb_kit_row_set_waiting_since(row, ORB_KIT_ROW_TEXT_SUBTITLE,
+            state->model.prefs.saving && !strcmp(detail, "Saving…"), state->wait_started);
+    }
 }
 
 static void quiet_content(orb_screen_instance_t *instance)
@@ -355,17 +381,20 @@ static void quiet_content(orb_screen_instance_t *instance)
     sound_state_t *state = orb_screen_state(instance);
     const orb_sound_preferences_t *prefs = &state->model.prefs;
     lv_obj_t *root = orb_screen_root(instance);
-    state->heading = orb_kit_rim_title_create(root, "Quiet hours", ORB_KIT_SECONDARY);
-    lv_obj_update_layout(root);
-    state->list = orb_kit_list_page(root,
-        &(orb_kit_list_page_config_t){.top = 88, .height = 360, .pad_bottom = 24});
-    lv_obj_set_scroll_elastic(state->list, !orb_ui_reduce_motion());
-    if (ORB_UI_SOFT_EDGES) orb_scroll_edge_follow(state->list, 32, 48);
-    else {
-        orb_scroll_edge_apply(state->list, 0, 24);
-        lv_obj_add_event_cb(state->list, list_edge, LV_EVENT_SCROLL, NULL);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        state->heading = orb_kit_rim_title_create_lazy(root, "Quiet hours", ORB_KIT_SECONDARY);
+        lv_obj_update_layout(root);
+        state->list = orb_kit_list_page(root,
+            &(orb_kit_list_page_config_t){.top = 88, .height = 360, .pad_bottom = 24});
+        lv_obj_set_scroll_elastic(state->list, !orb_ui_reduce_motion());
+        if (ORB_UI_SOFT_EDGES) orb_scroll_edge_follow(state->list, 32, 48);
+        else {
+            orb_scroll_edge_apply(state->list, 0, 24);
+            lv_obj_add_event_cb(state->list, list_edge, LV_EVENT_SCROLL, NULL);
+        }
+        lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
     }
-    lv_obj_set_style_pad_top(state->list, ORB_KIT_LIST_INSET, 0);
     char value[64], quiet[64];
     const char *feedback = prefs->save_error ? ORB_ICON_WARNING " Not saved" : prefs->saving ? "Saving…" : NULL;
     snprintf(quiet, sizeof(quiet), "%s", feedback && state->changed == 2 ? feedback : "");
@@ -374,9 +403,7 @@ static void quiet_content(orb_screen_instance_t *instance)
     quiet_row(instance, 1, "Starts", value, OPEN_START);
     orb_time_format_clock(value, sizeof(value), prefs->quiet_end, 0);
     quiet_row(instance, 2, "Ends", value, OPEN_END);
-    lv_obj_set_style_pad_bottom(state->list, 120, 0);
-    orb_kit_list_apply(state->list);
-    orb_kit_scroll_arc_attach(state->list);
+    (void)orb_screen_kit_finish(plan, state->list, state->heading, 120);
 }
 
 static void hour_action(orb_screen_instance_t *instance, const char *glyph, unsigned action, int x)
@@ -394,46 +421,62 @@ static void hour_content(orb_screen_instance_t *instance)
     sound_state_t *state = orb_screen_state(instance);
     bool start = state->page == ORB_SETTINGS_SOUND_START_PAGE;
     lv_obj_t *root = orb_screen_root(instance);
-    state->heading = orb_kit_rim_title_create(root, start ? "Starts" : "Ends", ORB_KIT_SECONDARY);
-    state->hour = start ? state->model.prefs.quiet_start : state->model.prefs.quiet_end;
-    char value[64]; orb_time_format_clock(value, sizeof(value), state->hour, 0);
-    state->hour_value = label(root, value, ORB_TEXT_TITLE1, true, 144, 320, ORB_LABEL);
-    hour_action(instance, ORB_ICON_MINUS, HOUR_DOWN, 154);
-    hour_action(instance, ORB_ICON_PLUS, HOUR_UP, 312);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        state->heading = orb_kit_rim_title_create_lazy(root, start ? "Starts" : "Ends", ORB_KIT_SECONDARY);
+        state->hour = start ? state->model.prefs.quiet_start : state->model.prefs.quiet_end;
+        char value[64]; orb_time_format_clock(value, sizeof(value), state->hour, 0);
+        state->hour_value = label(root, value, ORB_TEXT_TITLE1, true, 144, 320, ORB_LABEL);
+    }
+    ORB_BUILD_PART(plan) { hour_action(instance, ORB_ICON_MINUS, HOUR_DOWN, 154); }
+    ORB_BUILD_PART(plan) { hour_action(instance, ORB_ICON_PLUS, HOUR_UP, 312); }
     const char *status = state->model.notice[0] ? state->model.notice : state->model.prefs.save_error ?
         "Not saved" : state->model.prefs.saving ? "Saving…" : "Local time";
     char feedback[96];
     bool error = state->model.notice[0] || state->model.prefs.save_error;
     snprintf(feedback, sizeof(feedback), "%s%s", error ? ORB_ICON_WARNING " " : "", status);
-    lv_obj_t *waiting = label(root, feedback, ORB_TEXT_FOOTNOTE1, false, 328, 300,
-        error ? ORB_RED : ORB_KIT_SECONDARY);
-    orb_kit_breathe_since(waiting, state->model.prefs.saving && !error, state->wait_started);
+    ORB_BUILD_PART(plan) {
+        lv_obj_t *waiting = label(root, feedback, ORB_TEXT_FOOTNOTE1, false, 328, 300,
+            error ? ORB_RED : ORB_KIT_SECONDARY);
+        orb_kit_breathe_since(waiting, state->model.prefs.saving && !error, state->wait_started);
+    }
+    (void)orb_screen_kit_finish(plan, NULL, state->heading, 0);
 }
 
 static void volume_content(orb_screen_instance_t *instance)
 {
     sound_state_t *state = orb_screen_state(instance);
-    state->level = orb_kit_level_create(orb_screen_root(instance), ORB_KIT_SECONDARY,
-        0, 100, 1, level_changed, instance);
-    orb_kit_level_set_title(state->level, "Volume");
-    orb_kit_level_set_icon(state->level, ORB_ICON_SPEAKER_HIGH);
-    orb_kit_level_set_text_style(state->level, ORB_TEXT_LARGE_TITLE, ORB_TEXT_EMPHASIZED);
-    orb_kit_level_set_value_center(state->level, 233, 240);
-    state->volume = state->model.prefs.volume;
-    if (state->arrival) orb_kit_level_set_arrival(state->level, state->volume);
-    else orb_kit_level_set_value(state->level, state->volume, false);
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    ORB_BUILD_PART(plan) {
+        state->level = orb_kit_level_create(orb_screen_root(instance), ORB_KIT_SECONDARY,
+            0, 100, 1, level_changed, instance);
+    }
+    ORB_BUILD_PART(plan) {
+        orb_kit_level_set_title(state->level, "Volume");
+        orb_kit_level_set_icon(state->level, ORB_ICON_SPEAKER_HIGH);
+        orb_kit_level_set_text_style(state->level, ORB_TEXT_LARGE_TITLE, ORB_TEXT_EMPHASIZED);
+        orb_kit_level_set_value_center(state->level, 233, 240);
+        state->volume = state->model.prefs.volume;
+        if (state->arrival) orb_kit_level_set_arrival(state->level, state->volume);
+        else orb_kit_level_set_value(state->level, state->volume, false);
+    }
 }
 
 static void build(orb_screen_instance_t *instance)
 {
     sound_state_t *state = orb_screen_state(instance);
-    lv_obj_clean(orb_screen_root(instance));
-    state->heading = state->list = state->level = state->volume_row = state->hour_value = NULL;
+    orb_build_plan_t *plan = orb_screen_build_plan(instance);
+    state->row_index = 0;
+    ORB_BUILD_PART(plan) {
+        lv_obj_clean(orb_screen_root(instance));
+        state->heading = state->list = state->level = state->volume_row = state->hour_value = NULL;
+    }
     if (state->page == ORB_SETTINGS_SOUND_PAGE) root_content(instance);
     else if (state->page == ORB_SETTINGS_SOUND_VOLUME_PAGE) volume_content(instance);
     else if (state->page == ORB_SETTINGS_SOUND_QUIET_PAGE) quiet_content(instance);
     else if (state->page == ORB_SETTINGS_SOUND_PALETTE_PAGE) palette_content(instance);
     else hour_content(instance);
+    if (plan && plan->yielded) return;
     if (state->heading) lv_obj_move_foreground(state->heading);
     orb_screen_page_bind(instance, state->list, state->heading);
 }
@@ -441,19 +484,21 @@ static void build(orb_screen_instance_t *instance)
 static bool create(orb_screen_instance_t *instance, const orb_screen_args_t *args)
 {
     sound_state_t *state = orb_screen_state(instance);
-    state->page = args->page <= ORB_SETTINGS_SOUND_PALETTE_PAGE ? args->page : ORB_SETTINGS_SOUND_PAGE;
-    lv_obj_set_clickable(orb_screen_root(instance), false);
-    lv_obj_set_event_bubble(orb_screen_root(instance), true);
-    orb_screen_host_t *host = orb_screen_host(instance);
-    orb_screen_update_t projection = {0};
-    if (host->config.project && host->config.project(host->config.context,
-        ORB_SETTINGS_SOUND_SCREEN_ID, &projection) && projection.model &&
-        projection.model->data && projection.model->size == sizeof(state->model)) {
-        memcpy(&state->model, projection.model->data, sizeof(state->model));
-        state->save_state = (state->model.prefs.saving ? 1u : 0u) | (state->model.prefs.save_error ? 2u : 0u);
-        state->projected = true;
+    if (orb_screen_build_first(instance)) {
+        state->page = args->page <= ORB_SETTINGS_SOUND_PALETTE_PAGE ? args->page : ORB_SETTINGS_SOUND_PAGE;
+        lv_obj_set_clickable(orb_screen_root(instance), false);
+        lv_obj_set_event_bubble(orb_screen_root(instance), true);
+        orb_screen_host_t *host = orb_screen_host(instance);
+        orb_screen_update_t projection = {0};
+        if (host->config.project && host->config.project(host->config.context,
+            ORB_SETTINGS_SOUND_SCREEN_ID, &projection) && projection.model &&
+            projection.model->data && projection.model->size == sizeof(state->model)) {
+            memcpy(&state->model, projection.model->data, sizeof(state->model));
+            state->save_state = (state->model.prefs.saving ? 1u : 0u) | (state->model.prefs.save_error ? 2u : 0u);
+            state->projected = true;
+        }
+        if (state->model.prefs.saving) state->wait_started = lv_tick_get();
     }
-    if (state->model.prefs.saving) state->wait_started = lv_tick_get();
     state->arrival = true;
     build(instance);
     state->arrival = false;
@@ -468,7 +513,8 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
         memcpy(&model, update->model->data, sizeof(model));
     unsigned save_state = (model.prefs.saving ? 1u : 0u) | (model.prefs.save_error ? 2u : 0u);
     bool rebuild = !state->projected || state->model.render_epoch != model.render_epoch ||
-        (state->save_state != save_state && (state->page != ORB_SETTINGS_SOUND_VOLUME_PAGE || model.prefs.save_error));
+        (state->save_state != save_state && (state->page != ORB_SETTINGS_SOUND_VOLUME_PAGE || model.prefs.save_error)) ||
+        (state->page == ORB_SETTINGS_SOUND_PAGE && (!!state->model.speech_voice[0] != !!model.speech_voice[0]));
     if (model.prefs.saving && !state->model.prefs.saving) state->wait_started = lv_tick_get();
     state->model = model;
     state->save_state = save_state;
@@ -493,6 +539,10 @@ static void update(orb_screen_instance_t *instance, const orb_screen_update_t *u
     } else if (state->page == ORB_SETTINGS_SOUND_PAGE) {
         char value[16]; snprintf(value, sizeof(value), "%u%%", model.prefs.volume);
         orb_kit_row_set_live_value(state->volume_row, value, "100%");
+        if (state->voice_row && model.speech_voice[0]) orb_kit_row_set_text(state->voice_row, ORB_KIT_ROW_TEXT_SUBTITLE, model.speech_voice);
+        lv_obj_t *silent = orb_kit_row_switch(state->silent_row), *speech = orb_kit_row_switch(state->speech_row);
+        if (orb_kit_switch_get_checked(silent) != model.silent) orb_kit_switch_set_checked(silent, model.silent, false);
+        if (orb_kit_switch_get_checked(speech) != model.prefs.spoken_replies) orb_kit_switch_set_checked(speech, model.prefs.spoken_replies, false);
     } else if (hour_page(state)) {
         /* The old crown read the current service value even while its static
          * hour label awaited the next ordinary full render. */
@@ -531,7 +581,7 @@ static bool restore(orb_screen_instance_t *instance, const orb_screen_context_t 
         state->wait_started = value.wait_started;
     }
     memcpy(state->scroll, value.scroll, sizeof(state->scroll));
-    if (rebuild) build(instance);
+    if (rebuild) { orb_screen_restore_rebuild(instance, build); return true; }
     int slot = scroll_slot(state->page);
     if (slot >= 0 && state->scroll[slot]) orb_page_restore(state->list, &(orb_page_context_t){.scroll = state->scroll[slot]});
     return true;

@@ -17,6 +17,9 @@
 #include "blend/lv_draw_sw_blend_private.h"
 #include "../../image/lv_image_decoder_private.h"
 #include "lv_draw_sw.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
 
 
 static void add_circle(const lv_opa_t * circle_mask, const lv_area_t * blend_area, const lv_area_t * circle_area,
@@ -68,8 +71,13 @@ void lv_draw_sw_arc(lv_draw_task_t * t, const lv_draw_arc_dsc_t * dsc, const lv_
     if(!lv_area_intersect(&clipped_area, coords, &t->clip_area)) return;
 
     /*Draw a full ring*/
-    if(dsc->img_src == NULL &&
-       (dsc->start_angle + 360 == dsc->end_angle || dsc->start_angle == dsc->end_angle + 360)) {
+    lv_value_precise_t start_norm = dsc->start_angle;
+    lv_value_precise_t end_norm = dsc->end_angle;
+    while(start_norm < 0.0f) { start_norm += 360.0f; end_norm += 360.0f; }
+    while(start_norm >= 360.0f) { start_norm -= 360.0f; end_norm -= 360.0f; }
+    bool is_full_ring = (dsc->img_src == NULL && (start_norm + 360.0f == end_norm));
+    if(is_full_ring && getenv("ORB_NO_ARC_FAST_PATH")) is_full_ring = false;
+    if(is_full_ring) {
         lv_draw_border_dsc_t cir_dsc;
         lv_draw_border_dsc_init(&cir_dsc);
         cir_dsc.opa = dsc->opa;
@@ -94,21 +102,27 @@ void lv_draw_sw_arc(lv_draw_task_t * t, const lv_draw_arc_dsc_t * dsc, const lv_
                          width, dsc->rounded, &arc_area);
     if(!lv_area_intersect(&clipped_area, &clipped_area, &arc_area)) return;
 
-    int32_t start_angle = (int32_t)dsc->start_angle;
-    int32_t end_angle = (int32_t)dsc->end_angle;
+    int32_t start_angle = (int32_t)floorf(start_norm);
+    int32_t end_angle = (int32_t)floorf(end_norm);
     while(start_angle >= 360) start_angle -= 360;
     while(end_angle >= 360) end_angle -= 360;
+    while(start_angle < 0) start_angle += 360;
+    while(end_angle < 0) end_angle += 360;
 
     void * mask_list[4] = {0};
+    uint8_t mask_cnt = 0;
     /*Create an angle mask*/
     lv_draw_sw_mask_angle_param_t mask_angle_param;
-    lv_draw_sw_mask_angle_init(&mask_angle_param, dsc->center.x, dsc->center.y, start_angle, end_angle);
-    mask_list[0] = &mask_angle_param;
+    bool has_angle_mask = (start_norm + 360.0f != end_norm);
+    if(has_angle_mask) {
+        lv_draw_sw_mask_angle_init(&mask_angle_param, dsc->center.x, dsc->center.y, start_angle, end_angle);
+        mask_list[mask_cnt++] = &mask_angle_param;
+    }
 
     /*Create an outer mask*/
     lv_draw_sw_mask_radius_param_t mask_out_param;
     lv_result_t res = lv_draw_sw_mask_radius_init(&mask_out_param, &area_out, LV_RADIUS_CIRCLE, false);
-    mask_list[1] = &mask_out_param;
+    mask_list[mask_cnt++] = &mask_out_param;
     if(res != LV_RESULT_OK) {
         LV_LOG_WARN("Couldn't create outer arc mask");
         goto outer_arc_mask_fail;
@@ -123,7 +137,7 @@ void lv_draw_sw_arc(lv_draw_task_t * t, const lv_draw_arc_dsc_t * dsc, const lv_
             LV_LOG_WARN("Couldn't create inner arc mask");
             goto inner_arc_mask_fail;
         }
-        mask_list[2] = &mask_in_param;
+        mask_list[mask_cnt++] = &mask_in_param;
         mask_in_param_valid = true;
     }
 
@@ -185,6 +199,24 @@ void lv_draw_sw_arc(lv_draw_task_t * t, const lv_draw_arc_dsc_t * dsc, const lv_
 
     blend_area.y2 = blend_area.y1;
     for(h = 0; h < blend_h; h++) {
+        /* ORB PATCH: early-out if row is outside the outer circle and caps */
+        int32_t dy = blend_area.y1 - dsc->center.y;
+        if(dy < 0) dy = -dy;
+        if(dy > dsc->radius) {
+            bool in_cap = false;
+            if(circle_mask) {
+                if((blend_area.y1 >= round_area_1.y1 && blend_area.y1 <= round_area_1.y2) ||
+                   (blend_area.y1 >= round_area_2.y1 && blend_area.y1 <= round_area_2.y2)) {
+                    in_cap = true;
+                }
+            }
+            if(!in_cap) {
+                blend_area.y1++;
+                blend_area.y2++;
+                continue;
+            }
+        }
+
         lv_memset(mask_buf, 0xff, blend_w);
         blend_dsc.mask_res = lv_draw_sw_mask_apply(mask_list, mask_buf, blend_area.x1, blend_area.y1, blend_w);
 
@@ -226,7 +258,7 @@ void lv_draw_sw_arc(lv_draw_task_t * t, const lv_draw_arc_dsc_t * dsc, const lv_
         blend_area.y2 ++;
     }
 
-    lv_draw_sw_mask_free_param(&mask_angle_param);
+    if(has_angle_mask) lv_draw_sw_mask_free_param(&mask_angle_param);
     lv_draw_sw_mask_free_param(&mask_out_param);
     if(mask_in_param_valid) {
         lv_draw_sw_mask_free_param(&mask_in_param);
@@ -244,7 +276,7 @@ mask_buf_alloc_fail:
 inner_arc_mask_fail:
     lv_draw_sw_mask_free_param(&mask_out_param);
 outer_arc_mask_fail:
-    lv_draw_sw_mask_free_param(&mask_angle_param);
+    if(has_angle_mask) lv_draw_sw_mask_free_param(&mask_angle_param);
 
 #else
     LV_LOG_WARN("Can't draw arc with LV_DRAW_SW_COMPLEX == 0");

@@ -58,6 +58,7 @@ static bool dots_tick(void *context, uint32_t elapsed, uint32_t dt, bool finish)
 static void dots_event(lv_event_t *event)
 {
     kit_page_dots_t *dots = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, sizeof(*dots))) return;
     if (lv_event_get_code(event) != LV_EVENT_DELETE) return;
     orb_kit_motion_cancel(dots->obj, &s_dots_motion_key, false);
     orb_ui_free(dots);
@@ -76,7 +77,7 @@ lv_obj_t *orb_kit_page_dots_create(lv_obj_t *parent, unsigned count)
     lv_obj_set_floating(dots->obj, true);
     lv_obj_set_ignore_layout(dots->obj, true);
     lv_obj_center(dots->obj);
-    lv_obj_add_event_cb(dots->obj, dots_event, LV_EVENT_DELETE, dots);
+    lv_obj_add_event_cb(dots->obj, dots_event, LV_EVENT_ALL, dots);
     for (unsigned i = 0; i < count; i++) {
         /* Rebuilding or restoring a screen presents its existing page. Only
          * a subsequent change of active page earns the stretch response. */

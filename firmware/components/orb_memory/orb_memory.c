@@ -22,7 +22,8 @@ typedef union {
 
 static owner_t s_owners[ORB_MEMORY_COUNT];
 static atomic_size_t s_cache_used;
-static atomic_size_t s_cache_flash_backing;
+static atomic_size_t s_home_cached;
+static atomic_size_t s_worker_request;
 #ifdef ESP_PLATFORM
 static uint64_t s_cache_clock;
 static portMUX_TYPE s_clock_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -34,24 +35,22 @@ typedef struct {
     orb_memory_cache_evict_t evict;
     void *context;
 } cache_t;
-static cache_t s_caches[ORB_MEMORY_COUNT];
+/* Retained material and the draw-worker blur cache share the glass owner.
+ * Keep independent LRU providers without duplicating that owner's budget. */
+#define CACHES_PER_OWNER 2u
+static cache_t s_caches[ORB_MEMORY_COUNT][CACHES_PER_OWNER];
 #define CACHE_BUDGET (1024u * 1024u)
-/* Admission floor, not reserved memory: required allocations may consume it.
- * A screenshot needs 434,312 RGB565 bytes plus a 178,944-byte overlay band;
- * it trims optional caches on allocation failure. Workspace growth, TLS/OTA
- * and draw scratch also need measured headroom. Flash bitmap savings fund up
- * to 128 KiB more headroom, after a conservative metadata/header allowance.
- * Unmapped accessibility faces retain the old floor. Assets OTA removes the
- * credit when bitmaps migrate into PSRAM, or fails safely before erasing. */
-#define PSRAM_MARGIN (640u * 1024u)
-#define PSRAM_FLASH_HEADROOM (128u * 1024u)
-#define PSRAM_FLASH_OVERHEAD (16u * 1024u)
+/* Allocator headers, alignment and small concurrent payloads. Larger pending
+ * classes below are separate from this floor, rather than a second copy of
+ * resident navigation/font storage. Required allocations may consume it. */
+#define PSRAM_FLOOR (32u * 1024u)
+#define NAV_PLANES_BYTES (2u * 466u * 466u * 2u)
 static const char *const s_names[ORB_MEMORY_COUNT] = {
     "glass", "glass-masks", "raster", "page", "mips", "row-fonts", "nav",
-    "fonts-assets", "lvgl-heap", "games", "network", "model", "workspace", "raster-build",
+    "fonts-assets", "lvgl-heap", "games", "network", "model", "workspace", "raster-build", "home-retained", "sound",
 };
 static const size_t s_budgets[ORB_MEMORY_COUNT] = {
-    192 * 1024, 640 * 1024, 768 * 1024, 448 * 1024, 192 * 1024, 512 * 1024,
+    192 * 1024, 384 * 1024, 768 * 1024, 448 * 1024, 192 * 1024, 512 * 1024,
     /* games: the Play picker (~35 KB) stays beneath a running game, whose
      * runtime and view each hold a state and sprite set of similar size. */
     1280 * 1024, 5 * 1024 * 1024, 512 * 1024, 160 * 1024, 384 * 1024,
@@ -59,6 +58,8 @@ static const size_t s_budgets[ORB_MEMORY_COUNT] = {
     /* Matches the rasterizer's bounded transparent build envelope, outside the
      * retained-cache pool so preparation cannot evict its own output. */
     256 * 1024,
+    0, /* Observed resident subset, not a second reservation. */
+    352 * 1024, /* Fixed resident ceiling for the 344008 B boot PCM palette. */
 };
 
 static bool valid(orb_memory_owner_t owner)
@@ -170,7 +171,18 @@ void orb_memory_observe(orb_memory_owner_t owner, size_t bytes)
 void orb_memory_cache_register(orb_memory_owner_t owner, orb_memory_cache_oldest_t oldest,
                                orb_memory_cache_evict_t evict, void *context)
 {
-    if (valid(owner) && cache_owner(owner)) s_caches[owner] = (cache_t){oldest, evict, context};
+    if (!valid(owner) || (!cache_owner(owner) && owner != ORB_MEMORY_HOME_RETAINED)) return;
+    if (!oldest || !evict) {
+        memset(s_caches[owner], 0, sizeof(s_caches[owner]));
+        return;
+    }
+    for (unsigned i = 0; i < CACHES_PER_OWNER; i++) {
+        cache_t *cache = &s_caches[owner][i];
+        if (!cache->oldest || (cache->oldest == oldest && cache->evict == evict && cache->context == context)) {
+            *cache = (cache_t){oldest, evict, context};
+            return;
+        }
+    }
 }
 
 size_t orb_memory_cache_used(void)
@@ -185,14 +197,33 @@ size_t orb_memory_cache_budget(void)
 
 size_t orb_memory_cache_margin(void)
 {
-    size_t backing = atomic_load_explicit(&s_cache_flash_backing, memory_order_relaxed);
-    size_t credit = backing > PSRAM_FLASH_OVERHEAD ? backing - PSRAM_FLASH_OVERHEAD : 0;
-    return PSRAM_MARGIN + (credit < PSRAM_FLASH_HEADROOM ? credit : PSRAM_FLASH_HEADROOM);
-}
-
-void orb_memory_cache_set_flash_backing(size_t bytes)
-{
-    atomic_store_explicit(&s_cache_flash_backing, bytes, memory_order_relaxed);
+    /* These are bounded simultaneous payload envelopes, not historic heap
+     * minima (whose separate regions reach their lows at different times).
+     * NAV: two measured 434312 B planes; raster build: measured 261480 B,
+     * rounded to its 256 KiB ceiling. Games' 160 KiB declaration includes the
+     * retained picker/runtime/sprites; its scene allocations share LVGL's
+     * 512 KiB ceiling. Reserve both remaining envelopes together, so warming a
+     * cache between game entry and lazy pause/result construction is safe.
+     * Screenshots trim caches explicitly; font/OTA migration fails before
+     * erase if its separately checked working set cannot fit. Flash bitmap
+     * savings already appear in free heap and must not increase the floor.
+     * Sound loads once at boot: its resident bytes already reduce free heap,
+     * so its ceiling must not become another pending-allocation envelope. */
+    size_t pending[ORB_MEMORY_COUNT] = {0};
+    const orb_memory_owner_t classes[] = {ORB_MEMORY_NAV, ORB_MEMORY_GAMES,
+        ORB_MEMORY_LVGL, ORB_MEMORY_WORKSPACE, ORB_MEMORY_RASTER_BUILD, ORB_MEMORY_NETWORK};
+    for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+        orb_memory_owner_t owner = classes[i];
+        orb_memory_stats_t stats;
+        orb_memory_get(owner, &stats);
+        size_t envelope = owner == ORB_MEMORY_NAV ? NAV_PLANES_BYTES : stats.budget;
+        pending[owner] = stats.used < envelope ? envelope - stats.used : 0;
+    }
+    size_t largest = pending[ORB_MEMORY_GAMES] + pending[ORB_MEMORY_LVGL];
+    for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+        if (pending[classes[i]] > largest) largest = pending[classes[i]];
+    }
+    return PSRAM_FLOOR + largest;
 }
 
 uint64_t orb_memory_cache_touch(void)
@@ -209,33 +240,110 @@ uint64_t orb_memory_cache_touch(void)
 #endif
 }
 
+void orb_memory_observe_home(size_t bytes, size_t cached_bytes)
+{
+    atomic_store_explicit(&s_home_cached, cached_bytes < bytes ? cached_bytes : bytes, memory_order_relaxed);
+    orb_memory_observe(ORB_MEMORY_HOME_RETAINED, bytes);
+}
+
+static size_t reclaimable(void)
+{
+    size_t home = atomic_load_explicit(&s_owners[ORB_MEMORY_HOME_RETAINED].used, memory_order_relaxed);
+    size_t cached = atomic_load_explicit(&s_home_cached, memory_order_relaxed);
+    return orb_memory_cache_used() + home - (cached < home ? cached : home);
+}
+
+static bool evict_oldest(orb_memory_owner_t restricted)
+{
+    /* A failed/no-progress callback must not hide other evictable providers.
+     * A worker can race the glass candidate's lease between lookup/eviction. */
+    bool skipped[ORB_MEMORY_COUNT][CACHES_PER_OWNER] = {0};
+    for (unsigned attempt = 0; attempt < ORB_MEMORY_COUNT * CACHES_PER_OWNER; attempt++) {
+        unsigned victim = ORB_MEMORY_COUNT, provider = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (unsigned i = 0; i < ORB_MEMORY_COUNT; i++) {
+            if (valid(restricted) && i != (unsigned)restricted && i != ORB_MEMORY_HOME_RETAINED) continue;
+            for (unsigned j = 0; j < CACHES_PER_OWNER; j++) {
+                cache_t *cache = &s_caches[i][j];
+                if (skipped[i][j] || !cache->oldest || !cache->evict) continue;
+                uint64_t age = cache->oldest(cache->context);
+                if (age < oldest) { oldest = age; victim = i; provider = j; }
+            }
+        }
+        if (victim == ORB_MEMORY_COUNT) break;
+        cache_t *cache = &s_caches[victim][provider];
+        size_t before = reclaimable();
+        if (cache->evict(cache->context) && reclaimable() < before) return true;
+        skipped[victim][provider] = true;
+    }
+    return false;
+}
+
+bool orb_memory_cache_reserve_worker(size_t bytes)
+{
+    if (orb_memory_reserve(ORB_MEMORY_GLASS, bytes)) {
+        size_t requested = atomic_load_explicit(&s_worker_request, memory_order_relaxed);
+        while (requested <= bytes && !atomic_compare_exchange_weak_explicit(
+            &s_worker_request, &requested, 0, memory_order_relaxed, memory_order_relaxed)) {}
+        return true;
+    }
+    /* Draw workers cannot delete UI trees. Ask the next UI preparation slot
+     * to evict globally; this draw uses the byte-identical ordinary renderer. */
+    if (bytes <= s_budgets[ORB_MEMORY_GLASS]) {
+        size_t requested = atomic_load_explicit(&s_worker_request, memory_order_relaxed);
+        while (bytes > requested && !atomic_compare_exchange_weak_explicit(
+            &s_worker_request, &requested, bytes, memory_order_relaxed, memory_order_relaxed)) {}
+    }
+    return false;
+}
+
+void orb_memory_cache_cancel_worker(void)
+{
+    atomic_store_explicit(&s_worker_request, 0, memory_order_relaxed);
+}
+
+void orb_memory_cache_service(void)
+{
+    size_t bytes = atomic_load_explicit(&s_worker_request, memory_order_relaxed);
+    if (!bytes) return;
+    for (;;) {
+        size_t used = atomic_load_explicit(&s_owners[ORB_MEMORY_GLASS].used, memory_order_relaxed);
+        bool own_fit = used <= s_budgets[ORB_MEMORY_GLASS] && bytes <= s_budgets[ORB_MEMORY_GLASS] - used;
+        size_t total = orb_memory_cache_used();
+        bool fit = own_fit && total <= CACHE_BUDGET && bytes <= CACHE_BUDGET - total;
+#ifdef ESP_PLATFORM
+        size_t available = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        size_t margin = orb_memory_cache_margin();
+        fit = fit && available >= margin && bytes <= available - margin;
+#endif
+        if (fit || !evict_oldest(own_fit ? ORB_MEMORY_COUNT : ORB_MEMORY_GLASS)) break;
+    }
+}
+
 bool orb_memory_cache_admit(orb_memory_owner_t owner, size_t bytes)
 {
-    if (!valid(owner) || !cache_owner(owner) || bytes > s_budgets[owner] || bytes > CACHE_BUDGET) return false;
+    if (!valid(owner) || !cache_owner(owner)) return false;
+    if (bytes > s_budgets[owner] || bytes > CACHE_BUDGET) {
+        atomic_fetch_add_explicit(&s_owners[owner].rejections, 1, memory_order_relaxed);
+        return false;
+    }
     /* No allocator, lock, or recursive admission in this loop. All callbacks
      * retire unpinned entries under their existing UI ownership. */
     for (;;) {
         size_t used = atomic_load_explicit(&s_owners[owner].used, memory_order_relaxed);
         size_t total = orb_memory_cache_used();
         bool own_fit = used <= s_budgets[owner] && bytes <= s_budgets[owner] - used;
-        bool total_fit = total <= CACHE_BUDGET && bytes <= CACHE_BUDGET - total;
+        size_t worker = atomic_load_explicit(&s_worker_request, memory_order_relaxed);
+        bool total_fit = total <= CACHE_BUDGET && worker <= CACHE_BUDGET - total &&
+            bytes <= CACHE_BUDGET - total - worker;
         bool margin_fit = true;
 #ifdef ESP_PLATFORM
         size_t available = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
         size_t margin = orb_memory_cache_margin();
-        margin_fit = available >= margin && bytes <= available - margin;
+        margin_fit = available >= margin && worker <= available - margin && bytes <= available - margin - worker;
 #endif
         if (own_fit && total_fit && margin_fit) return orb_memory_reserve(owner, bytes);
-        unsigned victim = ORB_MEMORY_COUNT;
-        uint64_t oldest = UINT64_MAX;
-        for (unsigned i = 0; i < ORB_MEMORY_COUNT; i++) {
-            if ((!own_fit && i != (unsigned)owner) || !s_caches[i].oldest || !s_caches[i].evict) continue;
-            uint64_t age = s_caches[i].oldest(s_caches[i].context);
-            if (age < oldest) { oldest = age; victim = i; }
-        }
-        size_t before = orb_memory_cache_used();
-        if (victim == ORB_MEMORY_COUNT || !s_caches[victim].evict(s_caches[victim].context) ||
-            orb_memory_cache_used() >= before) {
+        if (!evict_oldest(own_fit ? ORB_MEMORY_COUNT : owner)) {
             atomic_fetch_add_explicit(&s_owners[owner].rejections, 1, memory_order_relaxed);
             return false;
         }
@@ -244,20 +352,11 @@ bool orb_memory_cache_admit(orb_memory_owner_t owner, size_t bytes)
 
 size_t orb_memory_cache_trim(size_t bytes)
 {
-    size_t start = orb_memory_cache_used();
-    while (start - orb_memory_cache_used() < bytes) {
-        unsigned victim = ORB_MEMORY_COUNT;
-        uint64_t oldest = UINT64_MAX;
-        for (unsigned i = 0; i < ORB_MEMORY_COUNT; i++) {
-            if (!s_caches[i].oldest || !s_caches[i].evict) continue;
-            uint64_t age = s_caches[i].oldest(s_caches[i].context);
-            if (age < oldest) { oldest = age; victim = i; }
-        }
-        size_t before = orb_memory_cache_used();
-        if (victim == ORB_MEMORY_COUNT || !s_caches[victim].evict(s_caches[victim].context) ||
-            orb_memory_cache_used() >= before) break;
+    size_t start = reclaimable();
+    while (reclaimable() <= start && start - reclaimable() < bytes) {
+        if (!evict_oldest(ORB_MEMORY_COUNT)) break;
     }
-    size_t now = orb_memory_cache_used();
+    size_t now = reclaimable();
     return now < start ? start - now : 0;
 }
 

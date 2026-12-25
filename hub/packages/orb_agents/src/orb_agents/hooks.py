@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import secrets
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -24,6 +26,8 @@ from .store import delivery_receipt
 if TYPE_CHECKING:
     from .store import StateStore
 from .tasks import spawn
+
+log = logging.getLogger(__name__)
 
 
 class HookPayloadError(ValueError):
@@ -67,6 +71,7 @@ class HookServer:
         max_body_bytes: int = 1024 * 1024,
         request_timeout: float = 10,
         max_connections: int = 64,
+        on_discovery_event: Callable[[str], None] | None = None,
         task_owner=None,
     ) -> None:
         validate_secret(secret)
@@ -89,6 +94,7 @@ class HookServer:
         self.max_body_bytes = max_body_bytes
         self.request_timeout = request_timeout
         self.max_connections = max_connections
+        self._on_discovery_event = on_discovery_event
         self._server: asyncio.Server | None = None
         self._clients: set[asyncio.Task] = set()
         self._pending: dict[str, tuple[str, str, bytes]] = {}
@@ -208,38 +214,48 @@ class HookServer:
     ) -> None:
         handler: asyncio.Task | None = None
         disconnected: asyncio.Task | None = None
+        client_gone = False
         try:
-            payload = await self._request(reader)
-            # The decision future only wakes the handler. A receipt covers the
-            # HTTP write as well so the device cannot claim earlier delivery.
-            with delivery_receipt() as delivery:
-                handler = spawn(
-                    self.handle(payload, delivery=delivery),
-                    name="orb-hook-request",
-                    owner=self.task_owner,
-                )
-                disconnected = spawn(
-                    reader.read(1), name="orb-hook-disconnect", owner=self.task_owner
-                )
-                done, _ = await asyncio.wait(
-                    (handler, disconnected), return_when=asyncio.FIRST_COMPLETED
-                )
-                if disconnected in done:
-                    # EOF or pipelining cancels this request. Neither can approve it.
-                    raise ConnectionResetError("Hook client disconnected")
-                response = await handler
-                await self._respond(writer, 200, response)
-        except _HTTPError as error:
-            await self._respond(writer, error.status)
-        except TimeoutError:
-            await self._respond(writer, 408)
-        except ValueError:
-            await self._respond(writer, 400)
-        except (ConnectionError, OSError):
+            try:
+                payload = await self._request(reader)
+                # The decision future only wakes the handler. A receipt covers the
+                # HTTP write as well so the device cannot claim earlier delivery.
+                with delivery_receipt() as delivery:
+                    handler = spawn(
+                        self.handle(payload, delivery=delivery),
+                        name="orb-hook-request",
+                        owner=self.task_owner,
+                    )
+                    disconnected = spawn(
+                        self._wait_for_disconnect(reader),
+                        name="orb-hook-disconnect",
+                        owner=self.task_owner,
+                    )
+                    done, _ = await asyncio.wait(
+                        (handler, disconnected), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if disconnected in done:
+                        # EOF or pipelining cancels this request. Neither can approve it.
+                        raise ConnectionResetError("Hook client disconnected")
+                    response = await handler
+                    await self._respond(writer, 200, response)
+                return
+            except _HTTPError as error:
+                status = error.status
+            except TimeoutError:
+                status = 408
+            except ValueError:
+                status = 400
+            except OSError:
+                raise
+            except Exception:
+                # Do not expose provider data or tool bodies in exception responses.
+                status = 500
+            await self._respond(writer, status)
+        except (ConnectionResetError, BrokenPipeError):
+            client_gone = True
+        except OSError:
             pass
-        except Exception:
-            # Do not expose provider data or tool bodies in exception responses.
-            await self._respond(writer, 500)
         finally:
             for task in (handler, disconnected):
                 if task is not None and not task.done():
@@ -248,9 +264,20 @@ class HookServer:
                 *(task for task in (handler, disconnected) if task is not None),
                 return_exceptions=True,
             )
-            writer.close()
-            with suppress(ConnectionError, OSError):
+            try:
+                writer.close()
                 await writer.wait_closed()
+            except (ConnectionResetError, BrokenPipeError):
+                client_gone = True
+            except OSError:
+                pass
+            if client_gone:
+                log.debug("Hook client disconnected")
+
+    @staticmethod
+    async def _wait_for_disconnect(reader: asyncio.StreamReader) -> None:
+        with suppress(ConnectionResetError, BrokenPipeError):
+            await reader.read(1)
 
     @staticmethod
     async def _respond(
@@ -331,6 +358,22 @@ class HookServer:
                 )
             finally:
                 self._pending.pop(request_id, None)
+            if answer.reason != "user":
+                # Nobody answered on the Orb. Return no decision, so Claude's own
+                # prompt stays open for the owner. Returning the fallback deny here
+                # refused every prompt left unanswered for two minutes (13 calls,
+                # Nov 18 to Dec 13 2026, read-only ones included).
+                if answer.reason == "timeout" and (
+                    current := self.store.get(session_id)
+                ):
+                    self.store.update(
+                        replace(
+                            current,
+                            state="needs_approval",
+                            waiting_for="Permission in Claude",
+                        )
+                    )
+                return {}
             decision = {"behavior": answer.decision}
             if answer.decision == "deny" and answer.message:
                 decision["message"] = answer.message
@@ -350,6 +393,11 @@ class HookServer:
                     decision="allow" if event == "PostToolUse" else "deny",
                     reason="external",
                 )
+            elif session.state == "needs_approval" and not any(
+                pending[0] == session_id for pending in self._pending.values()
+            ):
+                # The owner answered in Claude after the Orb's request lapsed.
+                self.store.update(replace(session, state="working", waiting_for=None))
             return {}
 
         if event == "SessionEnd":
@@ -397,4 +445,12 @@ class HookServer:
                 self.store.update(
                     replace(session, state="waiting_input", waiting_for="User input")
                 )
+        if self._on_discovery_event and event in {
+            "SessionStart",
+            "SessionEnd",
+            "UserPromptSubmit",
+            "Stop",
+            "Notification",
+        }:
+            self._on_discovery_event(session_id)
         return {}

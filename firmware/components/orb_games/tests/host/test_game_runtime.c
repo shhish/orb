@@ -13,6 +13,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+void orb_games_motion_pending(bool pending);
 
 static unsigned s_checks;
 #define CHECK(condition) do { ++s_checks; if (!(condition)) { \
@@ -53,10 +58,12 @@ static esp_err_t s_prepare_error = ESP_OK, s_read_error = ESP_OK, s_write_error 
 static bool s_storage_ready = true;
 typedef struct { uint8_t bytes[12]; size_t size; bool exists; } score_record_t;
 static score_record_t s_records[ORB_GAME_COUNT], s_legacy_snake;
-static struct { uint8_t bytes[ORB_KEEPSAKE_RECORD_SIZE]; size_t size; bool exists; } s_garden;
+typedef struct { uint8_t bytes[ORB_KEEPSAKE_RECORD_SIZE]; size_t size; bool exists; } garden_record_t;
+static garden_record_t s_garden;
 static bool s_complete_stage;
 static float s_bead_flow;
 static unsigned s_garden_reads, s_garden_writes;
+static void (*s_during_garden_write)(void);
 static bool s_step_interleave;
 static float s_interleaved_angle;
 static void render_now(void);
@@ -410,6 +417,11 @@ esp_err_t orb_fs_write(const char *id, const char *key, const void *bytes, size_
     if (!strcmp(key, "keepsakes")) {
         CHECK(!strcmp(id, "marble") && size == ORB_KEEPSAKE_RECORD_SIZE);
         ++s_garden_writes;
+        if (s_during_garden_write) {
+            void (*interleave)(void) = s_during_garden_write;
+            s_during_garden_write = NULL;
+            interleave();
+        }
         if (s_write_error != ESP_OK) return s_write_error;
         memcpy(s_garden.bytes, bytes, size);
         s_garden.size = size;
@@ -878,74 +890,44 @@ static void garden_lifecycle(void)
 {
     initialize(ORB_APP_NEEDS_STORAGE);
     CHECK(orb_apps_enter("marble") == ESP_OK);
-    CHECK(s_garden_reads == 1 && s_garden_writes == 0 && !s_last_failed);
     poll_launch();
     s_complete_stage = true;
     poll(ORB_GAME_STEP_US, true); render_now();
     CHECK(s_last_model.game.marble.stage_cleared);
     CHECK(s_last_model.game.marble.keepsake_count == 1);
-    CHECK(s_last_model.game.marble.stages_cleared == 1 && s_garden_writes == 1);
+    CHECK(s_garden_writes == 0); /* No storage on the input/physics path. */
+    for (unsigned i = 2; i <= 102; ++i) poll((int64_t)i * ORB_GAME_STEP_US, true);
+    CHECK(s_garden_writes == 0);
+    orb_apps_exit();
+    CHECK(s_garden_writes == 1);
     orb_keepsake_record_t record;
     CHECK(orb_keepsake_decode(s_garden.bytes, s_garden.size, &record));
     CHECK(record.count == 1 && record.stages_cleared == 1 && record.items[0].kind == 1);
-    for (unsigned i = 2; i <= 102; ++i) {
-        poll((int64_t)i * ORB_GAME_STEP_US, true); render_now();
-    }
-    CHECK(s_garden_writes == 1 && s_allocations == 1);
-    orb_apps_exit();
-    CHECK(s_garden_writes == 1); /* Already durable before exit; no flash wear. */
-    CHECK(orb_apps_enter("marble") == ESP_OK);
-    CHECK(s_last_model.started && s_last_model.game.marble.keepsake_count == 1);
-    CHECK(s_last_model.game.marble.keepsakes[0].x == 80 && !s_last_failed);
-    poll_launch();
-    ui_action(ORB_GAME_RESTART); poll(0, true); render_now();
-    CHECK(s_last_model.game.marble.keepsake_count == 1);
     uint8_t original[ORB_KEEPSAKE_RECORD_SIZE];
     memcpy(original, s_garden.bytes, sizeof(original));
-    s_write_error = ESP_FAIL;
-    s_complete_stage = true;
-    poll(ORB_GAME_STEP_US, true); render_now();
-    CHECK(s_garden_writes == 2 && s_last_failed);
-    CHECK(orb_games_last_save_error() == ESP_FAIL);
-    CHECK(!memcmp(original, s_garden.bytes, sizeof(original)));
-    for (unsigned i = 2; i <= 102; ++i) poll((int64_t)i * ORB_GAME_STEP_US, true);
-    CHECK(s_garden_writes == 2); /* Failure never retries on moving frames. */
-    s_write_error = ESP_OK;
-    orb_apps_exit();
-    CHECK(s_garden_writes == 3 && orb_games_last_save_error() == ESP_OK);
     CHECK(orb_apps_enter("marble") == ESP_OK);
-    CHECK(s_last_model.game.marble.keepsake_count == 2 && !s_last_failed);
-    orb_apps_exit();
-    CHECK(orb_apps_enter("marble") == ESP_OK);
+    CHECK(s_last_model.game.marble.keepsake_count == 1);
     poll_launch();
     s_complete_stage = true; s_write_error = ESP_FAIL;
     poll(ORB_GAME_STEP_US, true); render_now();
-    CHECK(s_last_model.game.marble.keepsake_count == 3 && s_last_failed);
+    CHECK(s_garden_writes == 1 && !s_last_failed);
     orb_apps_exit();
-    CHECK(orb_games_last_save_error() == ESP_FAIL && s_garden_writes == 5);
+    CHECK(s_garden_writes == 2 && orb_games_last_save_error() == ESP_FAIL);
+    CHECK(!memcmp(original, s_garden.bytes, sizeof(original)));
     s_write_error = ESP_OK;
-    CHECK(orb_apps_enter("marble") == ESP_OK);
-    CHECK(s_last_model.game.marble.keepsake_count == 2 && !s_last_failed);
-    orb_apps_exit(); /* Both failed writes preserved the complete prior file. */
-    unsigned writes = s_garden_writes;
     for (unsigned failure = 0; failure < 4; ++failure) {
-        memcpy(original, s_garden.bytes, sizeof(original));
         size_t size = s_garden.size;
         if (failure == 0) s_garden.size = 7;
         else if (failure == 1) s_garden.bytes[0] = 'X';
         else if (failure == 2) s_garden.bytes[s_garden.size - 1] ^= 1;
         else s_read_error = ESP_FAIL;
         CHECK(orb_apps_enter("marble") == ESP_OK);
-        CHECK(s_last_failed && s_last_model.game.marble.keepsake_count == 0);
+        CHECK(s_last_failed);
         s_read_error = ESP_OK;
         orb_apps_exit();
-        CHECK(s_garden_writes == writes); /* Reading damage never overwrites it. */
+        CHECK(s_garden_writes == 2); /* Corrupt storage is never overwritten. */
         memcpy(s_garden.bytes, original, sizeof(original)); s_garden.size = size;
     }
-    unsigned reads = s_garden_reads;
-    CHECK(orb_apps_enter("pop") == ESP_OK);
-    CHECK(s_garden_writes == writes && s_garden_reads == reads);
-    orb_apps_exit();
 }
 
 static void rewind_release_and_interruption(void)
@@ -997,7 +979,9 @@ static void full_garden_commit(void)
     CHECK(s_last_model.game.marble.keepsake_count == ORB_MARBLE_KEEPSAKES_MAX);
     poll_launch();
     s_complete_stage = true; poll(ORB_GAME_STEP_US, true); render_now();
-    CHECK(s_garden_writes == 1); /* The bounded count did not change; contents did. */
+    CHECK(s_garden_writes == 0);
+    orb_apps_exit();
+    CHECK(s_garden_writes == 1); /* Exit persists changed contents at the bounded count. */
     CHECK(orb_keepsake_decode(s_garden.bytes, s_garden.size, &record));
     CHECK(record.count == ORB_MARBLE_KEEPSAKES_MAX && record.stages_cleared == 3);
     CHECK(record.items[0].kind == 1 && record.items[ORB_MARBLE_KEEPSAKES_MAX - 1].kind == 1);
@@ -1069,51 +1053,61 @@ static void tilt_calibration_fallback_and_system_requests(void)
     orb_apps_poll(origin + 1300000, false, true, 0, ay, az, true);
     render_now();
     CHECK(s_last_model.ticks > paused_ticks + 1 && fabsf(s_last_gx) < .001f && fabsf(s_last_gy) < .001f);
+    /* A 200 ms mode warm-up never advances physics or changes controls. */
+    uint32_t warming_ticks = s_last_model.ticks;
+    orb_games_motion_pending(true);
+    for (unsigned i = 0; i < 10; i++) {
+        orb_apps_poll(origin + 1320000 + (int64_t)i * 20000, false, true, 0, 0, 0, false);
+        render_now();
+        CHECK(!s_last_model.controls && !s_last_model.motion_unavailable);
+        CHECK(s_last_model.ticks == warming_ticks);
+    }
+    orb_games_motion_pending(false);
     /* A failed sensor never strands the player at calibration or stops the
      * fixed-step clock: touch takes over, with a single short-lived hint. */
-    orb_apps_poll(origin + 1320000, false, true, 0, 0, 0, false);
+    orb_apps_poll(origin + 1540000, false, true, 0, 0, 0, false);
     render_now();
     CHECK(s_last_model.controls && s_last_model.touch_fallback_hint);
     CHECK(s_last_model.ticks > paused_ticks + 1);
-    orb_apps_poll(origin + 4320000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 4540000, false, true, 0, ay, az, true);
     render_now();
     CHECK(s_last_model.controls && !s_last_model.touch_fallback_hint);
     ui_action(ORB_GAME_CONTROLS);
-    orb_apps_poll(origin + 4340000, false, true, 0, 0, 0, false);
+    orb_apps_poll(origin + 4560000, false, true, 0, 0, 0, false);
     render_now();
     CHECK(s_last_model.controls && !s_last_model.touch_fallback_hint);
     CHECK(s_allocations == 1 && !s_writes && !s_garden_writes);
     CHECK(orb_games_request_pause());
-    orb_apps_poll(origin + 4360000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 4580000, false, true, 0, ay, az, true);
     render_now();
     CHECK(s_last_model.user_paused && orb_games_request_back());
-    orb_apps_poll(origin + 4380000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 4600000, false, true, 0, ay, az, true);
     CHECK(!orb_apps_active() && !orb_games_request_pause() && !orb_games_request_back());
 
     CHECK(orb_apps_enter("marble") == ESP_OK);
     CHECK(s_last_model.started && !s_last_model.user_paused && !s_last_model.ticks);
-    orb_apps_poll(origin + 5000000, false, true, 0, ay, az, true);
-    orb_apps_poll(origin + 5100000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 5220000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 5320000, false, true, 0, ay, az, true);
     /* A long gap is neither a 300 ms average nor six valid catch-up samples. */
-    orb_apps_poll(origin + 5700000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 5920000, false, true, 0, ay, az, true);
     for (unsigned i = 1; i < 15; ++i) {
-        orb_apps_poll(origin + 5700000 + (int64_t)i * 20000,
+        orb_apps_poll(origin + 5920000 + (int64_t)i * 20000,
             false, true, 0, ay, az, true);
         render_now();
         CHECK(!s_last_model.ticks);
     }
-    orb_apps_poll(origin + 6000000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 6220000, false, true, 0, ay, az, true);
     render_now();
     CHECK(s_last_model.ticks == 1);
-    orb_apps_poll(origin + 6020000, false, false, 0, ay, az, true);
-    orb_apps_poll(origin + 7000000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 6240000, false, false, 0, ay, az, true);
+    orb_apps_poll(origin + 7220000, false, true, 0, ay, az, true);
     for (unsigned i = 1; i < 15; ++i) {
-        orb_apps_poll(origin + 7000000 + (int64_t)i * 20000,
+        orb_apps_poll(origin + 7220000 + (int64_t)i * 20000,
             false, true, 0, ay, az, true);
         render_now();
         CHECK(s_last_model.ticks > 1 && s_last_model.ticks <= 20); /* Wake preserves neutral, without sleep catch-up. */
     }
-    orb_apps_poll(origin + 7300000, false, true, 0, ay, az, true);
+    orb_apps_poll(origin + 7520000, false, true, 0, ay, az, true);
     render_now();
     CHECK(s_last_model.ticks > 2 && fabsf(s_last_gx) < .001f && fabsf(s_last_gy) < .001f);
     orb_apps_exit();
@@ -1371,7 +1365,7 @@ static void gated_presentation(void)
     struct lv_event_t event = {s_refresh_event.context, LV_EVENT_REFR_START};
     s_refresh_event.callback(&event);
     lv_unlock();
-    CHECK(s_view_updates == before + 1 && s_last_model.ticks == 5);
+    CHECK(s_view_updates == before && s_last_model.ticks == 1); /* No second dispatch. */
     unsigned armed = s_timer_ready;
     struct lv_event_t ready = {s_refresh_ready_event.context, LV_EVENT_REFR_READY};
     lv_lock();
@@ -1385,6 +1379,16 @@ static void gated_presentation(void)
     s_refresh_ready_event.callback(&ready);
     lv_unlock();
     CHECK(s_timer_ready == armed + 1); /* No clean READY self-rearming loop. */
+    before = s_view_updates;
+    render_now();
+    CHECK(s_view_updates == before + 1 && s_last_model.ticks == 5);
+    s_display.pending = true;
+    lv_lock();
+    s_refresh_event.callback(&event);
+    s_refresh_ready_event.callback(&ready);
+    lv_unlock();
+    CHECK(s_view_updates == before + 1); /* Exactly one dispatch for this refresh. */
+
     /* A hidden game's timer and refresh callback must not damage the shell. */
     s_display.pending = false;
     lv_lock();
@@ -1479,8 +1483,226 @@ static void panel_rate_without_te(void)
     CHECK(!s_refresh_event.alive && !s_refresh_ready_event.alive && !s_timer.alive && !s_live_allocations);
 }
 
-int main(void)
+static void warmup_preserves_all_tilt_games(void)
 {
+    const char *ids[] = {"marble", "beads", "ring-snake"};
+    for (unsigned game = 0; game < 3; ++game) {
+        initialize(ORB_APP_NEEDS_STORAGE | ORB_APP_NEEDS_IMU);
+        CHECK(orb_apps_enter(ids[game]) == ESP_OK);
+        int64_t now = 1000000;
+        for (unsigned sample = 0; sample < 70; ++sample, now += 10000)
+            orb_apps_poll(now, false, true, 0, 0, 1, true);
+        render_now();
+        CHECK(!s_last_model.controls && s_last_model.ticks > 0);
+        unsigned ticks = s_last_model.ticks;
+        orb_games_motion_pending(true);
+        for (unsigned sample = 0; sample < 20; ++sample, now += 10000) {
+            orb_apps_poll(now, false, true, 0, 0, 0, false);
+            render_now();
+            CHECK(!s_last_model.controls && !s_last_model.motion_unavailable);
+            CHECK(s_last_model.ticks == ticks);
+        }
+        orb_games_motion_pending(false);
+        orb_apps_poll(now, false, true, 0, 0, 1, true);
+        render_now();
+        CHECK(!s_last_model.controls);
+        orb_apps_poll(now + 10000, false, true, 0, 0, 0, false);
+        render_now();
+        CHECK(s_last_model.controls && s_last_model.motion_unavailable);
+        orb_apps_exit();
+    }
+}
+
+static void reset_without_exit_persistence(void)
+{
+    /* Only the mock disk crosses the process boundary. _Exit discards every
+     * runtime, mailbox and dirty flag, with no lifecycle exit/flush. */
+    struct reset_disk { garden_record_t garden; score_record_t scores[ORB_GAME_COUNT]; };
+    for (unsigned game = 0; game < 2; ++game) {
+        initialize(ORB_APP_NEEDS_STORAGE);
+        struct reset_disk *disk = mmap(NULL, sizeof(*disk), PROT_READ | PROT_WRITE,
+                                      MAP_SHARED | MAP_ANON, -1, 0);
+        CHECK(disk != MAP_FAILED);
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            CHECK(orb_apps_enter(game ? "orbit" : "marble") == ESP_OK);
+            poll_launch();
+            if (!game) {
+                s_complete_stage = true;
+                poll(ORB_GAME_STEP_US, true); render_now();
+                CHECK(s_last_model.game.marble.stage_cleared);
+            } else {
+                ui_action(ORB_GAME_DOWN); ui_action(ORB_GAME_RIGHT);
+                poll(ORB_GAME_STEP_US, true); render_now();
+                CHECK(s_last_model.game_over && s_last_high == 10);
+            }
+            CHECK(!s_writes && !s_garden_writes);
+            orb_games_service(20000);
+            orb_games_service(269999);
+            CHECK(!s_writes && !s_garden_writes);
+            orb_games_service(270000);
+            CHECK(game ? s_writes == 1 : s_garden_writes == 1);
+            CHECK(orb_apps_active());
+            disk->garden = s_garden;
+            memcpy(disk->scores, s_records, sizeof(s_records));
+            _Exit(0);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        s_garden = disk->garden;
+        memcpy(s_records, disk->scores, sizeof(s_records));
+        CHECK(munmap(disk, sizeof(*disk)) == 0);
+        orb_apps_init(ORB_APP_NEEDS_STORAGE);
+        CHECK(orb_apps_enter(game ? "orbit" : "marble") == ESP_OK);
+        if (!game) {
+            CHECK(s_last_model.game.marble.keepsake_count == 1);
+            CHECK(s_last_model.game.marble.stages_cleared == 1);
+            CHECK(s_last_model.game.marble.keepsakes[0].x == 80);
+        } else CHECK(s_last_high == 10 && !s_last_failed);
+        orb_apps_exit();
+    }
+}
+
+static void next_stage_during_save(void)
+{
+    ui_action(ORB_GAME_PRIMARY); poll(20000, true);
+    s_complete_stage = true; poll(40000, true);
+}
+
+static void newer_save_survives_old_acknowledgement(void)
+{
+    initialize(ORB_APP_NEEDS_STORAGE);
+    CHECK(orb_apps_enter("marble") == ESP_OK);
+    poll_launch();
+    s_complete_stage = true; poll(ORB_GAME_STEP_US, true);
+    orb_games_service(20000);
+    s_during_garden_write = next_stage_during_save;
+    orb_games_service(270000);
+    orb_keepsake_record_t record;
+    CHECK(orb_keepsake_decode(s_garden.bytes, s_garden.size, &record) && record.count == 1);
+    orb_games_service(280000); orb_games_service(530000);
+    CHECK(s_garden_writes == 2);
+    CHECK(orb_keepsake_decode(s_garden.bytes, s_garden.size, &record) && record.count == 2);
+    orb_apps_exit();
+    CHECK(s_garden_writes == 2);
+}
+
+static void event_saves_coalesce_and_retry(void)
+{
+    initialize(ORB_APP_NEEDS_STORAGE);
+    CHECK(orb_apps_enter("marble") == ESP_OK);
+    poll_launch();
+    s_complete_stage = true; poll(ORB_GAME_STEP_US, true);
+    orb_games_service(20000);
+    ui_action(ORB_GAME_PRIMARY); poll(20000, true);
+    s_complete_stage = true; poll(40000, true);
+    CHECK(!s_writes && !s_garden_writes);
+    orb_games_service(200000);
+    orb_games_service(270000); /* Second request cannot postpone the deadline. */
+    CHECK(s_garden_writes == 1);
+    orb_keepsake_record_t record;
+    CHECK(orb_keepsake_decode(s_garden.bytes, s_garden.size, &record));
+    CHECK(record.count == 2 && record.stages_cleared == 2);
+    orb_apps_exit();
+    CHECK(s_garden_writes == 1); /* Acknowledged generations never write twice. */
+
+    initialize(ORB_APP_NEEDS_STORAGE);
+    CHECK(orb_apps_enter("marble") == ESP_OK);
+    poll_launch();
+    s_complete_stage = true; poll(ORB_GAME_STEP_US, true);
+    orb_games_service(20000);
+    s_write_error = ESP_FAIL;
+    orb_games_service(270000);
+    CHECK(s_garden_writes == 1 && orb_games_last_save_error() == ESP_FAIL);
+    poll(300000, true); render_now();
+    CHECK(s_last_failed);
+    s_write_error = ESP_OK;
+    for (unsigned i = 1; i <= 10; ++i) orb_games_service(270000 + i * 100000);
+    CHECK(s_garden_writes == 1); /* Failure never becomes a frame/poll retry loop. */
+    ui_action(ORB_GAME_PRIMARY); poll(400000, true);
+    s_complete_stage = true; poll(420000, true);
+    orb_games_service(1300000); orb_games_service(1550000);
+    CHECK(s_garden_writes == 2 && orb_games_last_save_error() == ESP_OK);
+    poll(440000, true); render_now();
+    CHECK(!s_last_failed);
+    CHECK(orb_keepsake_decode(s_garden.bytes, s_garden.size, &record) && record.count == 2);
+    orb_apps_exit();
+    CHECK(s_garden_writes == 2);
+
+    initialize(ORB_APP_NEEDS_STORAGE);
+    CHECK(orb_apps_enter("marble") == ESP_OK);
+    poll_launch();
+    s_complete_stage = true; poll(ORB_GAME_STEP_US, true);
+    orb_games_service(20000);
+    s_write_error = ESP_FAIL; orb_games_service(270000);
+    CHECK(s_garden_writes == 1 && orb_games_last_save_error() == ESP_FAIL);
+    s_write_error = ESP_OK;
+    orb_apps_exit();
+    CHECK(s_garden_writes == 2 && orb_games_last_save_error() == ESP_OK);
+    CHECK(orb_keepsake_decode(s_garden.bytes, s_garden.size, &record) && record.count == 1);
+
+    initialize(ORB_APP_NEEDS_STORAGE);
+    CHECK(orb_apps_enter("marble") == ESP_OK);
+    poll_launch();
+    s_complete_stage = true; poll(ORB_GAME_STEP_US, true);
+    orb_games_service(20000);
+    s_write_error = ESP_FAIL; orb_games_service(270000);
+    s_write_error = ESP_OK;
+    ui_action(ORB_GAME_RIGHT); poll(300000, true); /* End without a new best. */
+    orb_games_service(300000); orb_games_service(550000);
+    CHECK(s_garden_writes == 2 && orb_games_last_save_error() == ESP_OK);
+    orb_apps_exit();
+    CHECK(s_garden_writes == 2);
+
+    initialize(ORB_APP_NEEDS_STORAGE);
+    CHECK(orb_apps_enter("orbit") == ESP_OK);
+    poll_launch();
+    ui_action(ORB_GAME_DOWN); ui_action(ORB_GAME_RIGHT); poll(1, true);
+    orb_games_service(1);
+    s_write_error = ESP_FAIL; orb_games_service(250001);
+    CHECK(s_writes == 1 && orb_games_last_save_error() == ESP_FAIL);
+    s_write_error = ESP_OK; orb_games_service(1000000);
+    CHECK(s_writes == 1);
+    ui_action(ORB_GAME_RESTART); poll(2, true);
+    ui_action(ORB_GAME_DOWN); ui_action(ORB_GAME_DOWN); ui_action(ORB_GAME_RIGHT); poll(3, true);
+    orb_games_service(1000000); orb_games_service(1250000);
+    CHECK(s_writes == 2 && record_score(ORB_GAME_ORBIT) == 20);
+    orb_apps_exit();
+    CHECK(s_writes == 2 && orb_games_last_save_error() == ESP_OK);
+}
+
+static unsigned dispatch_bench(void)
+{
+    initialize(ORB_APP_NEEDS_STORAGE);
+    CHECK(orb_apps_enter("orbit") == ESP_OK);
+    poll_launch();
+    unsigned before = s_view_updates;
+    for (unsigned frame = 0; frame < 100; ++frame) {
+        s_display.pending = false;
+        render_now();
+        s_display.pending = true;
+        lv_lock();
+        struct lv_event_t start = {s_refresh_event.context, LV_EVENT_REFR_START};
+        struct lv_event_t ready = {s_refresh_ready_event.context, LV_EVENT_REFR_READY};
+        s_refresh_event.callback(&start);
+        s_refresh_ready_event.callback(&ready);
+        lv_unlock();
+    }
+    unsigned calls = s_view_updates - before;
+    printf("render dispatch benchmark: %u calls / 100 refreshes\n", calls);
+    orb_apps_exit();
+    return calls;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "--dispatch-bench")) { (void)dispatch_bench(); return 0; }
+    reset_without_exit_persistence();
+    event_saves_coalesce_and_retry();
+    newer_save_survives_old_acknowledgement();
+    CHECK(dispatch_bench() == 100);
+    warmup_preserves_all_tilt_games();
     panel_rate_without_te();
     coherent_pose_publication();
     gated_presentation();
@@ -1506,6 +1728,6 @@ int main(void)
     marble_end_round_result();
     CHECK(s_active_screen == &s_original_screen && !s_game_screen.alive);
     CHECK(!orb_apps_active() && s_live_allocations == 0 && s_lock_depth == 0);
-    printf("game runtime: %u checks; allocation-free frames; bounded queues; stage keepsakes; lossless rewind release\n", s_checks);
+    printf("game runtime: %u checks; allocation-free frames; bounded queues; reset-safe event saves; lossless rewind release\n", s_checks);
     return 0;
 }

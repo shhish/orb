@@ -136,52 +136,61 @@ static lv_obj_t *edit_mark(orb_time_view_t *v, const fit_t *f, int x, int width,
 
 static void build(orb_time_view_t *v, lv_obj_t *parent, int cy, const readout_t *r, unsigned key)
 {
-    if (v->digits) lv_obj_clean(v->digits);
-    memset(v->groups, 0, sizeof(v->groups));
-    memset(v->focus, 0, sizeof(v->focus));
-    v->suffix = v->ampm = NULL;
-    v->digit_format = key;
-    if (!v->digits) v->digits = tv_plain(parent);
-    lv_obj_set_size(v->digits, 466, 124);
-    lv_obj_set_pos(v->digits, 0, cy - 62);
+    ORB_BUILD_PART(v->build_plan) {
+        if (v->digits) lv_obj_clean(v->digits);
+        memset(v->groups, 0, sizeof(v->groups));
+        memset(v->focus, 0, sizeof(v->focus));
+        v->suffix = v->ampm = NULL;
+        v->digit_format = key;
+        if (!v->digits) v->digits = tv_plain(parent);
+        lv_obj_set_size(v->digits, 466, 124);
+        lv_obj_set_pos(v->digits, 0, cy - 62);
+    }
     fit_t f;
     fit(v, cy, r, &f);
     static const char *const leads[] = {"8", "88", "888"};
     int left = (466 - f.width) / 2, target_h = LV_MAX(72, f.height), hero_top = 62 - f.height / 2;
     for (unsigned i = r->first; i <= r->last; ++i) {
         int width = i == r->first ? f.lead : f.pair;
-        v->focus[i] = edit_mark(v, &f, left, width, hero_top);
-        /* A one-digit group keeps the 46 px minimum target (HIG §3). */
-        int target_w = LV_MAX(46, width);
-        lv_obj_t *target = tv_hit(v->digits, left + width / 2, 62, target_w, target_h, FIELD_HOUR + (int)i, v);
-        v->groups[i] = tv_text(target, "0", target_w / 2, target_h / 2, width,
-            f.style, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR);
-        if (f.clock) orb_clock_apply(v->groups[i], ORB_CLOCK_MEDIUM, 0);
-        orb_kit_hero_set_value(v->groups[i], "0", i == r->first ? leads[LV_MIN(r->lead, 3u) - 1] : "88");
-        lv_obj_set_style_text_align(v->groups[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_update_layout(v->groups[i]); lv_obj_center(v->groups[i]);
+        ORB_BUILD_PART(v->build_plan) {
+            v->focus[i] = edit_mark(v, &f, left, width, hero_top);
+            /* A one-digit group keeps the 46 px minimum target (HIG §3). */
+            int target_w = LV_MAX(46, width);
+            lv_obj_t *target = tv_hit(v->digits, left + width / 2, 62, target_w, target_h, FIELD_HOUR + (int)i, v);
+            v->groups[i] = tv_text(target, "0", target_w / 2, target_h / 2, width,
+                f.style, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR);
+            if (f.clock) orb_clock_apply(v->groups[i], ORB_CLOCK_MEDIUM, 0);
+            orb_kit_hero_set_value(v->groups[i], "0", i == r->first ? leads[LV_MIN(r->lead, 3u) - 1] : "88");
+            lv_obj_set_style_text_align(v->groups[i], LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_update_layout(v->groups[i]); lv_obj_center(v->groups[i]);
+        }
         left += width;
         if (i == r->last) break;
-        lv_obj_t *separator = tv_text(v->digits, ":", left + f.colon / 2, 62, f.colon,
-            f.style, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR);
-        if (f.clock) orb_clock_apply(separator, ORB_CLOCK_MEDIUM, 0);
-        lv_obj_update_layout(separator);
-        lv_obj_set_y(separator, 62 - lv_obj_get_height(separator) / 2);
+        ORB_BUILD_PART(v->build_plan) {
+            lv_obj_t *separator = tv_text(v->digits, ":", left + f.colon / 2, 62, f.colon,
+                f.style, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR);
+            if (f.clock) orb_clock_apply(separator, ORB_CLOCK_MEDIUM, 0);
+            lv_obj_update_layout(separator);
+            lv_obj_set_y(separator, 62 - lv_obj_get_height(separator) / 2);
+        }
         left += f.colon;
     }
-    if (r->meridiem[0]) {
-        v->ampm = tv_text(v->digits, r->meridiem, left + 8 + f.meridiem / 2, 62, f.meridiem,
-            f.small_style, ORB_TEXT_EMPHASIZED);
-        orb_kit_value_set(v->ampm, r->meridiem, "AM");
-        tv_colour(v, v->ampm, TV_SECONDARY);
-        baseline_align(v->ampm, f.font, hero_top);
-    } else if (r->suffix[0]) {
-        v->suffix = tv_text(v->digits, ".00", left + f.suffix / 2, 62, f.suffix,
-            f.small_style, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR);
-        orb_kit_value_set(v->suffix, ".00", ".88");
-        tv_colour(v, v->suffix, TV_SECONDARY);
-        baseline_align(v->suffix, f.font, hero_top);
+    ORB_BUILD_PART(v->build_plan) {
+        if (r->meridiem[0]) {
+            v->ampm = tv_text(v->digits, r->meridiem, left + 8 + f.meridiem / 2, 62, f.meridiem,
+                f.small_style, ORB_TEXT_EMPHASIZED);
+            orb_kit_value_set(v->ampm, r->meridiem, "AM");
+            tv_colour(v, v->ampm, TV_SECONDARY);
+            baseline_align(v->ampm, f.font, hero_top);
+        } else if (r->suffix[0]) {
+            v->suffix = tv_text(v->digits, ".00", left + f.suffix / 2, 62, f.suffix,
+                f.small_style, ORB_TEXT_EMPHASIZED | ORB_TEXT_TABULAR);
+            orb_kit_value_set(v->suffix, ".00", ".88");
+            tv_colour(v, v->suffix, TV_SECONDARY);
+            baseline_align(v->suffix, f.font, hero_top);
+        }
     }
+    return;
 }
 
 static bool refresh(orb_time_view_t *v, const readout_t *r)
@@ -250,9 +259,24 @@ bool tv_digits_show(orb_time_view_t *v, lv_obj_t *parent, int cy)
         v->field = 1;
     unsigned key = 1u + (unsigned)v->page + (r.first << 2) + (r.lead << 3) +
         ((unsigned)(r.meridiem[0] != 0) << 6) + ((unsigned)(r.suffix[0] != 0) << 7);
-    if (!v->digits || v->digit_format != key) build(v, parent, cy, &r, key);
+    if (!v->digits || v->digit_format != key) {
+        if (v->budgeted && !v->build_plan) { tv_build(v); return false; }
+        build(v, parent, cy, &r, key);
+    }
     bool damage = refresh(v, &r);
     if (v->page == ORB_TIME_PAGE_TIMER && v->ring)
         tv_digits_project(orb_kit_ring_get_presented_value(v->ring), v->ring_percent, v);
     return damage;
+}
+
+void tv_digits_build_step(orb_time_view_t *v, lv_obj_t *parent, int cy)
+{
+    readout_t r;
+    readout(v, &r);
+    unsigned key = 1u + (unsigned)v->page + (r.first << 2) + (r.lead << 3) +
+        ((unsigned)(r.meridiem[0] != 0) << 6) + ((unsigned)(r.suffix[0] != 0) << 7);
+    build(v, parent, cy, &r, key);
+    if (v->build_plan && v->build_plan->yielded) return;
+    ORB_BUILD_PART(v->build_plan) { (void)refresh(v, &r); }
+    return;
 }

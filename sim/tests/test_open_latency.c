@@ -227,14 +227,14 @@ static void first_frame(const char *caption, orb_shell_surface_t dest, bool cold
     CHECK(m.surface == dest && m.cold == cold);
     CHECK(m.active);
     uint32_t sequence = m.sequence;
-    /* HIG §6: a tap changes its cached presentation within two 16ms host timer
-     * opportunities. A cold body may be captured once before that frame; the
-     * old deferred-scaffold requirement no longer describes iris navigation. */
+    /* C6: cold admission retains the complete source. The first transition
+     * pixel follows the prepared candidate; never force a black scaffold just
+     * to satisfy the former monolithic build's 32 ms response assumption. */
     unsigned feedback_ms = 0;
     do {
         step(1);
         sim_display_rgb(s_after);
-    } while (!memcmp(s_before, s_after, sizeof(s_before)) && ++feedback_ms < 32);
+    } while (!memcmp(s_before, s_after, sizeof(s_before)) && ++feedback_ms < 3000);
     CHECK(sim_display_take_changed());
     CHECK(memcmp(s_before, s_after, sizeof(s_before)) != 0);
     m = metrics();
@@ -251,6 +251,9 @@ static void first_frame(const char *caption, orb_shell_surface_t dest, bool cold
         }
     }
     m = metrics();
+    for (unsigned wait = 0; wait < 1000 && m.transition_end_us < m.input_us; wait += 16) {
+        step(16); m = metrics();
+    }
     CHECK(m.content_ready);
     CHECK(m.transition_end_us >= m.input_us);
     /* Arrival ink may finish for at most 450ms after the transition; it may
@@ -323,8 +326,9 @@ static void interruption_and_updates(void)
     step(20);
     click(ORB_ICON_PROMPT);
     step(1);
-    /* A content revision must invalidate the old body before capture. The new
-     * live destination exists behind the iris and its settled pixels follow. */
+    /* A revised cold destination is admitted in slices; stale cached text
+     * must not survive when its live controls become available. */
+    for (unsigned wait = 0; wait < 1000 && !find_label(orb_shell_root(s_shell), "New title"); wait += 16) step(16);
     CHECK(find_label(orb_shell_root(s_shell), "New title"));
     CHECK(!find_label(orb_shell_root(s_shell), "Firmware build"));
     settle();
@@ -458,14 +462,18 @@ int main(int argc, char **argv)
     sim_display_rgb(s_before);
     sim_display_take_changed();
     click(ORB_ICON_CHAT);
-    step(20);
+    for (unsigned wait = 0; wait < 3000; wait += 16) {
+        step(16); sim_display_rgb(s_after);
+        if (memcmp(s_before, s_after, sizeof(s_before))) break;
+    }
     CHECK(sim_display_take_changed());
-    sim_display_rgb(s_after);
     CHECK(memcmp(s_before, s_after, sizeof(s_before)) != 0);
-    CHECK(find_label(orb_shell_root(s_shell), "Dot"));
     /* Reduce Motion cross-fades for150ms; title ink settles only after
      * that bounded fade. The20ms feedback above already checks changed pixels. */
+    /* Cold mask/capture admission yields before the 150 ms fade starts. */
+    for (unsigned wait = 0; wait < 1000 && !metrics().content_ready; wait += 16) step(16);
     CHECK(metrics().content_ready); /* Captured once; motion only reads pixels. */
+    CHECK(find_label(orb_shell_root(s_shell), "Dot"));
     if (s_output) {
         char path[512];
         snprintf(path, sizeof(path), "%s/open-dot-rm-first.png", s_output);

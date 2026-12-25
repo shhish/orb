@@ -105,6 +105,17 @@ int main(void)
         CHECK(!memcmp(band.data + (size_t)row * band.header.stride,
             reference->data + (size_t)(row + 210) * reference->header.stride + 77u * 2u, 200u * 2u));
     }
+    memset(s_destination, 0xa5, sizeof(s_destination));
+    orb_display_snapshot_job_t patch;
+    CHECK(orb_display_snapshot_patch_begin(&patch, page, &destination, &portion));
+    CHECK(orb_display_snapshot_step(&patch, s_scratch, sizeof(s_scratch), guard) == ORB_SNAPSHOT_DONE);
+    for (int y = 0; y < HEIGHT; y++) for (int x = 0; x < WIDTH; x++) {
+        bool changed = x >= portion.x1 && x <= portion.x2 && y >= portion.y1 && y <= portion.y2;
+        uint16_t actual, expected = 0xa5a5;
+        memcpy(&actual, s_destination + ((size_t)y * WIDTH + x) * 2, 2);
+        if (changed) memcpy(&expected, reference->data + (size_t)y * reference->header.stride + x * 2, 2);
+        CHECK(actual == expected);
+    }
     lv_draw_buf_destroy(reference);
     CHECK(lv_snapshot_take_area_to_draw_buf(page, LV_COLOR_FORMAT_RGB565, &outside, &band) == LV_RESULT_INVALID);
     CHECK(!orb_display_snapshot_bands(page, &destination, s_scratch, WIDTH * 2 - 1, guard));

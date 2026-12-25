@@ -174,6 +174,7 @@ static void scroll_update(kit_scroll_t *scroll, bool activity)
 static void scroll_arc_event(lv_event_t *e)
 {
     kit_scroll_t *scroll = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, orb_ui_reclaim_size(scroll, sizeof(*scroll)))) return;
     if (lv_event_get_code(e) == LV_EVENT_DELETE) {
         orb_kit_motion_cancel(scroll->arc, &s_scroll_motion_key, false);
         scroll->arc = NULL;
@@ -184,6 +185,7 @@ static void scroll_arc_event(lv_event_t *e)
 static void scroll_event(lv_event_t *e)
 {
     kit_scroll_t *scroll = lv_event_get_user_data(e);
+    if (lv_event_reclaim(e, orb_ui_reclaim_size(scroll, sizeof(*scroll)))) return;
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_DELETE) {
         kit_scroll_t **slot = &s_scrolls;

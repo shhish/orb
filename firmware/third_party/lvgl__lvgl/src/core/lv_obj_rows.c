@@ -429,6 +429,8 @@ lv_obj_rows_t * lv_obj_rows_create(lv_obj_t * obj, lv_color_t matte, lv_draw_buf
     return rows;
 }
 
+size_t lv_obj_rows_reclaim_bytes(const lv_obj_rows_t * rows) { return rows ? sizeof(*rows) : 0; }
+
 void lv_obj_rows_destroy(lv_obj_rows_t * rows)
 {
     if(!rows) return;
@@ -677,6 +679,7 @@ void lv_obj_raster_rows_get_stats(lv_obj_raster_rows_stats_t * stats)
 lv_obj_rows_t * lv_obj_rows_create(lv_obj_t * obj, lv_color_t matte, lv_draw_buf_malloc_cb_t alloc,
                                   lv_draw_buf_free_cb_t release, lv_obj_t * focus, uint16_t preview_scale)
 { LV_UNUSED(obj); LV_UNUSED(matte); LV_UNUSED(alloc); LV_UNUSED(release); LV_UNUSED(focus); LV_UNUSED(preview_scale); return NULL; }
+size_t lv_obj_rows_reclaim_bytes(const lv_obj_rows_t * rows) { LV_UNUSED(rows); return 0; }
 void lv_obj_rows_destroy(lv_obj_rows_t * rows) { LV_UNUSED(rows); }
 bool lv_obj_rows_draw(lv_obj_rows_t * rows, lv_layer_t * layer, const lv_area_t * area,
                      uint16_t scale, lv_opa_t opa, lv_color_t matte)

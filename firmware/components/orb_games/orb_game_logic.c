@@ -1,5 +1,5 @@
 #include "orb_game_logic.h"
-
+#include "orb_game_math.h"
 #include <math.h>
 #include <string.h>
 
@@ -872,7 +872,7 @@ static void marble_step(orb_game_state_t *state, float ax, float ay)
     for (unsigned g = 0; g < ORB_MARBLE_GATES_MAX; ++g)
         gate_counts[g] = marble_gate_arcs(state, g, gate_arcs[g]);
     for (unsigned pass = 0; pass < 4; ++pass) {
-        float length = hypotf(state->game.marble.x, state->game.marble.y);
+        float length = game_edge_length(state->game.marble.x, state->game.marble.y, edge);
         if (length > edge) {
             float nx = state->game.marble.x / length, ny = state->game.marble.y / length;
             state->game.marble.x = nx * edge; state->game.marble.y = ny * edge;

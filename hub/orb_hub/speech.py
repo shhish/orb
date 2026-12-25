@@ -18,7 +18,7 @@ class SpeechSender:
     def __init__(
         self,
         notify: Callable[[str, dict], Awaitable[None]],
-        audio: Callable[[int, bytes], Awaitable[None]],
+        audio: Callable[[int, bytes], Awaitable[bool | None]],
     ):
         self.supervisor = LifecycleSupervisor("speech sender")
         self._notify = notify
@@ -43,7 +43,15 @@ class SpeechSender:
         ):
             self.rates = frozenset(rates)
 
-    def start(self, chunks: AsyncIterable[bytes], *, rate: int, text: str, voice: str | None = None) -> int:
+    def start(
+        self,
+        chunks: AsyncIterable[bytes],
+        *,
+        rate: int,
+        text: str,
+        voice: str | None = None,
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> int:
         if type(rate) is not int or rate not in self.rates:
             raise LinkError("unsupported", "Spoken replies unavailable")
         if not isinstance(text, str) or not 1 <= len(text.encode("utf-8")) <= 1024:
@@ -64,7 +72,9 @@ class SpeechSender:
         self._next_stream += 1
         self.stream = stream
         self.last_reason = ""
-        self._task = self.supervisor.spawn(self._run(stream, chunks, rate, text, voice), name="orb-speech-send")
+        self._task = self.supervisor.spawn(
+            self._run(stream, chunks, rate, text, voice, on_first_audio), name="orb-speech-send"
+        )
         self._task.add_done_callback(self._consume)
         return stream
 
@@ -73,7 +83,11 @@ class SpeechSender:
         if not task.cancelled():
             task.exception()
 
-    async def _run(self, stream: int, chunks: AsyncIterable[bytes], rate: int, text: str, voice: str | None) -> None:
+    async def wait(self, stream: int) -> None:
+        if self._task and self.stream == stream:
+            await self._task
+
+    async def _run(self, stream, chunks, rate, text, voice, on_first_audio) -> None:
         sequence = 0
         loop = asyncio.get_running_loop()
         try:
@@ -92,7 +106,11 @@ class SpeechSender:
                 # One packet's lookahead only. No whole-answer queue and no
                 # catch-up burst after a slow TTS producer/network write.
                 await asyncio.sleep(max(0.0, deadline - loop.time()))
-                await self._audio(stream, struct.pack(">BHI", 2, stream, sequence) + chunk)
+                sent = await self._audio(stream, struct.pack(">BHI", 2, stream, sequence) + chunk)
+                if sent is False:
+                    return
+                if not sequence and on_first_audio:
+                    on_first_audio()
                 deadline = loop.time() + len(chunk) / (2 * rate)
                 sequence += 1
                 if sequence > 0xFFFFFFFF:

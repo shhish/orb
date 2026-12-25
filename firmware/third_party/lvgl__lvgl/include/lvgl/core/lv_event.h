@@ -131,6 +131,7 @@ typedef enum {
     LV_EVENT_TRANSLATION_LANGUAGE_CHANGED, /**< Sent when the translation language changed. */
 #endif /*LV_USE_TRANSLATION*/
 
+    LV_EVENT_GET_RECLAIM_SIZE,     /** ORB: read-only owned payload census */
     LV_EVENT_LAST,                 /** Number of default events */
 
     LV_EVENT_LAST_CUSTOM = 0x7FFF,  /** Sentinel for the last custom event code*/
@@ -291,6 +292,18 @@ void lv_event_desc_set_external_data(lv_event_dsc_t * dsc, void * data, void (* 
 /**********************
  *      MACROS
  **********************/
+
+/* A query counts only allocations freed with this subtree. Shared caches and
+ * borrowed callback data are excluded. No mutation or allocation is permitted.
+ * Common object/label storage is automatic; other widgets must answer this
+ * query for their private payloads. The Home widget set implements it. */
+typedef struct { lv_obj_t * root; size_t bytes; const void * shared[128]; unsigned shared_count; } lv_reclaim_t;
+bool lv_event_reclaim_add(lv_event_t * event, size_t bytes);
+#define lv_event_reclaim(event, bytes) \
+    (lv_event_get_code(event) == LV_EVENT_GET_RECLAIM_SIZE && lv_event_reclaim_add((event), (bytes)))
+size_t lv_obj_reclaim_bytes(lv_obj_t * root);
+size_t lv_display_reclaim_callbacks(lv_event_t *, lv_display_t *, const void *context);
+void lv_event_reclaim_shared(lv_event_t * event, const void * key, size_t bytes);
 
 #ifdef __cplusplus
 } /*extern "C"*/

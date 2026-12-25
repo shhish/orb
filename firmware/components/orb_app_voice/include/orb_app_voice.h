@@ -49,3 +49,5 @@ bool orb_app_voice_restore_scroll(orb_screen_instance_t *instance, int *scroll);
 bool orb_app_voice_activate(orb_screen_instance_t *instance, unsigned action,
     orb_input_origin_t origin, bool physical);
 bool orb_app_voice_allow_synthetic(const orb_intent_t *intent);
+
+bool orb_app_voice_refreshable(orb_screen_instance_t *);

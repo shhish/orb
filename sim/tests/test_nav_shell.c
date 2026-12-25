@@ -187,6 +187,15 @@ static lv_obj_t *control(lv_obj_t *root, const char *caption)
     return NULL;
 }
 
+static bool incoming_control(lv_obj_t *root, const char *caption, int source_bottom)
+{
+    lv_obj_t *object = control(root, caption);
+    if (!object) return false;
+    lv_area_t bounds; lv_obj_get_coords(object, &bounds);
+    /* A resumable candidate can own its button before native sheet placement. */
+    return bounds.y1 > source_bottom;
+}
+
 static unsigned objects(lv_obj_t *root)
 {
     unsigned count = 1;
@@ -259,6 +268,7 @@ static void unrevealed_sheet_input(void)
     pointer(233,240,true);
     pointer(233,210,true);
     pointer(233,210,false);
+    for (unsigned wait = 0; wait < 1000 && (!sim_display_snapshot_transition_active() || !incoming_control(orb_shell_root(s_shell), "Review", settled.y2)); wait += 16) advance(16);
     allow = control(orb_shell_root(s_shell), "Review");
     CHECK(allow != NULL);
     lv_area_t moving; lv_obj_get_coords(allow, &moving);
@@ -415,6 +425,7 @@ static void display_off_navigation(void)
         s_case = "display off settles held drag at nearest endpoint";
         orb_shell_navigate(s_shell, ORB_SHELL_FACE); advance(1200);
         pointer(400,233,true); pointer(400 - (int)distance,233,true);
+        for (unsigned wait = 0; wait < 600 && !sim_display_snapshot_transition_active(); wait += 16) advance(16);
         CHECK(sim_display_snapshot_transition_active());
         orb_shell_display_active(s_shell, false);
         CHECK(!sim_display_snapshot_transition_active());
@@ -429,6 +440,7 @@ static void display_off_navigation(void)
     s_case = "display off settles released spring immediately";
     orb_shell_navigate(s_shell, ORB_SHELL_FACE); advance(1200);
     pointer(400,233,true); pointer(100,233,true); pointer(100,233,false);
+    for (unsigned wait = 0; wait < 600 && !sim_display_snapshot_transition_active(); wait += 16) advance(16);
     CHECK(sim_display_snapshot_transition_active());
     orb_shell_display_active(s_shell, false);
     CHECK(!sim_display_snapshot_transition_active());
@@ -496,6 +508,9 @@ static void centre_during_sheet_settle(void)
         pointer(routes[i].x, routes[i].y, true);
         pointer(routes[i].x + routes[i].dx, routes[i].y + routes[i].dy, true);
         pointer(routes[i].x + routes[i].dx, routes[i].y + routes[i].dy, false);
+        /* Admission now yields to refresh between bands. Observe the first
+         * admitted sheet, then test regrab arbitration during its settle. */
+        for (unsigned wait = 0; wait < 600 && !sim_display_snapshot_transition_active(); wait += 16) advance(16);
         CHECK(sim_display_snapshot_transition_active());
         pointer(233, 233, true);
         pointer(233, 180, true);
@@ -684,6 +699,9 @@ static void back_update_contract(void)
     unsigned steps = 0;
     while (!orb_open_source_ready(&setup, s_shell) && ++steps < 300) advance(8);
     CHECK(steps < 300);
+    /* This contract measures a warm Back. Page settlement can now precede
+     * quiet neighbour admission because Face no longer rebuilds on departure. */
+    advance(800);
     lv_obj_raster_stats_t before, after;
     lv_obj_raster_get_stats(&before);
     sim_display_rgb(s_before);
@@ -691,7 +709,9 @@ static void back_update_contract(void)
     orb_shell_open_metrics_t first, updated, before_open;
     orb_shell_open_metrics(s_shell, &before_open);
     orb_shell_open_metrics(s_shell, &first);
-    advance(24);
+    /* First motion comes from the retained planes; later opportunities may
+     * now admit the destination instead of waiting for a fixed 32 ms gate. */
+    advance(8);
     sim_display_rgb(s_after);
     CHECK(memcmp(s_before, s_after, sizeof(s_before)) != 0);
     lv_obj_raster_get_stats(&after);
@@ -880,7 +900,13 @@ static void failed_settle_retention(void)
     advance(1200);
     orb_shell_open_metrics(s_shell, &later);
     CHECK(!later.active && !later.retaining_snapshot);
-    CHECK(first.snapshot_captures == later.snapshot_captures);
+    /* With two planes, repairing the failed current-plane retention can
+     * displace Back. Permit its one quiet refill, then require stability. */
+    CHECK(later.snapshot_captures <= first.snapshot_captures + 1);
+    orb_shell_open_metrics_t settled;
+    advance(1200); orb_shell_open_metrics(s_shell, &settled);
+    CHECK(!settled.active && !settled.retaining_snapshot);
+    CHECK(settled.snapshot_captures == later.snapshot_captures);
     no_actions();
 }
 

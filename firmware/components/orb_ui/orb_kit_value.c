@@ -82,6 +82,8 @@ static void value_fonts(lv_observer_t *observer, lv_subject_t *subject)
 static void value_event(lv_event_t *event)
 {
     kit_value_t *value = lv_event_get_user_data(event);
+    if (lv_event_reclaim(event, lv_mem_get_size(value) + lv_mem_get_size(value->reservation) +
+        lv_mem_get_size(value->semantic) + lv_mem_get_size(value->fitted) + lv_mem_get_size(value->fit_prefix))) return;
     if (lv_event_get_code(event) != LV_EVENT_DELETE) return;
     lv_free(value->reservation);
     lv_free(value->semantic);
@@ -201,7 +203,7 @@ void orb_kit_value_set(lv_obj_t *label, const char *text, const char *reserve_te
          * gets exactly the template reservation, independent of its value. */
         int32_t width = lv_obj_get_style_width(label, 0);
         value->minimum_width = width > 0 && width < ORB_SCREEN_D * 2 ? width : 0;
-        lv_obj_add_event_cb(label, value_event, LV_EVENT_DELETE, value);
+        lv_obj_add_event_cb(label, value_event, LV_EVENT_ALL, value);
         lv_subject_add_observer_obj(orb_fonts_subject(), value_fonts, label, NULL);
     }
     const char *reservation = reserve_template ? reserve_template : value->reservation;

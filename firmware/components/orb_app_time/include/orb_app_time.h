@@ -28,6 +28,8 @@ void orb_app_time_enter(orb_screen_instance_t *instance, bool alarm_ringing, boo
 orb_time_page_t orb_app_time_page(const orb_screen_instance_t *instance);
 /* True once per page change since the previous query (cached planes). */
 bool orb_app_time_page_changed(orb_screen_instance_t *instance);
+/* A structural context rebuild keeps its last complete content visible. */
+bool orb_app_time_admitting(const orb_screen_instance_t *instance);
 /* An editor sheet or reminder detail consumes Back before Time is left. */
 bool orb_app_time_local_back(orb_screen_instance_t *instance);
 

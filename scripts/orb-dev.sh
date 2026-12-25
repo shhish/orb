@@ -13,6 +13,7 @@
 #   scripts/orb-dev.sh bench_transition MS    synthetic two-screen transition baseline
 #   scripts/orb-dev.sh bench_quiet MS         synthetic quiet screen after SPI drain
 #   scripts/orb-dev.sh bench_open SURFACE     play|dot|agents|apps|back; repeat for warm
+#   scripts/orb-dev.sh bench_launch GAME      marble|beads|orbit|ring-snake|pop; launch & back
 #   scripts/orb-dev.sh bench_game ID MS       marble|orbit|ring-snake|pop; 1000..60000 ms
 #   scripts/orb-dev.sh bench_nav GESTURE MS   cached slide/layer/back/iris/rotary; 1000..60000 ms
 #   scripts/orb-dev.sh heap                   memory by kind

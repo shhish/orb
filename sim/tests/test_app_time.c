@@ -268,17 +268,25 @@ static void hidden_runtime(void)
 
 /* The shell's alert layer presents a fresh, context-free Time screen each
  * time; replacing it never restores the previous presentation's page. */
+static void alert_ready(orb_app_host_t *host)
+{
+    for (unsigned i = 0; i < 3000 && !orb_app_host_current(host); i++) { lv_tick_inc(1); lv_timer_handler(); }
+    assert(orb_app_host_current(host));
+}
+
 static void alert_layer(void)
 {
     orb_app_host_t *alert = NULL;
     assert(orb_time_host_present(&alert, lv_layer_top()));
+    alert_ready(alert);
     orb_screen_instance_t *first = orb_app_host_current(alert);
-    assert(first && lv_obj_get_parent(orb_screen_root(first)) == lv_layer_top());
+    assert(first && lv_obj_get_parent(lv_obj_get_parent(orb_screen_root(first))) == lv_layer_top());
     time_context_t value = context_of(first);
     value.page = ORB_TIME_PAGE_STOPWATCH;
     restore(first, &value);
     assert(orb_app_time_page(first) == ORB_TIME_PAGE_STOPWATCH);
     assert(orb_time_host_present(&alert, lv_layer_top()));
+    alert_ready(alert);
     assert(orb_app_time_page(orb_app_host_current(alert)) == ORB_TIME_PAGE_TIMER);
     orb_app_host_poll(alert);
     orb_app_host_destroy(alert);

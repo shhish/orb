@@ -92,6 +92,8 @@ size_t orb_memory_cache_trim(size_t bytes)
     assert(s_prepare_order++ == 1 && bytes == SIZE_MAX);
     return 0;
 }
+static unsigned s_read_failures;
+void orb_assets_read_failed(void) { s_read_failures++; }
 bool orb_assets_read_payload(uint32_t offset, void *data, size_t size)
 {
     s_reads++;
@@ -206,12 +208,15 @@ static void streaming(void)
     s_payload_size--;
     assert(!orb_fonts_port_read_inflate(output, sizeof(original), PREFIX, stored));
     s_payload_size++;
+    unsigned failures = s_read_failures;
+    assert(failures >= 7);
     for (unsigned fail = 1; fail <= 2; fail++) {
         s_fail_allocation = s_allocations + fail;
         assert(!orb_fonts_port_read_inflate(output, sizeof(original), PREFIX, stored));
         assert(!s_live && s_free == before);
     }
     s_fail_allocation = 0;
+    assert(s_read_failures == failures); /* OOM does not revoke trust. */
     assert(!s_live && s_free == before);
 }
 

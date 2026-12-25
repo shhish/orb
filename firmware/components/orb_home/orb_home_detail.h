@@ -33,3 +33,5 @@ void orb_home_detail_rotary_finish(orb_home_detail_t *view, bool commit);
 
 /* Fresh forward detail only; a restored/back detail is already final. */
 void orb_home_detail_arrival(orb_home_detail_t *view);
+
+void orb_home_detail_suspend(orb_home_detail_t *view);

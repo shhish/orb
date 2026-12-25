@@ -112,3 +112,8 @@ unsigned orb_faces_primary_count(const orb_faces_t *faces);
 #ifdef __cplusplus
 }
 #endif
+
+orb_faces_t *orb_faces_create_scaffold(lv_obj_t *, const orb_faces_config_t *);
+bool orb_faces_build_step(orb_faces_t *);
+
+void orb_faces_seed(orb_faces_t *, const orb_faces_snapshot_t *);
